@@ -297,6 +297,8 @@ function sanitizeSpray(val: unknown): CspSpraySettings | undefined {
   if (directionSensor) out.directionSensor = directionSensor;
   const deviation = optNum(s.deviation, -1, 1);
   if (deviation !== undefined) out.deviation = deviation;
+  const directionRandom = optNum(s.directionRandom, 0, 1);
+  if (directionRandom !== undefined) out.directionRandom = directionRandom;
   return out;
 }
 
@@ -644,6 +646,7 @@ export function buildExportableBrush(
     spray: merged.spray,
     taper: merged.taper,
     isRibbon: merged.isRibbon,
+    ribbonRepeatMode: merged.ribbonRepeatMode,
     isColorTip: merged.isColorTip,
     isDualToneTip: merged.isDualToneTip,
     pressureCurveGamma: merged.pressureCurveGamma,
@@ -956,6 +959,10 @@ export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.ink
     spray: sanitizeSpray(b.spray),
     taper: sanitizeTaper(b.taper),
     isRibbon: optBool(b.isRibbon),
+    ribbonRepeatMode:
+      b.ribbonRepeatMode === 'repeat' || b.ribbonRepeatMode === 'reverse' || b.ribbonRepeatMode === 'once'
+        ? b.ribbonRepeatMode
+        : undefined,
     isColorTip: optBool(b.isColorTip),
     isDualToneTip: optBool(b.isDualToneTip),
     pressureCurveGamma: optNum(b.pressureCurveGamma, 0.1, 5),

@@ -57,6 +57,8 @@ mod audit_regression_tests;
 #[cfg(test)]
 mod brush_feel_tests;
 #[cfg(test)]
+mod sut_field_parity_tests;
+#[cfg(test)]
 mod wave2b_tests;
 #[cfg(test)]
 mod cpu_engine_tests;

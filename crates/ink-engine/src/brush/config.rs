@@ -135,6 +135,18 @@ pub struct BrushDynamics {
     pub fg_bg_jitter: f32,
     #[serde(default)]
     pub temperature_jitter: f32,
+    /// CSP `BrushHueChangeEffector`: scales the hue range per dab (pressure, tilt, speed, random).
+    #[serde(default)]
+    pub hue_jitter_sensor: Option<CspSensorConfig>,
+    /// CSP `BrushSaturationChangeEffector`.
+    #[serde(default)]
+    pub saturation_jitter_sensor: Option<CspSensorConfig>,
+    /// CSP `BrushValueChangeEffector`.
+    #[serde(default)]
+    pub luminance_jitter_sensor: Option<CspSensorConfig>,
+    /// CSP `BrushSubColorEffector`: scales the main/sub color mix.
+    #[serde(default)]
+    pub fg_bg_jitter_sensor: Option<CspSensorConfig>,
 }
 
 fn default_count() -> u32 {
@@ -158,6 +170,10 @@ impl Default for BrushDynamics {
             luminance_jitter: 0.0,
             fg_bg_jitter: 0.0,
             temperature_jitter: 0.0,
+            hue_jitter_sensor: None,
+            saturation_jitter_sensor: None,
+            luminance_jitter_sensor: None,
+            fg_bg_jitter_sensor: None,
         }
     }
 }
@@ -184,6 +200,13 @@ pub struct CspSpraySettings {
     pub size_sensor: Option<CspSensorConfig>,
     #[serde(default)]
     pub density_sensor: Option<CspSensorConfig>,
+    /// Extra particle rotation from a sensor (full turn at 1.0), like the main `angle_sensor`.
+    #[serde(default)]
+    pub direction_sensor: Option<CspSensorConfig>,
+    /// Random amount (0..1) for `direction_dynamics = random` (CSP `BrushRotationRandomInSpray`).
+    /// `None` keeps the full ±180° of older payloads; `Some(0.0)` means no random turn.
+    #[serde(default)]
+    pub direction_random: Option<f32>,
 }
 
 fn default_spray_size() -> f32 {
@@ -208,6 +231,8 @@ impl Default for CspSpraySettings {
             direction_dynamics: CspAngleDynamicsMode::Random,
             size_sensor: None,
             density_sensor: None,
+            direction_sensor: None,
+            direction_random: None,
         }
     }
 }

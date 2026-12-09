@@ -1026,6 +1026,7 @@ export async function prepareBrushSettingsForCsp(
     spray: brush.spray,
     taper: brush.taper,
     isRibbon: brush.isRibbon,
+    ribbonRepeatMode: brush.ribbonRepeatMode,
     colorMixing: brush.colorMixing,
     perceptualMixing: brush.perceptualMixing ?? true,
     amountOfPaint: brush.amountOfPaint ?? 0.7,

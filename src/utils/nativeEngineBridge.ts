@@ -1778,6 +1778,10 @@ function mapDynamicsToNative(dyn: BrushSettings['dynamics']): Record<string, unk
     luminanceJitter: dyn?.brightnessJitter ?? 0,
     fgBgJitter: dyn?.foregroundBackgroundJitter ?? 0,
     temperatureJitter: dyn?.temperatureJitter ?? 0,
+    hueJitterSensor: mapSensorToNative(dyn?.hueJitterSensor),
+    saturationJitterSensor: mapSensorToNative(dyn?.saturationJitterSensor),
+    luminanceJitterSensor: mapSensorToNative(dyn?.luminanceJitterSensor),
+    fgBgJitterSensor: mapSensorToNative(dyn?.subColorMixSensor),
   };
 }
 
@@ -1788,11 +1792,17 @@ function mapSprayToNative(spray: BrushSettings['spray']): Record<string, unknown
     particleSize: spray.particleSize ?? 6,
     linkSize: spray.linkSize !== false,
     density: spray.density ?? 3,
-    deviation: spray.deviation ?? 0,
+    // Brushes imported before `deviation` was filled carry only CSP `bias` (higher = center).
+    deviation: spray.deviation ?? (Number.isFinite(spray.bias) ? -spray.bias : 0),
     direction: spray.direction ?? 0,
     directionDynamics: spray.directionDynamics ?? 'random',
     sizeSensor: mapSensorToNative(spray.sizeSensor),
     densitySensor: mapSensorToNative(spray.densitySensor),
+    directionSensor: mapSensorToNative(spray.directionSensor),
+    directionRandom:
+      typeof spray.directionRandom === 'number' && Number.isFinite(spray.directionRandom)
+        ? Math.max(0, Math.min(1, spray.directionRandom))
+        : null,
   };
 }
 
@@ -2053,6 +2063,7 @@ export async function buildNativeBrushConfigPayload(
     thicknessSensor: mapSensorToNative(safeBs.thicknessSensor),
     intervalSensor: mapSensorToNative(safeBs.intervalSensor),
     textureDensitySensor: mapSensorToNative(safeBs.textureDensitySensor),
+    angleSensor: mapSensorToNative(safeBs.angleSensor),
     dynamics: mapDynamicsToNative(safeBs.dynamics),
     spray: mapSprayToNative(safeBs.spray),
     taper: taperPayload,

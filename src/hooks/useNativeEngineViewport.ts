@@ -511,6 +511,7 @@ export function computeNativeBrushSyncSignature(
       brushSettings.thicknessSensor,
       brushSettings.intervalSensor,
       brushSettings.textureDensitySensor,
+      brushSettings.angleSensor,
       brushSettings.dynamics,
       brushSettings.spray,
       brushSettings.taper,

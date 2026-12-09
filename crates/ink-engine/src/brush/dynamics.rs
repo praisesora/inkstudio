@@ -557,6 +557,83 @@ fn hsv_to_rgb(hsv: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// Pen state the color-jitter sensors read for one dab (or the neutral state for per-stroke color).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColorSensorInput {
+    pub pressure: f32,
+    pub tilt_mag: f32,
+    pub velocity_screen: f32,
+    pub arc_distance: f32,
+    pub skip_pressure: bool,
+}
+
+impl ColorSensorInput {
+    /// Per-stroke color is picked before any pen sample exists: full pressure, no tilt or speed.
+    pub const NEUTRAL: Self = Self {
+        pressure: 1.0,
+        tilt_mag: 0.0,
+        velocity_screen: 0.0,
+        arc_distance: 0.0,
+        skip_pressure: false,
+    };
+}
+
+/// Compiled curve LUTs for the four CSP color-jitter sensors.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColorJitterSensorLuts {
+    fg_bg: CompiledSensorLuts,
+    hue: CompiledSensorLuts,
+    saturation: CompiledSensorLuts,
+    luminance: CompiledSensorLuts,
+}
+
+impl ColorJitterSensorLuts {
+    pub(crate) fn compile(dyn_cfg: &BrushDynamics) -> Self {
+        Self {
+            fg_bg: CompiledSensorLuts::from_sensor(dyn_cfg.fg_bg_jitter_sensor.as_ref()),
+            hue: CompiledSensorLuts::from_sensor(dyn_cfg.hue_jitter_sensor.as_ref()),
+            saturation: CompiledSensorLuts::from_sensor(dyn_cfg.saturation_jitter_sensor.as_ref()),
+            luminance: CompiledSensorLuts::from_sensor(dyn_cfg.luminance_jitter_sensor.as_ref()),
+        }
+    }
+}
+
+/// Sensor multipliers `[fg_bg, hue, saturation, luminance]` for one dab.
+///
+/// CSP color-jitter effectors almost always carry "Random" with a -100% minimum: that random
+/// *is* the signed jitter [`apply_color_dynamics_scaled`] already draws, so the random channel
+/// stays neutral here and only pressure, tilt, speed and distance scale the amount. No RNG is
+/// drawn, so brushes keep their dab sequence.
+pub(crate) fn color_jitter_sensor_mults(
+    dyn_cfg: &BrushDynamics,
+    luts: &ColorJitterSensorLuts,
+    input: ColorSensorInput,
+) -> [f32; 4] {
+    let eval = |sensor: Option<&CspSensorConfig>, lut: &CompiledSensorLuts| -> f32 {
+        let Some(s) = sensor else { return 1.0 };
+        if !s.is_any_enabled_channels(input.skip_pressure) {
+            return 1.0;
+        }
+        let r = 1.0;
+        evaluate_csp_sensor_channels(
+            s,
+            Some(lut),
+            input.pressure,
+            input.tilt_mag,
+            input.velocity_screen,
+            input.arc_distance,
+            r,
+            input.skip_pressure,
+        )
+    };
+    [
+        eval(dyn_cfg.fg_bg_jitter_sensor.as_ref(), &luts.fg_bg),
+        eval(dyn_cfg.hue_jitter_sensor.as_ref(), &luts.hue),
+        eval(dyn_cfg.saturation_jitter_sensor.as_ref(), &luts.saturation),
+        eval(dyn_cfg.luminance_jitter_sensor.as_ref(), &luts.luminance),
+    ]
+}
+
 /// Applies InkStudio HSV + warm/cool temperature + FG/BG mixing color dynamics.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_color_dynamics(
@@ -569,14 +646,45 @@ pub fn apply_color_dynamics(
     r_lum: f32,
     r_temp: f32,
 ) -> [f32; 3] {
+    apply_color_dynamics_scaled(
+        fg,
+        bg,
+        dyn_cfg,
+        [1.0; 4],
+        r_fg_bg,
+        r_hue,
+        r_sat,
+        r_lum,
+        r_temp,
+    )
+}
+
+/// [`apply_color_dynamics`] with sensor multipliers `[fg_bg, hue, saturation, luminance]`
+/// applied to the jitter amounts (see [`color_jitter_sensor_mults`]).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_color_dynamics_scaled(
+    fg: [f32; 3],
+    bg: [f32; 3],
+    dyn_cfg: &BrushDynamics,
+    sensor_mults: [f32; 4],
+    r_fg_bg: f32,
+    r_hue: f32,
+    r_sat: f32,
+    r_lum: f32,
+    r_temp: f32,
+) -> [f32; 3] {
     if !dyn_cfg.color_jitter_enabled {
         return fg;
     }
+    let [m_fg_bg, m_hue, m_sat, m_lum] = sensor_mults.map(|m| m.clamp(0.0, 1.0));
+    let fg_bg_jitter = dyn_cfg.fg_bg_jitter.clamp(0.0, 1.0) * m_fg_bg;
+    let saturation_jitter = dyn_cfg.saturation_jitter.clamp(0.0, 1.0) * m_sat;
+    let luminance_jitter = dyn_cfg.luminance_jitter.clamp(0.0, 1.0) * m_lum;
 
     // 1. FG/BG blend jitter
     let mut rgb = fg;
-    if dyn_cfg.fg_bg_jitter > 0.001 {
-        let mix_t = (r_fg_bg.clamp(0.0, 1.0) * dyn_cfg.fg_bg_jitter.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    if fg_bg_jitter > 0.001 {
+        let mix_t = (r_fg_bg.clamp(0.0, 1.0) * fg_bg_jitter).clamp(0.0, 1.0);
         rgb = [
             rgb[0] + (bg[0] - rgb[0]) * mix_t,
             rgb[1] + (bg[1] - rgb[1]) * mix_t,
@@ -585,20 +693,17 @@ pub fn apply_color_dynamics(
     }
 
     // 2. HSV jitter
-    if dyn_cfg.hue_jitter > 0.001
-        || dyn_cfg.saturation_jitter > 0.001
-        || dyn_cfg.luminance_jitter > 0.001
-    {
+    if dyn_cfg.hue_jitter > 0.001 || saturation_jitter > 0.001 || luminance_jitter > 0.001 {
         let mut hsv = rgb_to_hsv(rgb);
         // hue_jitter can be specified either normalized (0..1) or degrees (0..180)
         let hue_span = if dyn_cfg.hue_jitter > 1.0 {
             (dyn_cfg.hue_jitter / 360.0).clamp(0.0, 0.5)
         } else {
             dyn_cfg.hue_jitter.clamp(0.0, 1.0) * 0.5
-        };
+        } * m_hue;
         hsv[0] = (hsv[0] + r_hue * hue_span).rem_euclid(1.0);
-        hsv[1] = (hsv[1] + r_sat * dyn_cfg.saturation_jitter.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        hsv[2] = (hsv[2] + r_lum * dyn_cfg.luminance_jitter.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        hsv[1] = (hsv[1] + r_sat * saturation_jitter).clamp(0.0, 1.0);
+        hsv[2] = (hsv[2] + r_lum * luminance_jitter).clamp(0.0, 1.0);
         rgb = hsv_to_rgb(hsv);
     }
 
@@ -632,6 +737,8 @@ pub struct StrokeDabEmitter {
     tex_density_luts: CompiledSensorLuts,
     spray_size_luts: CompiledSensorLuts,
     spray_density_luts: CompiledSensorLuts,
+    spray_direction_luts: CompiledSensorLuts,
+    color_jitter_luts: ColorJitterSensorLuts,
     stroke_color: [f32; 3],
     pub stroke_grain_offset: [f32; 2],
     last_tip_idx: usize,
@@ -649,11 +756,18 @@ impl StrokeDabEmitter {
         tip_aspect_w_over_h: f32,
     ) -> Self {
         let mut rng = Xoshiro256StarStar::seed_from_u64(stroke_seed);
+        let color_jitter_luts = ColorJitterSensorLuts::compile(&config.dynamics);
         let stroke_color = if config.dynamics.color_jitter_enabled && !config.dynamics.color_jitter_per_dab {
-            apply_color_dynamics(
+            let mults = color_jitter_sensor_mults(
+                &config.dynamics,
+                &color_jitter_luts,
+                ColorSensorInput::NEUTRAL,
+            );
+            apply_color_dynamics_scaled(
                 config.fg_color,
                 config.bg_color,
                 &config.dynamics,
+                mults,
                 rng.next_f32(),
                 rng.next_signed_f32(),
                 rng.next_signed_f32(),
@@ -691,6 +805,9 @@ impl StrokeDabEmitter {
         let spray_density_luts = CompiledSensorLuts::from_sensor(
             config.spray.as_ref().and_then(|s| s.density_sensor.as_ref()),
         );
+        let spray_direction_luts = CompiledSensorLuts::from_sensor(
+            config.spray.as_ref().and_then(|s| s.direction_sensor.as_ref()),
+        );
 
         let record_telemetry =
             config.is_color_mixing_stamp_brush() && config.secondary_size_mode.is_none();
@@ -711,6 +828,8 @@ impl StrokeDabEmitter {
             tex_density_luts,
             spray_size_luts,
             spray_density_luts,
+            spray_direction_luts,
+            color_jitter_luts,
             stroke_color,
             stroke_grain_offset,
             last_tip_idx: 0,
@@ -758,6 +877,8 @@ impl StrokeDabEmitter {
             tex_density_luts: self.tex_density_luts.clone(),
             spray_size_luts: self.spray_size_luts.clone(),
             spray_density_luts: self.spray_density_luts.clone(),
+            spray_direction_luts: self.spray_direction_luts.clone(),
+            color_jitter_luts: self.color_jitter_luts.clone(),
             stroke_color: self.stroke_color,
             stroke_grain_offset: self.stroke_grain_offset,
             last_tip_idx: self.last_tip_idx,
@@ -1260,6 +1381,29 @@ impl StrokeDabEmitter {
                     }
                 }
 
+                // CSP "random" particle direction with a 0% random amount means a fixed direction.
+                let (dir_mode, dir_random_scale) = match spray.direction_random {
+                    Some(s)
+                        if s <= 0.001
+                            && spray.direction_dynamics == CspAngleDynamicsMode::Random =>
+                    {
+                        (CspAngleDynamicsMode::None, 1.0)
+                    }
+                    Some(s) => (spray.direction_dynamics, s.clamp(0.0, 1.0)),
+                    None => (spray.direction_dynamics, 1.0),
+                };
+                let dir_sensor_active = spray
+                    .direction_sensor
+                    .as_ref()
+                    .is_some_and(|s| s.is_any_enabled_channels(skip_pressure));
+                let color_input = ColorSensorInput {
+                    pressure: pt.pressure,
+                    tilt_mag,
+                    velocity_screen: vel_screen,
+                    arc_distance: arc_f,
+                    skip_pressure,
+                };
+
                 // Deviation biases particles toward center (<0) or rim (>0)
                 let dev = spray.deviation.clamp(-1.0, 1.0);
                 let radial_exp = if dev >= 0.0 {
@@ -1286,10 +1430,27 @@ impl StrokeDabEmitter {
                     );
                     let r_ang_mode = self.rng.next_signed_f32();
                     let r_ang_jitter = self.rng.next_signed_f32();
-                    let angle_rad = resolve_dab_angle_rad_independent(
+                    let dir_sensor_rad = match spray.direction_sensor.as_ref() {
+                        Some(dsen) if dir_sensor_active => {
+                            let r = self.rng.next_f32();
+                            (evaluate_csp_sensor_channels(
+                                dsen,
+                                Some(&self.spray_direction_luts),
+                                pt.pressure,
+                                tilt_mag,
+                                vel_screen,
+                                arc_f,
+                                r,
+                                skip_pressure,
+                            ) as f64)
+                                * std::f64::consts::TAU
+                        }
+                        _ => 0.0,
+                    };
+                    let angle_rad = dir_sensor_rad + resolve_dab_angle_rad_independent(
                         spray.direction,
-                        spray.direction_dynamics,
-                        1.0,
+                        dir_mode,
+                        dir_random_scale,
                         self.config.dynamics.angle_jitter,
                         stroke_angle_rad,
                         initial_angle,
@@ -1315,8 +1476,13 @@ impl StrokeDabEmitter {
                         self.rng.next_f32(),
                         self.rng.next_f32(),
                     );
-                    let dab_rgb =
-                        Self::eval_dab_color_split(&self.config, self.stroke_color, &mut self.rng);
+                    let dab_rgb = Self::eval_dab_color_split(
+                        &self.config,
+                        self.stroke_color,
+                        &self.color_jitter_luts,
+                        color_input,
+                        &mut self.rng,
+                    );
                     let flow_j =
                         1.0 - self.rng.next_f32() * self.config.dynamics.flow_jitter.clamp(0.0, 0.95);
                     let dab_a = (flow_alpha * op_ceiling * flow_j).clamp(0.004, 1.0);
@@ -1419,7 +1585,13 @@ impl StrokeDabEmitter {
                 self.rng.next_f32(),
             );
 
-            let dab_rgb = self.eval_dab_color();
+            let dab_rgb = self.eval_dab_color(ColorSensorInput {
+                pressure: pt.pressure,
+                tilt_mag,
+                velocity_screen: vel_screen,
+                arc_distance: arc_f,
+                skip_pressure,
+            });
             let dab_a = (flow_alpha * op_ceiling * flow_j).clamp(0.004, 1.0);
             self.dab_counter = self.dab_counter.wrapping_add(1);
 
@@ -1447,21 +1619,31 @@ impl StrokeDabEmitter {
     }
 
     #[inline]
-    fn eval_dab_color(&mut self) -> [f32; 3] {
-        Self::eval_dab_color_split(&self.config, self.stroke_color, &mut self.rng)
+    fn eval_dab_color(&mut self, input: ColorSensorInput) -> [f32; 3] {
+        Self::eval_dab_color_split(
+            &self.config,
+            self.stroke_color,
+            &self.color_jitter_luts,
+            input,
+            &mut self.rng,
+        )
     }
 
     #[inline]
     fn eval_dab_color_split(
         config: &NativeBrushConfig,
         stroke_color: [f32; 3],
+        luts: &ColorJitterSensorLuts,
+        input: ColorSensorInput,
         rng: &mut Xoshiro256StarStar,
     ) -> [f32; 3] {
         if config.dynamics.color_jitter_enabled && config.dynamics.color_jitter_per_dab {
-            apply_color_dynamics(
+            let mults = color_jitter_sensor_mults(&config.dynamics, luts, input);
+            apply_color_dynamics_scaled(
                 config.fg_color,
                 config.bg_color,
                 &config.dynamics,
+                mults,
                 rng.next_f32(),
                 rng.next_signed_f32(),
                 rng.next_signed_f32(),

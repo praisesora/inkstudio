@@ -1198,6 +1198,17 @@ function mapBlendTipsMode(val: unknown): CspBlendTipsMode {
   return 'normal';
 }
 
+/**
+ * Ribbon repeat method from CSP's tip order (BrushPatternOrderType): 0 Repeat → 'repeat',
+ * 1 Round trip → 'reverse', 2 Once → 'once'; random orders have no ribbon form → 'repeat'.
+ */
+export function ribbonRepeatModeFromOrder(val: unknown): 'repeat' | 'reverse' | 'once' {
+  const order = mapPatternOrderType(val);
+  if (order === 'reverse') return 'reverse';
+  if (order === 'once') return 'once';
+  return 'repeat';
+}
+
 function mapPatternOrderType(val: unknown): CspSubTipOrder | undefined {
   if (val === null || val === undefined) return undefined;
   if (typeof val === 'string') {
@@ -1342,10 +1353,7 @@ function parseRotationEffector(rawRotEff: unknown): {
     if (rotMode === 7) {
       return { mode: 'direction-random', usesTilt: false };
     }
-    if (rotMode === 1) {
-      return { mode: 'none', usesTilt: false };
-    }
-    // rotMode === 0: inspect higher flag bits
+    // rotMode 0 or 1 (e.g. BrushRotationEffectorInSpray 129 = 0x81): the source is in the flag bits.
     if ((rawRotEff & 0x40) && (rawRotEff & 0x80)) {
       return { mode: 'direction-random', usesTilt: false };
     }
@@ -1483,13 +1491,27 @@ function parseSprayConfig(
   const rawDeviation = getVal(
     p ? [`${p}BrushSprayDeviation`, `${p}SprayDeviation`] : ['BrushSprayDeviation', 'SprayDeviation']
   );
-  const rawParticleSize = getVal(
-    p
-      ? [`${p}BrushSprayParticleSize`, `${p}SprayParticleSize`]
-      : ['BrushSprayParticleSize', 'SprayParticleSize']
+  // Real CSP files store the particle size in `BrushSpraySize` (px at the base brush size), the
+  // link-to-brush-size flag in `BrushSpraySizeSyncBrushSize`, the deviation in `BrushSprayBias`
+  // and the particle direction in `BrushRotationInSpray` / `BrushRotationEffectorInSpray`.
+  const rawParticleSize =
+    getVal(
+      p
+        ? [`${p}BrushSprayParticleSize`, `${p}SprayParticleSize`]
+        : ['BrushSprayParticleSize', 'SprayParticleSize']
+    ) ?? rawSpraySize;
+  const rawParticleUnit = getVal(
+    p ? [`${p}BrushSpraySizeUnit`, `${p}SpraySizeUnit`] : ['BrushSpraySizeUnit', 'SpraySizeUnit']
   );
   const rawLinkSize = getVal(
-    p ? [`${p}BrushSprayLinkSize`, `${p}SprayLinkSize`] : ['BrushSprayLinkSize', 'SprayLinkSize']
+    p
+      ? [
+          `${p}BrushSprayLinkSize`,
+          `${p}SprayLinkSize`,
+          `${p}BrushSpraySizeSyncBrushSize`,
+          `${p}SpraySizeSyncBrushSize`,
+        ]
+      : ['BrushSprayLinkSize', 'SprayLinkSize', 'BrushSpraySizeSyncBrushSize', 'SpraySizeSyncBrushSize']
   );
   const rawSizeEff = getVal(
     p
@@ -1502,12 +1524,17 @@ function parseSprayConfig(
       : ['BrushSprayDensityEffector', 'SprayDensityEffector']
   );
   const rawDir = getVal(
-    p ? [`${p}BrushSprayDirection`, `${p}SprayDirection`] : ['BrushSprayDirection', 'SprayDirection']
+    p
+      ? [`${p}BrushSprayDirection`, `${p}SprayDirection`, `${p}RotationInSpray`]
+      : ['BrushSprayDirection', 'SprayDirection', 'BrushRotationInSpray']
   );
   const rawDirEff = getVal(
     p
-      ? [`${p}BrushSprayDirectionEffector`, `${p}SprayDirectionEffector`]
-      : ['BrushSprayDirectionEffector', 'SprayDirectionEffector']
+      ? [`${p}BrushSprayDirectionEffector`, `${p}SprayDirectionEffector`, `${p}RotationEffectorInSpray`]
+      : ['BrushSprayDirectionEffector', 'SprayDirectionEffector', 'BrushRotationEffectorInSpray']
+  );
+  const rawDirRandom = getVal(
+    p ? [`${p}RotationRandomInSpray`] : ['BrushRotationRandomInSpray']
   );
 
   const deviation =
@@ -1531,7 +1558,7 @@ function parseSprayConfig(
     bias,
   };
   if (typeof rawParticleSize === 'number' && rawParticleSize > 0) {
-    spray.particleSize = decodeCspBrushSize(rawParticleSize);
+    spray.particleSize = decodeCspBrushSize(rawParticleSize, rawParticleUnit);
   }
   if (rawLinkSize !== null) {
     spray.linkSize = Boolean(rawLinkSize);
@@ -1543,14 +1570,23 @@ function parseSprayConfig(
   if (typeof rawDir === 'number' && Number.isFinite(rawDir)) {
     spray.direction = ((rawDir % 360) + 360) % 360;
   }
-  if (dirDecoded.mode && dirDecoded.mode !== 'none') {
+  if (dirDecoded.mode && (dirDecoded.mode !== 'none' || rawDirEff !== null)) {
+    // An explicit "fixed direction" in the file must not fall back to the random default.
     spray.directionDynamics = dirDecoded.mode;
   }
   if (dirDecoded.sensor) {
     spray.directionSensor = dirDecoded.sensor;
   }
+  const dirRandom = normalizePercent01(rawDirRandom);
+  if (dirRandom !== undefined) {
+    spray.directionRandom = dirRandom;
+  }
   if (deviation !== undefined) {
     spray.deviation = deviation;
+  } else if (typeof rawSprayBias === 'number' && Number.isFinite(rawSprayBias)) {
+    // CSP "Spraying deviation": higher values gather particles at the center; the engine's
+    // deviation pulls toward the center when negative.
+    spray.deviation = -bias;
   }
   return spray;
 }
@@ -1650,6 +1686,8 @@ export async function parseSutExtractedData(
   let taper: CspTaperSettings | undefined = undefined;
   let dynamics: BrushDynamics | undefined = undefined;
   let isRibbon = false;
+  let ribbonRepeatMode: 'repeat' | 'reverse' | 'once' | undefined = undefined;
+  let dualRibbonRepeatMode: 'repeat' | 'reverse' | 'once' | undefined = undefined;
   let dualBrush = false;
   let dualBrushCompositeMode = 'multiply';
   let dualSize: number | undefined = undefined;
@@ -1921,35 +1959,67 @@ export async function parseSutExtractedData(
       if (rawRibbon !== null) {
         isRibbon = Boolean(rawRibbon);
       }
+      // A ribbon stretches its tip along the stroke; the tip order tells how it repeats.
+      if (isRibbon) {
+        ribbonRepeatMode = ribbonRepeatModeFromOrder(rawPatternOrder);
+      }
 
       // Color Jitter
-      const rawColorJitter = getVal(['BrushChangeBrushColor', 'BrushColorJitter']);
+      // Real CSP columns: "Change brush tip color" = BrushChangePatternColor (on/off) with
+      // BrushHueChange (total hue range in degrees, 0..360), BrushSaturationChange /
+      // BrushValueChange / BrushSubColor (percent, Value may be negative) and their *Effector
+      // BLOB sensors; "Change color per stroke" = BrushChangeStrokeColor with its own
+      // BrushStroke{Hue,Saturation,Value}Change / BrushStrokeSubColor amounts (no sensors).
+      const rawColorJitter = getVal([
+        'BrushChangePatternColor',
+        'BrushChangeBrushColor',
+        'BrushColorJitter',
+      ]);
+      const rawStrokeColorOn = getVal(['BrushChangeStrokeColor']);
+      const rawStrokeHue = getVal(['BrushStrokeHueChange']);
+      const rawStrokeSat = getVal(['BrushStrokeSaturationChange']);
+      const rawStrokeLum = getVal(['BrushStrokeValueChange']);
+      const rawStrokeSub = getVal(['BrushStrokeSubColor']);
       const rawColorPerStroke = getVal([
         'BrushChangeColorPerStroke',
         'BrushChangeBrushColorPerStroke',
         'ColorJitterPerStroke',
       ]);
-      const rawSubColorMix = getVal(['BrushSubColorMix', 'BrushMixSubColor', 'SubColorMix']);
+      const rawSubColorMix = getVal([
+        'BrushSubColor',
+        'BrushSubColorMix',
+        'BrushMixSubColor',
+        'SubColorMix',
+      ]);
       const subColorMixSensor = parseEffectorSensor(
-        getVal(['BrushSubColorMixEffector', 'SubColorMixEffector'])
+        getVal(['BrushSubColorEffector', 'BrushSubColorMixEffector', 'SubColorMixEffector'])
       );
+      const rawHueDegrees = getVal(['BrushHueChange']);
       const rawRandomHue = getVal(['BrushRandomHue', 'BrushHueJitter', 'RandomHue']);
       const hueJitterSensor = parseEffectorSensor(
-        getVal(['BrushRandomHueEffector', 'BrushHueEffector', 'RandomHueEffector'])
+        getVal([
+          'BrushHueChangeEffector',
+          'BrushRandomHueEffector',
+          'BrushHueEffector',
+          'RandomHueEffector',
+        ])
       );
       const rawRandomSat = getVal([
+        'BrushSaturationChange',
         'BrushRandomSaturation',
         'BrushSaturationJitter',
         'RandomSaturation',
       ]);
       const saturationJitterSensor = parseEffectorSensor(
         getVal([
+          'BrushSaturationChangeEffector',
           'BrushRandomSaturationEffector',
           'BrushSaturationEffector',
           'RandomSaturationEffector',
         ])
       );
       const rawRandomLum = getVal([
+        'BrushValueChange',
         'BrushRandomLuminance',
         'BrushRandomBrightness',
         'BrushLuminanceJitter',
@@ -1957,29 +2027,50 @@ export async function parseSutExtractedData(
       ]);
       const luminanceJitterSensor = parseEffectorSensor(
         getVal([
+          'BrushValueChangeEffector',
           'BrushRandomLuminanceEffector',
           'BrushRandomBrightnessEffector',
           'BrushLuminanceEffector',
           'RandomLuminanceEffector',
         ])
       );
+      const absPercent01 = (raw: unknown): number | undefined =>
+        typeof raw === 'number' && Number.isFinite(raw) ? normalizePercent01(Math.abs(raw)) : undefined;
 
       const hasColorJitterFields =
         rawColorJitter !== null ||
         rawColorPerStroke !== null ||
+        Boolean(rawStrokeColorOn) ||
         rawSubColorMix !== null ||
         rawRandomHue !== null ||
+        rawHueDegrees !== null ||
         rawRandomSat !== null ||
         rawRandomLum !== null ||
         Boolean(
           subColorMixSensor || hueJitterSensor || saturationJitterSensor || luminanceJitterSensor
         );
 
-      if (hasColorJitterFields) {
-        const subMix = normalizePercent01(rawSubColorMix) ?? 0;
-        const hueJ = normalizePercent01(rawRandomHue) ?? 0;
-        const satJ = normalizePercent01(rawRandomSat) ?? 0;
-        const lumJ = normalizePercent01(rawRandomLum) ?? 0;
+      const hueRange01 = (deg: unknown): number | undefined =>
+        typeof deg === 'number' && Number.isFinite(deg) ? clamp01(Math.abs(deg) / 360) : undefined;
+      const tipColorOff = rawColorJitter !== null && !rawColorJitter;
+
+      if (hasColorJitterFields && tipColorOff && Boolean(rawStrokeColorOn)) {
+        // Only "Change color per stroke" is on: one color per stroke from the stroke amounts.
+        dynamics = {
+          ...DEFAULT_BRUSH_DYNAMICS,
+          colorJitterEnabled: true,
+          colorJitterPerStroke: true,
+          foregroundBackgroundJitter: absPercent01(rawStrokeSub) ?? 0,
+          hueJitter: hueRange01(rawStrokeHue) ?? 0,
+          saturationJitter: absPercent01(rawStrokeSat) ?? 0,
+          brightnessJitter: absPercent01(rawStrokeLum) ?? 0,
+        };
+      } else if (hasColorJitterFields) {
+        const subMix = absPercent01(rawSubColorMix) ?? 0;
+        // hueJitter 1.0 = the whole 360° range (±180° around the color).
+        const hueJ = hueRange01(rawHueDegrees) ?? normalizePercent01(rawRandomHue) ?? 0;
+        const satJ = absPercent01(rawRandomSat) ?? 0;
+        const lumJ = absPercent01(rawRandomLum) ?? 0;
         const enabled =
           rawColorJitter !== null
             ? Boolean(rawColorJitter)
@@ -2331,6 +2422,9 @@ export async function parseSutExtractedData(
     if (rawDualRibbon !== null) {
       dualIsRibbon = Boolean(rawDualRibbon);
     }
+    if (dualIsRibbon) {
+      dualRibbonRepeatMode = ribbonRepeatModeFromOrder(rawDualPatternOrder);
+    }
 
     // Dual spray settings (prefer dualVariantValues if BrushUseSpray is set there, else primary DualBrushUseSpray*)
     if (dualMap && dualMap.size > 0) {
@@ -2666,6 +2760,7 @@ export async function parseSutExtractedData(
         subTips: dualSubTips.length > 1 ? dualSubTips : undefined,
         subTipOrder: dualSubTipOrder,
         isRibbon: dualIsRibbon,
+        ...(dualRibbonRepeatMode ? { ribbonRepeatMode: dualRibbonRepeatMode } : {}),
       }
     : undefined;
 
@@ -2771,6 +2866,7 @@ export async function parseSutExtractedData(
     taper,
     dynamics,
     isRibbon,
+    ...(ribbonRepeatMode ? { ribbonRepeatMode } : {}),
     pressureCurveGamma: 1.0,
     importWarnings: importWarnings.length > 0 ? importWarnings : undefined,
     importedAt: Date.now(),

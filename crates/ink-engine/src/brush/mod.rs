@@ -21,8 +21,8 @@ pub use config::{
 };
 pub(crate) use dynamics::evaluate_csp_sensor_channels;
 pub use dynamics::{
-    apply_color_dynamics, compute_csp_tilt_magnitude, compute_elliptical_step_distance,
-    compute_gap_adjusted_alpha, compute_tilt_azimuth_rad, compute_tip_stamp_dimensions,
+    apply_color_dynamics, apply_color_dynamics_scaled, compute_csp_tilt_magnitude,
+    compute_elliptical_step_distance, compute_gap_adjusted_alpha, compute_tilt_azimuth_rad, compute_tip_stamp_dimensions,
     evaluate_csp_sensor, resolve_dab_angle_rad, resolve_dab_angle_rad_independent,
     resolve_tip_flip_signs, select_sub_tip_index, CompiledSensorLuts, DabPaintTelemetry,
     GpuBrushDab, StrokeDabEmitter, MIN_DAB_HALF_PX,

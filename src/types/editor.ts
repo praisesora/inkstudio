@@ -270,15 +270,18 @@ export interface CspSpraySettings {
   enabled: boolean;
   size: number;
   density: number;
-  bias: number;
-  particleSize?: number; // CSP BrushSprayParticleSize
-  linkSize?: boolean; // CSP BrushSprayLinkSize
+  bias: number; // CSP BrushSprayBias / 100 (-1..1): higher = particles gather at the center
+  particleSize?: number; // CSP BrushSpraySize (px at the base brush size)
+  linkSize?: boolean; // CSP BrushSpraySizeSyncBrushSize
   sizeSensor?: CspSensorConfig; // CSP BrushSpraySizeEffector
   densitySensor?: CspSensorConfig; // CSP BrushSprayDensityEffector
-  direction?: number; // CSP BrushSprayDirection (degrees 0..360)
-  directionDynamics?: CspAngleDynamicsMode; // CSP BrushSprayDirectionEffector mode
-  directionSensor?: CspSensorConfig; // CSP BrushSprayDirectionEffector BLOB
-  deviation?: number; // CSP BrushSprayDeviation (-1..1)
+  direction?: number; // CSP BrushRotationInSpray (degrees 0..360)
+  directionDynamics?: CspAngleDynamicsMode; // CSP BrushRotationEffectorInSpray mode
+  directionSensor?: CspSensorConfig; // CSP particle direction effector BLOB (legacy form)
+  directionRandom?: number; // CSP BrushRotationRandomInSpray / 100 (0..1)
+  // Engine radial bias (-1..1): negative = toward the center, positive = toward the rim.
+  // From CSP files it is -bias.
+  deviation?: number;
 }
 
 export interface CspTaperSettings {
@@ -383,6 +386,7 @@ export interface CspDualBrushConfig {
   subTipImages?: HTMLImageElement[];
   subTipOrder?: CspSubTipOrder;
   isRibbon?: boolean;
+  ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
 }
 
 export interface CspSensorConfig {
