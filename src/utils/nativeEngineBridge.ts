@@ -170,6 +170,10 @@ export interface NativeEngineStatus {
   backend: string;
   compositionMode: string;
   logPath: string;
+  /** Log of the previous launch (survives a hard crash and restart). */
+  previousLogPath?: string;
+  /** CPU renderer forced because an earlier launch closed while DirectX 12 was starting. */
+  gpuCrashFallback?: boolean;
 }
 
 export interface NativeEngineDiagnostics {
@@ -3130,6 +3134,21 @@ export async function getNativeEngineStatus(): Promise<NativeEngineStatus | null
     return status ?? null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Forgets an earlier DirectX 12 start-up crash so the next launch tries the graphics card
+ * again instead of the CPU renderer. Returns an error message on failure.
+ */
+export async function retryNativeEngineGpu(): Promise<string | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  try {
+    const invoke = await getTauriInvoke();
+    await invoke('native_engine_retry_gpu');
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
   }
 }
 

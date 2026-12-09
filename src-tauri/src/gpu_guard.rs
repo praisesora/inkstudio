@@ -1,0 +1,174 @@
+//! Crash guard for the DX12 canvas engine start-up.
+//!
+//! A broken graphics driver can take the whole process down with a native fault inside device
+//! creation, shader compilation or the first present. No Rust panic hook or `catch_unwind` sees
+//! such a fault, so the in-process CPU fallback never runs and every launch crashes the same way.
+//!
+//! Before the engine tries DX12 we write a guard file. It is removed once the first frame is on
+//! screen, when start-up fails cleanly, or when the app shuts down normally. If the process dies
+//! first, the file survives, and later launches of the same app version start the CPU
+//! compatibility renderer and tell the user why. A new app version, or the user's "Try the
+//! graphics card again" button, gives DX12 a fresh chance.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+pub const GPU_GUARD_FILE: &str = "gpu_init_guard.txt";
+/// Written by `tablet_input` while a WinTab driver call is in flight (same folder).
+const WINTAB_GUARD_FILE: &str = "wintab_guard.txt";
+
+/// The guard was written by this launch and is still waiting for the first frame.
+static ARMED_THIS_LAUNCH: AtomicBool = AtomicBool::new(false);
+/// This launch runs the CPU renderer because an earlier launch died while DX12 was starting.
+static CRASH_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn guard_dir() -> PathBuf {
+    crate::native_engine::engine_log_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn guard_path() -> PathBuf {
+    guard_dir().join(GPU_GUARD_FILE)
+}
+
+fn fingerprint() -> String {
+    format!("app={}", env!("CARGO_PKG_VERSION"))
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Decides, from the files in `dir`, whether an earlier launch died while DX12 was starting.
+/// Removes a guard file that no longer applies.
+fn evaluate_guard(dir: &Path, fingerprint: &str) -> bool {
+    let guard = dir.join(GPU_GUARD_FILE);
+    let Ok(contents) = std::fs::read_to_string(&guard) else {
+        return false;
+    };
+    if contents.lines().next().map(str::trim) != Some(fingerprint) {
+        // Another app version wrote it: the new build may have fixed the problem.
+        let _ = std::fs::remove_file(&guard);
+        return false;
+    }
+    // The tablet probe starts while the DX12 guard is still armed. If the WinTab guard was
+    // written after ours, the process died inside the tablet driver: WinTab's own guard
+    // already skips that driver, so DX12 is not to blame.
+    let wintab = dir.join(WINTAB_GUARD_FILE);
+    if let (Some(gpu_time), Some(wintab_time)) = (modified(&guard), modified(&wintab)) {
+        if wintab_time >= gpu_time {
+            let _ = std::fs::remove_file(&guard);
+            return false;
+        }
+    }
+    true
+}
+
+/// Called once at start-up, before the engine preferences are built. Returns `true` when this
+/// launch must use the CPU renderer because an earlier one crashed while DX12 was starting.
+pub fn check_startup_crash_fallback() -> bool {
+    let blocked = evaluate_guard(&guard_dir(), &fingerprint());
+    CRASH_FALLBACK_ACTIVE.store(blocked, Ordering::SeqCst);
+    blocked
+}
+
+pub fn crash_fallback_active() -> bool {
+    CRASH_FALLBACK_ACTIVE.load(Ordering::SeqCst)
+}
+
+fn write_guard(dir: &Path, fingerprint: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(
+        dir.join(GPU_GUARD_FILE),
+        format!("{fingerprint}\nstarted_unix={stamp}\n"),
+    );
+}
+
+/// Writes the guard right before the engine tries DX12.
+pub fn arm() {
+    write_guard(&guard_dir(), &fingerprint());
+    ARMED_THIS_LAUNCH.store(true, Ordering::SeqCst);
+}
+
+/// Removes the guard this launch wrote. Leaves a guard from a crashed launch in place, so the
+/// CPU fallback keeps applying to later launches.
+pub fn disarm() {
+    if ARMED_THIS_LAUNCH.swap(false, Ordering::SeqCst) {
+        let _ = std::fs::remove_file(guard_path());
+    }
+}
+
+/// The user asked to try the graphics card again: forget the crash so the next launch uses DX12.
+pub fn clear_for_retry() -> Result<(), String> {
+    ARMED_THIS_LAUNCH.store(false, Ordering::SeqCst);
+    match std::fs::remove_file(guard_path()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed to remove {}: {e}", guard_path().display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "inkstudio_gpu_guard_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn no_guard_means_no_fallback() {
+        let dir = temp_dir("none");
+        assert!(!evaluate_guard(&dir, "app=1"));
+    }
+
+    #[test]
+    fn surviving_guard_of_same_version_forces_cpu_and_stays() {
+        let dir = temp_dir("same");
+        write_guard(&dir, "app=1");
+        assert!(evaluate_guard(&dir, "app=1"));
+        // Still blocked on the launch after that.
+        assert!(evaluate_guard(&dir, "app=1"));
+        assert!(dir.join(GPU_GUARD_FILE).exists());
+    }
+
+    #[test]
+    fn guard_from_another_version_is_dropped() {
+        let dir = temp_dir("version");
+        write_guard(&dir, "app=1");
+        assert!(!evaluate_guard(&dir, "app=2"));
+        assert!(!dir.join(GPU_GUARD_FILE).exists());
+    }
+
+    #[test]
+    fn crash_inside_tablet_driver_does_not_block_dx12() {
+        let dir = temp_dir("wintab_newer");
+        write_guard(&dir, "app=1");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join(WINTAB_GUARD_FILE), "fingerprint\n").unwrap();
+        assert!(!evaluate_guard(&dir, "app=1"));
+        assert!(!dir.join(GPU_GUARD_FILE).exists());
+    }
+
+    #[test]
+    fn old_wintab_block_does_not_hide_a_dx12_crash() {
+        let dir = temp_dir("wintab_older");
+        std::fs::write(dir.join(WINTAB_GUARD_FILE), "fingerprint\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_guard(&dir, "app=1");
+        assert!(evaluate_guard(&dir, "app=1"));
+    }
+}

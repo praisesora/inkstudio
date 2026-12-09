@@ -130,6 +130,10 @@ pub struct NativeEngineStatusPayload {
     pub backend: String,
     pub composition_mode: String,
     pub log_path: String,
+    /// Log of the launch before this one, kept so a crash's last lines survive the restart.
+    pub previous_log_path: String,
+    /// The canvas runs on the CPU renderer because an earlier launch died while DX12 started.
+    pub gpu_crash_fallback: bool,
 }
 
 static FALLBACK_RETOUCH_SESSION: LazyLock<Arc<Mutex<RetouchSession>>> =
@@ -156,11 +160,20 @@ pub fn engine_log_path() -> PathBuf {
         .join("engine.log")
 }
 
+/// The previous launch's `engine.log`, moved aside by [`reset_engine_log`].
+pub fn previous_engine_log_path() -> PathBuf {
+    engine_log_path().with_file_name("engine.prev.log")
+}
+
 pub fn reset_engine_log(header: &str) {
     let path = engine_log_path();
     let _guard = ENGINE_LOG_LOCK.lock();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    // Keep the last launch's log: after a hard crash it holds the only trace of what happened.
+    if path.exists() {
+        let _ = std::fs::rename(&path, previous_engine_log_path());
     }
     if let Ok(mut f) = std::fs::File::create(&path) {
         let _ = writeln!(f, "{header}");
@@ -193,8 +206,11 @@ pub fn clear_init_error() {
 }
 
 /// Maps `StartupPerformanceConfig` into native `ink-engine` DX12 adapter preferences.
+/// `crash_fallback` forces the CPU renderer after a launch that died while DX12 was starting
+/// (see [`crate::gpu_guard`]); `INK_ENGINE_BACKEND` still overrides it for diagnostics.
 pub fn gpu_prefs_from_startup_config(
     cfg: &crate::system_perf::StartupPerformanceConfig,
+    crash_fallback: bool,
 ) -> GpuInitPreferences {
     let power_preference = match cfg.gpu_power_preference.as_str() {
         "low-power" => GpuPowerPreference::LowPower,
@@ -206,7 +222,7 @@ pub fn gpu_prefs_from_startup_config(
     // means the same. Both run the CPU compatibility renderer instead of the slow WARP adapter;
     // WARP itself is only reachable for debugging via `INK_ENGINE_BACKEND=warp`.
     let force_cpu_renderer =
-        cfg.engine_software_adapter || cfg.desktop_graphics_api == "warp";
+        cfg.engine_software_adapter || cfg.desktop_graphics_api == "warp" || crash_fallback;
     GpuInitPreferences {
         power_preference,
         force_software_adapter: false,
@@ -232,6 +248,8 @@ pub fn get_status() -> NativeEngineStatusPayload {
         backend: diag.backend,
         composition_mode: diag.composition_mode,
         log_path: engine_log_path().to_string_lossy().into_owned(),
+        previous_log_path: previous_engine_log_path().to_string_lossy().into_owned(),
+        gpu_crash_fallback: crate::gpu_guard::crash_fallback_active(),
     }
 }
 
@@ -299,7 +317,7 @@ mod win_host {
         UnhookWindowsHookEx, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GW_HWNDPREV, HHOOK, MSG,
         MSLLHOOKSTRUCT, SIZE_MINIMIZED, SM_SWAPBUTTON, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE,
         WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
         WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_QUIT, WM_SIZE,
         WM_WINDOWPOSCHANGED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
@@ -1511,6 +1529,11 @@ mod win_host {
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 request_mouse_hook_state_reset();
             }
+            // Windows is shutting down or logging off and may end the process without the app's
+            // normal exit path: that is not a graphics driver crash.
+            WM_ENDSESSION if wparam != 0 => {
+                crate::gpu_guard::disarm();
+            }
             WM_ACTIVATE => {
                 let active_state = (wparam & 0xFFFF) as u32;
                 let minimized_flag = ((wparam >> 16) & 0xFFFF) != 0;
@@ -1595,9 +1618,18 @@ mod win_host {
             env!("CARGO_PKG_VERSION")
         ));
         log_engine_line(&format!(
-            "Starting native DX12 initialization (power_preference={:?}, force_software_adapter={})",
-            gpu_preferences.power_preference, gpu_preferences.force_software_adapter
+            "Starting native DX12 initialization (power_preference={:?}, force_software_adapter={}, force_cpu_renderer={})",
+            gpu_preferences.power_preference,
+            gpu_preferences.force_software_adapter,
+            gpu_preferences.force_cpu_renderer
         ));
+        if crate::gpu_guard::crash_fallback_active() {
+            log_engine_line(&format!(
+                "The previous launch closed while DX12 was starting (guard file {}); using the CPU compatibility renderer. That launch's log: {}",
+                crate::gpu_guard::guard_path().display(),
+                previous_engine_log_path().display()
+            ));
+        }
 
         let hwnd = match main_window.hwnd() {
             Ok(h) => h,
@@ -1758,9 +1790,15 @@ mod win_host {
                     gpu_preferences,
                     ..EngineConfig::default()
                 };
+                // A driver fault from here to the first frame kills the process outright: the
+                // guard file then tells the next launch to start on the CPU renderer.
+                if !gpu_preferences.force_cpu_renderer {
+                    crate::gpu_guard::arm();
+                }
                 let (engine, producers) = match EngineHandle::spawn(target, engine_cfg) {
                     Ok(pair) => pair,
                     Err(err) => {
+                        crate::gpu_guard::disarm();
                         record_init_error(&err);
                         dcomp.clear_content();
                         mark_init_finished();
@@ -1771,6 +1809,7 @@ mod win_host {
                 };
 
                 if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    crate::gpu_guard::disarm();
                     engine.shutdown();
                     dcomp.clear_content();
                     mark_init_finished();
@@ -1882,6 +1921,7 @@ mod win_host {
                                             diag.composition_mode = mode_for_events.clone();
                                             if !logged_first_present && diag.total_frames_rendered > 0 {
                                                 logged_first_present = true;
+                                                crate::gpu_guard::disarm();
                                                 log_engine_line(&format!(
                                                     "First DX12 frame presented (swapchain={}x{}, adapter='{}')",
                                                     diag.swapchain_width,
@@ -2129,6 +2169,7 @@ mod win_host {
 
     pub fn shutdown() {
         SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        crate::gpu_guard::disarm();
         ENGINE_ACTIVE.store(false, Ordering::SeqCst);
         PENDING_VRAM_BUDGET_BYTES.store(0, Ordering::Release);
         invalidate_cached_client_rect();

@@ -292,6 +292,11 @@ export const ES_COMMON: TranslationDictionary = {
   'Select a layer to transform': 'Selecciona una capa para transformar',
   'Nothing to transform on selected layer': 'No hay nada que transformar en la capa seleccionada',
   'Mesh, Puppet and Cage warps need the graphics card (DirectX 12). In CPU Compatibility Mode use Free Transform or Perspective.': 'Las deformaciones de malla, marioneta y caja necesitan la tarjeta gráfica (DirectX 12). En el Modo de compatibilidad CPU usa Transformación libre o Perspectiva.',
+  'Canvas is running in CPU Compatibility Mode': 'El lienzo funciona en el Modo de compatibilidad CPU',
+  'Ink Studio closed unexpectedly while starting your graphics card last time, so the canvas is now drawn on the processor. Everything works, but big brushes may be slower. If you have updated your graphics driver, you can try the graphics card again.': 'La última vez Ink Studio se cerró inesperadamente al iniciar tu tarjeta gráfica, así que ahora el lienzo se dibuja con el procesador. Todo funciona, pero los pinceles grandes pueden ir más lentos. Si has actualizado el controlador gráfico, puedes volver a probar la tarjeta gráfica.',
+  'Try Graphics Card Again & Restart': 'Probar la tarjeta gráfica y reiniciar',
+  'Please restart Ink Studio to use the graphics card again.': 'Reinicia Ink Studio para volver a usar la tarjeta gráfica.',
+  'Restarting...': 'Reiniciando...',
 
   // Layers
   'Delete Layers': 'Eliminar capas',

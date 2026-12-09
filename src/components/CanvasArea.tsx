@@ -13,6 +13,7 @@ import { useCanvasPointerHandlers } from './canvasArea/useCanvasPointerHandlers'
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
 import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
+import { GpuCrashFallbackNotice } from './canvasArea/GpuCrashFallbackNotice';
 import { useNativeEngineViewport } from '../hooks/useNativeEngineViewport';
 
 export { extractCoalescedEvents };
@@ -403,6 +404,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         nativeActive={nativeActive}
         hasOpenDocument={hasOpenDocument}
       />
+      <GpuCrashFallbackNotice />
 
       {/* Viewport-Space Overlays & HUD */}
       <CanvasViewportHud

@@ -148,6 +148,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
         ? `Crash: ${crashMessage}`
         : `Error: ${status.initError || 'Unknown initialization failure'}`,
       `Log File: ${status.logPath || 'unavailable'}`,
+      `Previous Launch Log: ${status.previousLogPath || 'unavailable'}`,
     ].join('\n');
     try {
       await navigator.clipboard.writeText(diagText);

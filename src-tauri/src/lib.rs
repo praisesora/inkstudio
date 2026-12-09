@@ -3,6 +3,7 @@ mod dcomp_host;
 mod deep_link;
 mod doc_wire;
 mod file_open;
+mod gpu_guard;
 mod native_docs;
 mod native_engine;
 mod native_tools;
@@ -1268,6 +1269,12 @@ async fn native_engine_is_active() -> bool {
 #[tauri::command]
 fn native_engine_get_status() -> native_engine::NativeEngineStatusPayload {
     native_engine::get_status()
+}
+
+/// Forgets a DX12 start-up crash so the next launch tries the graphics card again.
+#[tauri::command]
+fn native_engine_retry_gpu() -> Result<(), String> {
+    gpu_guard::clear_for_retry()
 }
 
 #[tauri::command]
@@ -2927,6 +2934,10 @@ fn install_crash_panic_hook() {
             native_engine::log_engine_line(&format!(
                 "PANIC on thread '{thread_name}' at {location}: {payload}"
             ));
+            // A Rust panic is a bug in our code, not a graphics driver fault: don't let it send
+            // the next launch to the CPU renderer. (Engine-thread panics are already caught and
+            // fall back to the CPU renderer in-process.)
+            gpu_guard::disarm();
             prev(info);
         }));
     });
@@ -2981,7 +2992,9 @@ pub fn run() {
         std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
     }
 
-    let startup_gpu_prefs = native_engine::gpu_prefs_from_startup_config(&startup_perf);
+    let startup_crash_fallback = gpu_guard::check_startup_crash_fallback();
+    let startup_gpu_prefs =
+        native_engine::gpu_prefs_from_startup_config(&startup_perf, startup_crash_fallback);
     let startup_vram_budget_bytes = system_perf::resolve_initial_vram_budget_bytes(&startup_perf);
 
     let builder = tauri::Builder::default();
@@ -3209,6 +3222,7 @@ pub fn run() {
             native_engine_push_touch_samples,
             native_engine_is_active,
             native_engine_get_status,
+            native_engine_retry_gpu,
             native_engine_is_stroke_active,
             native_engine_set_viewport,
             native_engine_set_occluded_rects,

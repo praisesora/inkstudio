@@ -292,6 +292,11 @@ export const JA_COMMON: TranslationDictionary = {
   'Select a layer to transform': '変形するレイヤーを選択してください',
   'Nothing to transform on selected layer': '選択中のレイヤーに変形できる内容がありません',
   'Mesh, Puppet and Cage warps need the graphics card (DirectX 12). In CPU Compatibility Mode use Free Transform or Perspective.': 'メッシュ変形・パペットワープ・ケージ変形にはグラフィックカード（DirectX 12）が必要です。CPU互換モードでは自由変形またはパースを使用してください。',
+  'Canvas is running in CPU Compatibility Mode': 'キャンバスはCPU互換モードで動作しています',
+  'Ink Studio closed unexpectedly while starting your graphics card last time, so the canvas is now drawn on the processor. Everything works, but big brushes may be slower. If you have updated your graphics driver, you can try the graphics card again.': '前回、グラフィックカードの起動中にInk Studioが予期せず終了したため、現在キャンバスはプロセッサーで描画されています。すべての機能は使えますが、大きなブラシは遅くなることがあります。グラフィックドライバーを更新した場合は、もう一度グラフィックカードを試せます。',
+  'Try Graphics Card Again & Restart': 'グラフィックカードを再試行して再起動',
+  'Please restart Ink Studio to use the graphics card again.': 'グラフィックカードを再び使うにはInk Studioを再起動してください。',
+  'Restarting...': '再起動中...',
 
   // Layers
   'Delete Layers': 'レイヤーを削除',
