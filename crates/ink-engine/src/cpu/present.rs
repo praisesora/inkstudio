@@ -534,6 +534,7 @@ mod dcomp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::CompositionCommitStatus;
 
     #[test]
     fn headless_presenter_counts_frames_and_skips_empty() {
