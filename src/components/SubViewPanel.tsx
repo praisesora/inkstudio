@@ -126,14 +126,20 @@ function readLocalImageFile(
       }
       const img = new Image();
       img.onload = () => {
+        const width = img.naturalWidth || img.width || 1;
+        const height = img.naturalHeight || img.height || 1;
+        releaseDecodedSubViewImage(img);
         resolve({
           name: file.name || translateCtx('subView', 'Reference'),
           src: dataUrl,
-          width: img.naturalWidth || img.width || 1,
-          height: img.naturalHeight || img.height || 1,
+          width,
+          height,
         });
       };
-      img.onerror = () => reject(new Error(`Unsupported image format: ${file.name}`));
+      img.onerror = () => {
+        releaseDecodedSubViewImage(img);
+        reject(new Error(`Unsupported image format: ${file.name}`));
+      };
       img.src = dataUrl;
     };
     reader.readAsDataURL(file);
@@ -195,6 +201,21 @@ function releaseSubViewCanvas(canvas: HTMLCanvasElement | null | undefined): voi
   if (!canvas) return;
   if (canvas.width !== 0) canvas.width = 0;
   if (canvas.height !== 0) canvas.height = 0;
+}
+
+/**
+ * Drops a full-resolution decoded `<img>` as soon as its pixels were copied into the bounded
+ * downscaled canvas, instead of keeping the decoded bitmap (and its data-URL `src`) referenced
+ * until the next item change or panel unmount.
+ */
+export function releaseDecodedSubViewImage(img: HTMLImageElement): void {
+  img.onload = null;
+  img.onerror = null;
+  try {
+    img.removeAttribute('src');
+  } catch {
+    // ignore
+  }
 }
 
 function fingerprintSubViewSrc(src: string | undefined): string {
@@ -486,6 +507,9 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             ctx.clearRect(0, 0, w, h);
             ctx.drawImage(img, 0, 0, w, h);
           }
+          releaseDecodedSubViewImage(img);
+          const pendingIdx = pendingImages.indexOf(img);
+          if (pendingIdx >= 0) pendingImages.splice(pendingIdx, 1);
           const prev = sourceCanvasMapRef.current.get(itemId);
           if (prev && prev.canvas !== off) {
             releaseSubViewCanvas(prev.canvas);
@@ -513,8 +537,9 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           }
         };
         img.onerror = () => {
-          img.onload = null;
-          img.onerror = null;
+          releaseDecodedSubViewImage(img);
+          const pendingIdx = pendingImages.indexOf(img);
+          if (pendingIdx >= 0) pendingImages.splice(pendingIdx, 1);
           if (cancelled) return;
           const prev = sourceCanvasMapRef.current.get(itemId);
           releaseSubViewCanvas(prev?.canvas);

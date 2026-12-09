@@ -496,6 +496,25 @@ export class TimelapseRecorderManager {
     for (const l of this.listeners) l();
   }
 
+  /**
+   * Drops the capture canvas backing store (up to ~33 MB at 4K capture size) once no session is
+   * recording or capturing, instead of keeping it alive for the rest of the app's lifetime.
+   */
+  private releaseCaptureCanvasIfIdle(): void {
+    if (!this.captureCanvas) return;
+    for (const s of this.sessions.values()) {
+      if (s.enabled || s.pendingCapture) return;
+    }
+    this.captureCanvas.width = 0;
+    this.captureCanvas.height = 0;
+    this.captureCanvas = null;
+  }
+
+  /** Test/diagnostic hook: whether the capture canvas is currently allocated. */
+  public hasCaptureCanvas(): boolean {
+    return this.captureCanvas !== null;
+  }
+
   public isRecording(documentId: string | null): boolean {
     if (!documentId) return false;
     return this.sessions.get(documentId)?.enabled ?? false;
@@ -549,6 +568,9 @@ export class TimelapseRecorderManager {
       clearTimeout(sess.trailingTimer);
       sess.trailingTimer = null;
       sess.pendingTrailingArgs = null;
+    }
+    if (!enabled) {
+      this.releaseCaptureCanvasIfIdle();
     }
     if (enabled || sess.frames.length > 0) {
       saveDocumentRecordingLink({ recordingId: sess.recordingId, docId: documentId });
@@ -715,6 +737,7 @@ export class TimelapseRecorderManager {
     }
     sess.generation++;
     this.sessions.delete(documentId);
+    this.releaseCaptureCanvasIfIdle();
     this.notify();
   }
 
@@ -740,6 +763,7 @@ export class TimelapseRecorderManager {
       await sess.writeQueue.catch(() => {});
     }
     await deletePersistedRecording(recordingId);
+    this.releaseCaptureCanvasIfIdle();
     this.notify();
   }
 
@@ -1510,6 +1534,7 @@ export class TimelapseRecorderManager {
         if (sess.pendingCapturePromise === run) {
           sess.pendingCapturePromise = null;
         }
+        this.releaseCaptureCanvasIfIdle();
       }
     })();
 
@@ -1847,6 +1872,12 @@ export class TimelapseRecorderManager {
       // Release the export-sized backing store right away instead of waiting for GC.
       canvas.width = 0;
       canvas.height = 0;
+      chunks.length = 0;
+      if (wmImg) {
+        wmImg.onload = null;
+        wmImg.onerror = null;
+        wmImg.src = '';
+      }
     }
 
     return {

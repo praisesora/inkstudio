@@ -15,7 +15,11 @@ import {
   saveActiveDecorationPresetId,
   saveActivePresetId,
 } from './brushPresetManager';
-import { isBuiltinBrushDeleted, prepareBrushSettingsForCsp } from './brushStorage';
+import {
+  getCustomBrushPreviewUrl,
+  isBuiltinBrushDeleted,
+  prepareBrushSettingsForCsp,
+} from './brushStorage';
 import { toolStoreActions } from '../stores';
 
 export const DND_BRUSH_MIME = 'application/x-inkstudio-brush';
@@ -165,7 +169,7 @@ export function resolveQuickBrush(
 
   const custom = customBrushes.find((b) => b.id === presetId || b.id === resolvedId);
   if (custom) {
-    const tipDataUrl = custom.tipDataUrl || custom.subTips?.[0]?.dataUrl;
+    const tipDataUrl = getCustomBrushPreviewUrl(custom);
     const staticAngle =
       !custom.angleDynamics || custom.angleDynamics === 'none' ? (custom.angle ?? 0) : 0;
     const rawCustomCategory = custom.category as string | undefined;

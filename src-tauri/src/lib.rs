@@ -2740,7 +2740,9 @@ pub fn run() {
             _ => HANDWRITING_DISABLE_FLAG.to_string(),
         };
         for flag in system_perf::build_webview_perf_args(&startup_perf) {
-            if !merged.contains(&flag) {
+            // A user-supplied --js-flags (env var) wins: Chromium keeps only the last one.
+            let user_js_flags = flag.starts_with("--js-flags=") && merged.contains("--js-flags=");
+            if !merged.contains(&flag) && !user_js_flags {
                 merged.push(' ');
                 merged.push_str(&flag);
             }

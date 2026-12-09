@@ -51,6 +51,7 @@ import {
 import {
   deleteBuiltinBrush,
   deleteCustomBrush,
+  getCustomBrushPreviewUrl,
   getDeletedBuiltinBrushIds,
   restoreAllBuiltinBrushes,
   saveCustomBrush,
@@ -193,7 +194,7 @@ const SubToolTipDab: React.FC<{
   const gradId = useId();
 
   if (custom) {
-    const customTipUrl = custom.tipDataUrl || custom.subTips?.[0]?.dataUrl;
+    const customTipUrl = getCustomBrushPreviewUrl(custom);
     const thickness = custom.thickness ?? 1;
     const thicknessVertical = Boolean(custom.thicknessVertical);
     const angleDynamics = custom.angleDynamics;
@@ -379,7 +380,7 @@ function renderBuiltinIcon(icon: BuiltinBrushDefinition['icon']) {
 }
 
 function buildCustomBrushPreviewSettings(custom: CspBrush): Partial<BrushSettings> {
-  const tipDataUrl = custom.tipDataUrl || custom.subTips?.[0]?.dataUrl;
+  const tipDataUrl = getCustomBrushPreviewUrl(custom);
   return {
     ...NEUTRAL_BRUSH_DEFAULTS,
     preset: custom.id,
@@ -1006,7 +1007,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
           ? t('{badge} brush', { badge: td(builtin.badge) })
           : t('Default brush');
       const previewImageUrl = custom
-        ? custom.tipDataUrl || custom.subTips?.[0]?.dataUrl
+        ? getCustomBrushPreviewUrl(custom)
         : builtin
           ? resolveBuiltinTipThumbnailUrl(builtin)
           : undefined;
@@ -1552,7 +1553,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       sizeClass = 'w-3.5 h-3.5'
     ) => {
       if (custom) {
-        const customTipUrl = custom.tipDataUrl || custom.subTips?.[0]?.dataUrl;
+        const customTipUrl = getCustomBrushPreviewUrl(custom);
         return customTipUrl ? (
           <img
             src={customTipUrl}

@@ -2,8 +2,12 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { CspBrush } from '../../types/editor';
 import {
   BRUSH_INDEX_LS_KEY,
+  MAX_HYDRATED_CUSTOM_BRUSHES,
   deleteCustomBrush,
+  getCachedCustomBrushes,
+  hydrateCustomBrush,
   loadCustomBrushes,
+  prepareBrushSettingsForCsp,
   resetBrushStorageCache,
   saveCustomBrush,
 } from '../brushStorage';
@@ -82,6 +86,27 @@ function createFakeIndexedDB() {
                 const map = stores!.get(sName)!;
                 return {
                   getAll: () => makeRequest(() => Array.from(map.values()).map((v) => structuredClone(v))),
+                  openCursor: () => {
+                    const values = Array.from(map.values()).map((v) => structuredClone(v));
+                    let index = 0;
+                    const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    const step = () =>
+                      queueMicrotask(() => {
+                        req.result =
+                          index < values.length
+                            ? {
+                                value: values[index],
+                                continue: () => {
+                                  index += 1;
+                                  step();
+                                },
+                              }
+                            : null;
+                        req.onsuccess?.({ target: req });
+                      });
+                    step();
+                    return req;
+                  },
                   get: (key: string) => makeRequest(() => (map.has(key) ? structuredClone(map.get(key)) : undefined)),
                   put: (val: any) =>
                     makeRequest(() => {
@@ -222,13 +247,18 @@ describe('Storage Safety, IndexedDB Migration & QuotaExceededError Handling', ()
     expect(lsRaw).not.toContain('data:image/');
     expect(lsRaw.length).toBeLessThan(1000);
 
-    // Reload from IndexedDB after clearing memory cache
+    // Reload from IndexedDB after clearing memory cache: the list holds metadata only,
+    // the tips come back from IndexedDB when the brush is used.
     resetBrushStorageCache();
     const loaded = await loadCustomBrushes();
     expect(loaded).toHaveLength(1);
-    expect(loaded[0].tipDataUrl).toBe(heavyTip);
-    expect(loaded[0].paperTexture).toBe(heavyPaper);
-    expect(loaded[0].subTips?.[0].dataUrl).toBe(heavyTip);
+    expect(loaded[0].tipDataUrl).toBeUndefined();
+    expect(loaded[0].deferredAssetsId).toBe('csp-heavy-1');
+    const full = await hydrateCustomBrush('csp-heavy-1');
+    expect(full?.tipDataUrl).toBe(heavyTip);
+    expect(full?.paperTexture).toBe(heavyPaper);
+    expect(full?.subTips?.[0].dataUrl).toBe(heavyTip);
+    expect(full?.deferredAssetsId).toBeUndefined();
 
     await deleteCustomBrush('csp-heavy-1');
     resetBrushStorageCache();
@@ -262,12 +292,89 @@ describe('Storage Safety, IndexedDB Migration & QuotaExceededError Handling', ()
 
     const loaded = await loadCustomBrushes();
     expect(loaded).toHaveLength(1);
-    expect(loaded[0].tipDataUrl).toBe(legacyTip);
+    expect(loaded[0].tipDataUrl).toBeUndefined();
+    expect((await hydrateCustomBrush('csp-legacy-1'))?.tipDataUrl).toBe(legacyTip);
 
     // localStorage must now be purged of data URLs
     const cleanedLs = localStorage.getItem(BRUSH_INDEX_LS_KEY) || '';
     expect(cleanedLs).toContain('csp-legacy-1');
     expect(cleanedLs).not.toContain('data:image/');
+  });
+
+  const makeHeavyBrush = (id: string, fill: string): CspBrush => ({
+    id,
+    name: `Brush ${id}`,
+    tipDataUrl: 'data:image/png;base64,' + fill.repeat(30_000),
+    subTips: [{ dataUrl: 'data:image/png;base64,' + fill.repeat(12_000), width: 32, height: 32 }],
+    paperTexture: 'data:image/png;base64,' + fill.repeat(9_000),
+    size: 20,
+    minSizeFactor: 0.1,
+    opacity: 1,
+    flow: 1,
+    spacing: 0.05,
+    hardness: 0.9,
+    thickness: 1,
+    angle: 0,
+    usePressure: true,
+    smoothing: true,
+    stabilization: 8,
+    importedAt: 1,
+  });
+  const loadedTipChars = () =>
+    getCachedCustomBrushes().reduce(
+      (n, b) =>
+        n +
+        (b.tipDataUrl?.length ?? 0) +
+        (b.paperTexture?.length ?? 0) +
+        (b.subTips ?? []).reduce((m, st) => m + st.dataUrl.length, 0),
+      0
+    );
+
+  it('keeps only the last few of 50 imported CSP brushes fully loaded in memory', async () => {
+    for (let i = 0; i < 50; i += 1) {
+      await saveCustomBrush(makeHeavyBrush(`csp-bulk-${i}`, String.fromCharCode(65 + (i % 26))));
+    }
+    const list = getCachedCustomBrushes();
+    expect(list).toHaveLength(50);
+    const full = list.filter((b) => b.tipDataUrl);
+    expect(full.length).toBe(MAX_HYDRATED_CUSTOM_BRUSHES);
+    expect(full.map((b) => b.id)).toEqual(['csp-bulk-46', 'csp-bulk-47', 'csp-bulk-48', 'csp-bulk-49']);
+    expect(list.filter((b) => b.deferredAssetsId)).toHaveLength(50 - MAX_HYDRATED_CUSTOM_BRUSHES);
+    const perBrush = 30_000 + 12_000 + 9_000;
+    expect(loadedTipChars()).toBeLessThan(perBrush * (MAX_HYDRATED_CUSTOM_BRUSHES + 1));
+
+    // After a restart nothing is loaded until a brush is used.
+    resetBrushStorageCache();
+    await loadCustomBrushes();
+    expect(loadedTipChars()).toBe(0);
+    const settings = await prepareBrushSettingsForCsp(
+      getCachedCustomBrushes().find((b) => b.id === 'csp-bulk-3')!
+    );
+    expect(settings.customTipDataUrl).toBe('data:image/png;base64,' + 'D'.repeat(30_000));
+    expect(settings.subTips?.[0].dataUrl).toBe('data:image/png;base64,' + 'D'.repeat(12_000));
+    expect(settings.paperTexture).toBe('data:image/png;base64,' + 'D'.repeat(9_000));
+    expect(getCachedCustomBrushes().find((b) => b.id === 'csp-bulk-3')?.tipDataUrl).toBeDefined();
+  });
+
+  it('never drops stored tips when a lightweight brush entry (or a copy of it) is saved', async () => {
+    await saveCustomBrush(makeHeavyBrush('csp-light-1', 'Q'));
+    resetBrushStorageCache();
+    await loadCustomBrushes();
+    const light = getCachedCustomBrushes()[0];
+    expect(light.tipDataUrl).toBeUndefined();
+
+    await saveCustomBrush({ ...light, name: 'Renamed' });
+    await saveCustomBrush({ ...light, id: 'csp-light-copy', name: 'Copy' });
+
+    resetBrushStorageCache();
+    await loadCustomBrushes();
+    const renamed = await hydrateCustomBrush('csp-light-1');
+    expect(renamed?.name).toBe('Renamed');
+    expect(renamed?.tipDataUrl).toBe('data:image/png;base64,' + 'Q'.repeat(30_000));
+    const copy = await hydrateCustomBrush('csp-light-copy');
+    expect(copy?.name).toBe('Copy');
+    expect(copy?.paperTexture).toBe('data:image/png;base64,' + 'Q'.repeat(9_000));
+    expect(copy?.deferredAssetsId).toBeUndefined();
   });
 
   it('stores SubView reference images in IndexedDB, keeping only lightweight metadata in localStorage', async () => {

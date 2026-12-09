@@ -45,7 +45,12 @@ import {
   DEFAULT_BRUSH_PRESET_ID,
 } from '../utils/brushPresetManager';
 import { DEFAULT_DECORATION_PRESET_ID } from '../utils/presetBrushes';
-import { preloadTipImage } from '../utils/brushStorage';
+import {
+  getCachedCustomBrushes,
+  pickBrushAssetSettings,
+  preloadTipImage,
+  prepareBrushSettingsForCsp,
+} from '../utils/brushStorage';
 import { enforceColorMode, isValidHex } from '../utils/colorUtils';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from '../utils/safeStorage';
 import { createStore } from './createStore';
@@ -457,6 +462,20 @@ function buildRestoredBrushSettings(
 export function hydrateMissingBrushImages(settings: BrushSettings): void {
   const presetId = settings.preset;
   if (!presetId) return;
+
+  // Lazily stored custom brush: its tips/textures are still in IndexedDB, load them first.
+  const deferredCustom = getCachedCustomBrushes().find(
+    (b) => b.id === presetId && b.deferredAssetsId
+  );
+  if (deferredCustom) {
+    void prepareBrushSettingsForCsp(deferredCustom)
+      .then((prepared) => {
+        if (useToolStore.getState().brushSettings.preset !== presetId) return;
+        toolStoreActions.updateBrushSettings(pickBrushAssetSettings(prepared));
+      })
+      .catch(() => {});
+    return;
+  }
 
   const missingTipUrl = !settings.customTipImage && settings.customTipDataUrl ? settings.customTipDataUrl : undefined;
   const dualTipUrl = settings.dualTipDataUrl || settings.dualBrushConfig?.tipDataUrl;

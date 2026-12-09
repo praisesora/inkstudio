@@ -29,6 +29,7 @@ import { getEffectiveBrushSettings } from './brushPresetManager';
 import {
   deleteCustomBrush,
   getCachedCustomBrushes,
+  hydrateCustomBrush,
   loadCustomBrushes,
   prepareBrushSettingsForCsp,
   saveCustomBrush,
@@ -528,7 +529,7 @@ export function buildExportableBrush(
       }))
     : undefined;
 
-  return {
+  const exported: CspBrush = {
     id: existingCustom?.id || `inkb-${presetId}`,
     name,
     category: existingCustom?.category,
@@ -659,6 +660,36 @@ export function buildExportableBrush(
     importWarnings: merged.importWarnings ?? existingCustom?.importWarnings,
     importedAt: Date.now(),
   };
+  if (existingCustom?.previewTipDataUrl) {
+    exported.previewTipDataUrl = existingCustom.previewTipDataUrl;
+  }
+  // Lazily stored source: tips it lacks are filled in from IndexedDB on save / export.
+  if (existingCustom?.deferredAssetsId) {
+    exported.deferredAssetsId = existingCustom.deferredAssetsId;
+  }
+  return exported;
+}
+
+/** Fills tips/textures of a lazily stored brush (or a copy of one) before it leaves the app. */
+async function resolveDeferredBrushAssets(brush: CspBrush): Promise<CspBrush> {
+  if (!brush.deferredAssetsId) return brush;
+  const source = await hydrateCustomBrush(brush.deferredAssetsId).catch(() => null);
+  const { deferredAssetsId: _deferred, ...own } = brush;
+  if (!source || source.deferredAssetsId) return own;
+  const out: CspBrush = { ...own };
+  out.tipDataUrl ??= source.tipDataUrl;
+  out.secondaryTipDataUrl ??= source.secondaryTipDataUrl;
+  out.subTips ??= source.subTips;
+  out.dualSubTips ??= source.dualSubTips;
+  out.paperTexture ??= source.paperTexture;
+  if (out.dualBrushConfig && source.dualBrushConfig) {
+    out.dualBrushConfig = {
+      ...out.dualBrushConfig,
+      tipDataUrl: out.dualBrushConfig.tipDataUrl ?? source.dualBrushConfig.tipDataUrl,
+      subTips: out.dualBrushConfig.subTips ?? source.dualBrushConfig.subTips,
+    };
+  }
+  return out;
 }
 
 /**
@@ -950,8 +981,9 @@ export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.ink
  * Triggers a native Save As dialog (or browser picker / download fallback) for a `[brush].inkb` file.
  */
 export async function exportBrushToInkbFile(
-  brush: CspBrush
+  brushInput: CspBrush
 ): Promise<{ exported: boolean; fileName: string; path?: string }> {
+  const brush = await resolveDeferredBrushAssets(brushInput);
   const bytes = serializeInkbBrush(brush);
   const suggestedName = sanitizeBrushFileName(brush.name);
   const res = await saveFileWithDialog({

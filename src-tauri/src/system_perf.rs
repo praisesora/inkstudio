@@ -298,8 +298,16 @@ pub fn save_startup_config(cfg: StartupPerformanceConfig) -> Result<StartupPerfo
 /// Intentionally omits `--force_high_performance_gpu` so the HTML/CSS UI shell stays on the
 /// OS-default / integrated GPU rather than competing with native DX12 `ink-engine` for discrete
 /// GPU VRAM.
+/// V8 old-generation cap for the WebView2 renderer (MB). Pixel data never lives on the JS heap:
+/// documents open in Rust, layer readbacks and PSD export use ArrayBuffers (off-heap), so the heap
+/// only holds UI state, brush metadata and previews. 512 MB leaves several times the measured peak
+/// (PSD export of 3×8000² noisy layers, 60 imported .sut brushes) while stopping V8 from growing
+/// toward its multi-GB default on long sessions.
+pub const WEBVIEW_JS_HEAP_LIMIT_MB: u32 = 512;
+
 pub fn build_webview_perf_args(cfg: &StartupPerformanceConfig) -> Vec<String> {
     let mut args = Vec::new();
+    args.push(format!("--js-flags=--max-old-space-size={WEBVIEW_JS_HEAP_LIMIT_MB}"));
     if cfg.gpu_power_preference == "low-power" {
         args.push("--force_low_power_gpu".to_string());
     }
@@ -869,7 +877,13 @@ mod tests {
         cfg.gpu_power_preference = "low-power".to_string();
         cfg.desktop_graphics_api = "auto".to_string();
         let args2 = build_webview_perf_args(&cfg);
-        assert_eq!(args2, vec!["--force_low_power_gpu".to_string()]);
+        assert_eq!(
+            args2,
+            vec![
+                "--js-flags=--max-old-space-size=512".to_string(),
+                "--force_low_power_gpu".to_string(),
+            ]
+        );
     }
 
     #[test]

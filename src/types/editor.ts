@@ -455,6 +455,13 @@ export interface CspBrush {
   tipDataUrl?: string; // Base64 PNG data URL of the primary brush tip
   tipWidth?: number;
   tipHeight?: number;
+  /** Small (≤64 px) PNG thumbnail of the tip, kept in memory for brush lists. */
+  previewTipDataUrl?: string;
+  /**
+   * In-memory marker (never persisted): tips/textures of this brush were left in IndexedDB under
+   * this record id. `brushStorage.hydrateCustomBrush` loads them; saves merge them back.
+   */
+  deferredAssetsId?: string;
   secondaryTipDataUrl?: string; // Secondary tip for Dual Brush
   secondaryTipWidth?: number;
   secondaryTipHeight?: number;
