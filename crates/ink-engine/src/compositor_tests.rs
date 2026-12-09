@@ -2134,7 +2134,7 @@ fn test_wave2a_dx12_growable_color_atlas_clipped_folders_impasto_and_mix_ground(
 
     // --- 1. Growable Color Atlas & In-Flight Slot Protection ---
     {
-        let mut small_pool = GpuTilePool::new(renderer.device(), 16 * 512 * 1024);
+        let mut small_pool = GpuTilePool::new(renderer.device(), 16 * 256 * 1024);
         assert_eq!(small_pool.capacity(), 16);
         assert_eq!(small_pool.max_grow_capacity(), 16);
         assert!(!small_pool.has_mask_atlas(), "mask atlas must be lazy (0 bytes until used)");
@@ -2306,7 +2306,7 @@ fn test_wave2a_dx12_growable_color_atlas_clipped_folders_impasto_and_mix_ground(
         let active_layer = doc.layer("active").unwrap().clone();
         let mut np_pools = NaturalPaintTilePools::new(renderer.device(), 64);
         let slot = {
-            let mut temp_pool = GpuTilePool::new(renderer.device(), 32 * 512 * 1024);
+            let mut temp_pool = GpuTilePool::new(renderer.device(), 32 * 256 * 1024);
             np_pools
                 .ensure_tile_initialized(
                     renderer.device(),
@@ -3010,7 +3010,7 @@ fn test_multilayer_lod3_prepare_does_not_lock_temp_tiles_or_evict_layers() {
     }
 
     // Tight 64-slot pool: 384 temp LOD-0 tiles >> 64 slots, but only 6 final LOD-3 tiles << 64 slots!
-    let mut small_pool = GpuTilePool::new(renderer.device(), 64 * 512 * 1024);
+    let mut small_pool = GpuTilePool::new(renderer.device(), 64 * 256 * 1024);
     assert_eq!(small_pool.capacity(), 64);
 
     let cam = CameraState {
@@ -3144,7 +3144,7 @@ fn test_gpu_renderer_unlocks_full_texture_array_layers() {
     assert_eq!(
         pool.capacity(),
         64,
-        "512 MB GpuTilePool should start small (64 slots = 32 MiB) instead of committing 512 MiB upfront"
+        "512 MB GpuTilePool should start small (64 slots = 16 MiB) instead of committing 512 MiB upfront"
     );
     assert!(
         pool.max_grow_capacity() >= 1024,
@@ -3168,11 +3168,11 @@ fn test_phase1_vram_pool_bounded_growth_lazy_mask_shrink_and_in_place_budget() {
     };
 
     // 1. Strict budget cap (no 1024 MiB floor!) + smooth fixed-step growth (+64)
-    let mut pool = GpuTilePool::new(renderer.device(), 128 * 1024 * 1024); // 256 slots
+    let mut pool = GpuTilePool::new(renderer.device(), 64 * 1024 * 1024); // 256 slots of 256 KiB
     assert_eq!(pool.capacity(), 64);
     assert_eq!(pool.max_grow_capacity(), 256);
     assert!(!pool.has_mask_atlas());
-    assert_eq!(pool.stats().capacity_bytes, 64 * 512 * 1024);
+    assert_eq!(pool.stats().capacity_bytes, 64 * 256 * 1024);
 
     let doc_k = pool.intern_doc("p1-doc");
     let lay_k = pool.intern_layer("p1-layer");
@@ -3278,7 +3278,7 @@ fn test_phase1_vram_pool_bounded_growth_lazy_mask_shrink_and_in_place_budget() {
         assert!(rpool.capacity() >= 128);
     }
     let id_before_shrink = renderer.tile_pool().atlas_id();
-    renderer.set_vram_budget(32 * 1024 * 1024); // 64 slots < 128 allocated -> forces drop-before-alloc shrink
+    renderer.set_vram_budget(16 * 1024 * 1024); // 64 slots < 128 allocated -> forces drop-before-alloc shrink
     assert!(
         renderer.tile_pool().capacity() <= 64,
         "Shrinking VRAM budget below allocated capacity must reduce pool capacity (got {})",
@@ -3428,7 +3428,7 @@ fn test_rotated_zoomed_in_zero_drop_chunked_tile_fallback() {
     }
 
     // Force a tiny 16-slot pool capped at 16 slots so 72 visible tiles MUST trigger chunked fallback!
-    let mut tight_pool = GpuTilePool::new(renderer.device(), 16 * 512 * 1024);
+    let mut tight_pool = GpuTilePool::new(renderer.device(), 16 * 256 * 1024);
     tight_pool.set_max_grow_capacity_for_test(16);
     assert_eq!(tight_pool.capacity(), 16);
 

@@ -1,12 +1,17 @@
-//! L1 GPU VRAM Tile Atlas Pool (`Rgba16Float` `Texture2DArray`) with LRU Eviction
-//! and WGSL Compute Mipmap Pyramid Generator (LOD 0 -> 1 -> 2 -> 3).
+//! L1 GPU VRAM Tile Atlas Pool (`Rgba8Unorm` `Texture2DArray`) with LRU Eviction
+//! and WGSL Compute Mipmap Pyramid Generator (LOD 0 -> 1 -> ... -> 5).
 //!
-//! All GPU working tiles are stored in `wgpu::TextureFormat::Rgba16Float` (`256×256`, 512 KB/slot)
-//! so blending, filtering, and zoomed-out mipmaps execute with zero 8-bit banding.
+//! Committed layer tiles are stored as straight-alpha `wgpu::TextureFormat::Rgba8Unorm`
+//! (`256×256`, 256 KB/slot): exactly the 8-bit CPU tile truth (`TileFormat::Color32Bit`), so a
+//! tile looks bit-identical before and after an eviction round trip, and the same VRAM budget
+//! holds twice as many tiles as the old `Rgba16Float` atlas. Blending and compositing still run in
+//! `f32` shaders into `Rgba16Float` targets; only the *stored* committed pixels are 8-bit (they were
+//! already 8-bit on the CPU). Active-stroke surfaces stay `Rgba16Float` (see `sparse_stroke.rs`);
+//! stroke commits bake into 8 bits with the same ordered dither the CPU copy gets.
 
 use crate::memory::ScratchBackend;
 use crate::tiles::{
-    SparseLayerGrid, TileCoord, TileData, TileFormat, BYTES_16F, BYTES_R16F, TILE_SIZE,
+    SparseLayerGrid, TileCoord, TileData, TileFormat, BYTES_32BIT, BYTES_R16F, TILE_SIZE,
 };
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -98,10 +103,17 @@ const INITIAL_IMPASTO_CAPACITY: u32 = 32;
 const IMPASTO_GROW_STEP: u32 = 64;
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Texel format of the committed-layer color atlas (straight-alpha RGBA8, the CPU tile truth).
+pub const ATLAS_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Bytes per color atlas slot (`256×256×4` = 262,144).
+pub const ATLAS_SLOT_BYTES: usize = BYTES_32BIT;
+/// Bytes per atlas row in buffer<->texture copies (`256×4` = 1024, a multiple of 256).
+pub const ATLAS_ROW_BYTES: u32 = (TILE_SIZE * 4) as u32;
+
 /// WGSL Compute Shader for 2×2 premultiplied-alpha box-filtered mipmap downsampling
-/// (`4 child Rgba16Float tiles at LOD k-1 -> 1 parent Rgba16Float tile at LOD k`).
+/// (`4 child RGBA8 tiles at LOD k-1 -> 1 parent RGBA8 tile at LOD k`).
 ///
-/// Writes into a dedicated `256×256` `rgba16float` storage scratch texture (avoiding
+/// Writes into a dedicated `256×256` `rgba8unorm` storage scratch texture (avoiding
 /// simultaneous read+write hazards on the atlas array), followed by an L2-speed VRAM copy
 /// into the target atlas slice.
 pub const MIPMAP_COMPUTE_WGSL: &str = r#"
@@ -116,7 +128,7 @@ struct MipmapParams {
 
 @group(0) @binding(0) var<uniform> params: MipmapParams;
 @group(0) @binding(1) var atlas_src: texture_2d_array<f32>;
-@group(0) @binding(2) var dst_tiles: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var dst_tiles: texture_storage_2d<rgba8unorm, write>;
 
 fn maybe_binarize_mono(c: vec4<f32>, mono_flags: vec4<u32>) -> vec4<f32> {
     if (mono_flags.x == 0u) {
@@ -182,6 +194,38 @@ fn cs_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(dst_tiles, vec2<i32>(i32(gid.x), i32(gid.y)), out_px);
 }
 "#;
+
+/// Fullscreen-triangle pass that expands one RGBA8 atlas slot (`instance_index` = slot) into a
+/// `Rgba16Float` 256×256 render target (stroke working tiles), replacing the same-format
+/// `copy_texture_to_texture` the old `Rgba16Float` atlas allowed.
+const SLOT_TO_F16_WGSL: &str = r#"
+@group(0) @binding(0) var atlas: texture_2d_array<f32>;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) slot: u32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
+    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    var o: VsOut;
+    o.pos = vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+    o.slot = ii;
+    return o;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureLoad(atlas, vec2<i32>(in.pos.xy), i32(in.slot), 0);
+}
+"#;
+
+struct SlotToF16 {
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: Option<(u64, wgpu::BindGroup)>,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -328,7 +372,7 @@ pub struct GpuPoolStats {
     pub mipmaps_generated: u64,
 }
 
-/// Color `Rgba16Float` `Texture2DArray` backing store held behind an `Option` so shrinking can
+/// Color `Rgba8Unorm` `Texture2DArray` backing store held behind an `Option` so shrinking can
 /// strictly drop the old D3D12 resource BEFORE allocating the smaller replacement (zero 2× peak).
 struct ColorGpuAtlas {
     texture: wgpu::Texture,
@@ -367,14 +411,14 @@ pub struct MipmapBatchJob {
     pub version: u64,
 }
 
-/// L1 GPU VRAM tiled atlas (`256×256×N` `Rgba16Float`) + LRU allocator + compute mipmap generator.
+/// L1 GPU VRAM tiled atlas (`256×256×N` `Rgba8Unorm`) + LRU allocator + compute mipmap generator.
 pub struct GpuTilePool {
     atlas_id: u64,
     color_atlas: Option<ColorGpuAtlas>,
     capacity: u32,
     max_grow_capacity: u32,
 
-    // Dedicated 256×256 Rgba16Float storage texture for compute mipmap output
+    // Dedicated 256×256 Rgba8Unorm storage texture for compute mipmap output
     mipmap_scratch_tex: wgpu::Texture,
     mipmap_scratch_view: wgpu::TextureView,
     mipmap_bgl: wgpu::BindGroupLayout,
@@ -383,6 +427,7 @@ pub struct GpuTilePool {
     mipmap_uniform_staging: Vec<u8>,
     mipmap_bind_group: Option<wgpu::BindGroup>,
     mipmap_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
+    slot_to_f16: Option<SlotToF16>,
 
     // Lazily-allocated R8Unorm 2D array pool for non-destructive 8-bit layer mask tiles (64 KB/slot)
     mask_atlas: Option<MaskGpuAtlas>,
@@ -399,8 +444,7 @@ pub struct GpuTilePool {
     _dummy_impasto_tex: wgpu::Texture,
     dummy_impasto_view: wgpu::TextureView,
 
-    // Reusable CPU upload scratch buffers (eliminates per-tile 512 KB heap allocations!)
-    upload_rgba16f_scratch: Vec<u8>,
+    // Reusable CPU upload scratch buffers (eliminates per-tile 256 KB heap allocations!)
     upload_rgba8_scratch: Vec<u8>,
     upload_r16f_scratch: Vec<u8>,
     upload_mask8_scratch: Vec<u8>,
@@ -437,7 +481,7 @@ impl GpuTilePool {
     /// Creates a new L1 GPU VRAM tile atlas capped strictly at `vram_budget_bytes` (clamped safely
     /// to hardware `max_texture_array_layers`, minimum 16 slots so small test pools always work).
     ///
-    /// Starts with a compact initial allocation (`<= 64` color slots = 32 MiB) and grows on demand
+    /// Starts with a compact initial allocation (`<= 64` color slots = 16 MiB) and grows on demand
     /// in fixed steps strictly capped at `vram_budget_bytes`. Both mask and impasto atlases are
     /// allocated lazily on first use (0 bytes until a layer actually has mask or impasto tiles).
     pub fn new(device: &wgpu::Device, vram_budget_bytes: u64) -> Self {
@@ -445,7 +489,7 @@ impl GpuTilePool {
             .limits()
             .max_texture_array_layers
             .max(MIN_POOL_CAPACITY);
-        let budget_slots = (vram_budget_bytes / BYTES_16F as u64)
+        let budget_slots = (vram_budget_bytes / ATLAS_SLOT_BYTES as u64)
             .clamp(MIN_POOL_CAPACITY as u64, max_layers as u64) as u32;
         let max_grow_capacity = budget_slots;
         let capacity = budget_slots.min(INITIAL_POOL_CAPACITY);
@@ -497,7 +541,7 @@ impl GpuTilePool {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: ATLAS_COLOR_FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -536,6 +580,7 @@ impl GpuTilePool {
             mipmap_uniform_staging: Vec::with_capacity(64 * MIPMAP_UNIFORM_STRIDE as usize),
             mipmap_bind_group: Some(mipmap_bind_group),
             mipmap_pipeline,
+            slot_to_f16: None,
             mask_atlas: None,
             mask_desired_capacity,
             mask_max_capacity,
@@ -547,7 +592,6 @@ impl GpuTilePool {
             impasto_max_capacity,
             _dummy_impasto_tex,
             dummy_impasto_view,
-            upload_rgba16f_scratch: Vec::new(),
             upload_rgba8_scratch: Vec::new(),
             upload_r16f_scratch: Vec::new(),
             upload_mask8_scratch: Vec::new(),
@@ -681,7 +725,7 @@ impl GpuTilePool {
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = layers.max(1);
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-mipmap-scratch-rgba16f"),
+            label: Some("ink-mipmap-scratch-rgba8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32 * layers,
                 height: TILE_SIZE as u32,
@@ -690,7 +734,7 @@ impl GpuTilePool {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format: ATLAS_COLOR_FORMAT,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -722,6 +766,114 @@ impl GpuTilePool {
             atlas_view,
             &self.mipmap_scratch_view,
         ));
+    }
+
+    /// Encodes a render pass that expands RGBA8 atlas slot `src_slot` into the `Rgba16Float`
+    /// 256×256 render target `dst` (a stroke working-tile slice).
+    pub fn encode_copy_slot_to_rgba16f(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src_slot: u32,
+        dst: &wgpu::TextureView,
+    ) {
+        let atlas_id = self.atlas_id;
+        let stf = self.slot_to_f16.get_or_insert_with(|| {
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ink-atlas-slot-to-f16-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-atlas-slot-to-f16"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SLOT_TO_F16_WGSL)),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-atlas-slot-to-f16-pl"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-atlas-slot-to-f16-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            SlotToF16 {
+                bgl,
+                pipeline,
+                bind_group: None,
+            }
+        });
+        if stf.bind_group.as_ref().map(|(id, _)| *id) != Some(atlas_id) {
+            let view = &self
+                .color_atlas
+                .as_ref()
+                .expect("GpuTilePool color atlas must be present")
+                .view;
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-atlas-slot-to-f16-bg"),
+                layout: &stf.bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }],
+            });
+            stf.bind_group = Some((atlas_id, bg));
+        }
+        let bg = &stf.bind_group.as_ref().expect("slot-to-f16 bind group").1;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ink-atlas-slot-to-f16-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&stf.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, src_slot..src_slot + 1);
+        // Keep the source slot protected while the unsubmitted encoder references it.
+        if let Some(rec) = self.slots.get_mut(src_slot as usize) {
+            if self.in_flight_gen != 0 {
+                rec.in_flight_gen = self.in_flight_gen;
+            }
+        }
     }
 
     /// Unique monotonic ID for this pool's color+mask atlas texture views (for compositor BG caching).
@@ -873,7 +1025,7 @@ impl GpuTilePool {
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-l1-tile-atlas-rgba16f"),
+            label: Some("ink-l1-tile-atlas-rgba8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
                 height: TILE_SIZE as u32,
@@ -882,7 +1034,7 @@ impl GpuTilePool {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format: ATLAS_COLOR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC
@@ -1004,7 +1156,7 @@ impl GpuTilePool {
         self.color_atlas_evictions
     }
 
-    /// Total times the color `Rgba16Float` atlas dynamically grew to prevent dropping in-flight tiles.
+    /// Total times the color atlas dynamically grew to prevent dropping in-flight tiles.
     #[inline]
     pub fn color_atlas_grows(&self) -> u64 {
         self.color_atlas_grows
@@ -1223,7 +1375,7 @@ impl GpuTilePool {
             .limits()
             .max_texture_array_layers
             .max(MIN_POOL_CAPACITY);
-        let new_budget_slots = (vram_budget_bytes / BYTES_16F as u64)
+        let new_budget_slots = (vram_budget_bytes / ATLAS_SLOT_BYTES as u64)
             .clamp(MIN_POOL_CAPACITY as u64, max_layers as u64) as u32;
         let new_mask_max = (new_budget_slots / 4).clamp(MIN_POOL_CAPACITY, max_layers);
         let new_impasto_max = (new_budget_slots / 2).clamp(MIN_POOL_CAPACITY, max_layers);
@@ -1501,8 +1653,8 @@ impl GpuTilePool {
         GpuPoolStats {
             slots_used: used,
             slots_capacity: self.capacity,
-            used_bytes: used as u64 * BYTES_16F as u64 + mask_used_bytes + imp_used_bytes,
-            capacity_bytes: self.capacity as u64 * BYTES_16F as u64
+            used_bytes: used as u64 * ATLAS_SLOT_BYTES as u64 + mask_used_bytes + imp_used_bytes,
+            capacity_bytes: self.capacity as u64 * ATLAS_SLOT_BYTES as u64
                 + mask_cap_bytes
                 + imp_cap_bytes,
             evictions: self.evictions,
@@ -1538,7 +1690,8 @@ impl GpuTilePool {
         Some(slot)
     }
 
-    /// Ensures a single shared `Rgba16Float` VRAM slot exists for uniform `rgba16f` solid color,
+    /// Ensures a single shared atlas VRAM slot exists for uniform solid color `rgba16f` (keyed by its
+    /// exact half-float bits, uploaded as the equivalent RGBA8),
     /// uploading once per unique solid color so full-canvas solid backgrounds consume 1 slot total.
     pub fn ensure_solid_color_slot(&mut self, queue: &wgpu::Queue, rgba16f: [u16; 4]) -> u32 {
         self.ensure_solid_color_slot_inner(None, queue, rgba16f)
@@ -1566,20 +1719,16 @@ impl GpuTilePool {
         }
         let grow = device.map(|d| (d, queue));
         let slot = self.acquire_solid_color_slot_inner(grow, rgba16f);
-        self.upload_rgba16f_scratch.resize(BYTES_16F, 0);
-        let mut px = [0u8; 8];
-        px[0..2].copy_from_slice(&rgba16f[0].to_le_bytes());
-        px[2..4].copy_from_slice(&rgba16f[1].to_le_bytes());
-        px[4..6].copy_from_slice(&rgba16f[2].to_le_bytes());
-        px[6..8].copy_from_slice(&rgba16f[3].to_le_bytes());
-        for chunk in self.upload_rgba16f_scratch.chunks_exact_mut(8) {
+        let px = crate::tiles::format::f16_pixel_to_rgba8(rgba16f);
+        self.upload_rgba8_scratch.resize(ATLAS_SLOT_BYTES, 0);
+        for chunk in self.upload_rgba8_scratch.chunks_exact_mut(4) {
             chunk.copy_from_slice(&px);
         }
-        Self::write_rgba16f_slice(
+        Self::write_rgba8_slice(
             &self.color_atlas().texture,
             queue,
             slot,
-            &self.upload_rgba16f_scratch,
+            &self.upload_rgba8_scratch,
         );
         slot
     }
@@ -1767,7 +1916,7 @@ impl GpuTilePool {
         true
     }
 
-    /// Pre-sizes the `Rgba16Float` color atlas in a single GPU copy up to `min_capacity`
+    /// Pre-sizes the color atlas in a single GPU copy up to `min_capacity`
     /// (clamped strictly to `max_grow_capacity`), avoiding cascading `+64/+128` multi-grow
     /// transient VRAM spikes when opening large 4K documents from the compact 64-slot startup pool.
     pub fn reserve_color_capacity(
@@ -1795,7 +1944,7 @@ impl GpuTilePool {
         self.grow_color_atlas_to(device, queue, target_cap)
     }
 
-    /// Grows the `Rgba16Float` color atlas texture array in bounded fixed steps (`+64` up to 256
+    /// Grows the color atlas texture array in bounded fixed steps (`+64` up to 256
     /// slots, `+128` thereafter) strictly capped at `max_grow_capacity`, preserving all resident
     /// slices via GPU copy and rebuilding the compute mipmap bind group.
     pub fn try_grow_color_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
@@ -2196,9 +2345,9 @@ impl GpuTilePool {
         victim_idx as u32
     }
 
-    /// Ensures a CPU/L2/L3 [`TileData`] is uploaded to an L1 VRAM `Rgba16Float` slot,
+    /// Ensures a CPU/L2/L3 [`TileData`] is uploaded to an L1 VRAM `Rgba8Unorm` slot,
     /// deduplicating uniform `SolidColor` tiles onto a single shared slot per unique color,
-    /// reusing a persistent scratch upload buffer (zero per-tile 512 KB heap allocations!),
+    /// uploading raw RGBA8 tiles straight from their CPU buffer (zero conversion, zero copy),
     /// and skipping redundant GPU uploads when `version` matches.
     pub fn ensure_tile_uploaded(
         &mut self,
@@ -2253,35 +2402,19 @@ impl GpuTilePool {
 
         let grow = device.map(|d| (d, queue));
 
-        // Fast zero-copy path when tile is already Raw Rgba16Float
-        if tile.format == TileFormat::Rgba16Float {
-            if let crate::tiles::TileStorage::Raw(ref raw_16f) = tile.storage {
-                let slot = self.acquire_slot_inner(grow, key, tile.version);
-                if let Some(dev) = device {
-                    self.upload_rgba16f_batch(dev, queue, &[(slot, raw_16f.as_slice())]);
-                } else {
-                    Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, raw_16f);
-                }
-                return Ok(slot);
-            }
-        }
-
-        let mut buf16 = std::mem::take(&mut self.upload_rgba16f_scratch);
         let mut buf8 = std::mem::take(&mut self.upload_rgba8_scratch);
-        let conv_res = tile.write_rgba16f_into(scratch, &mut buf16, &mut buf8);
+        let res = match tile.rgba8_for_upload(scratch, &mut buf8) {
+            Ok(rgba8) => {
+                let slot = self.acquire_slot_inner(grow, key, tile.version);
+                // A single tile goes through `queue.write_texture` (wgpu's own staging belt): the
+                // mapped staging ring below would block on `map_async` for every lone tile.
+                Self::write_rgba8_slice(&self.color_atlas().texture, queue, slot, rgba8);
+                Ok(slot)
+            }
+            Err(e) => Err(e),
+        };
         self.upload_rgba8_scratch = buf8;
-        if let Err(e) = conv_res {
-            self.upload_rgba16f_scratch = buf16;
-            return Err(e);
-        }
-        let slot = self.acquire_slot_inner(grow, key, tile.version);
-        if let Some(dev) = device {
-            self.upload_rgba16f_batch(dev, queue, &[(slot, buf16.as_slice())]);
-        } else {
-            Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, &buf16);
-        }
-        self.upload_rgba16f_scratch = buf16;
-        Ok(slot)
+        res
     }
 
     /// Batch-uploads any missing/outdated tiles in `items` into the color atlas using the
@@ -2317,38 +2450,37 @@ impl GpuTilePool {
             .saturating_add(missing_idx.len() as u32);
         self.reserve_color_capacity(device, queue, needed);
 
-        let mut converted: Vec<(u32, Vec<u8>)> = Vec::with_capacity(missing_idx.len());
+        let mut converted: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(missing_idx.len());
         let mut pinned: Vec<u32> = Vec::with_capacity(missing_idx.len());
-        let mut tmp8: Vec<u8> = Vec::new();
         for idx in missing_idx {
             let (key, tile) = items[idx];
-            let mut buf16 = Vec::new();
-            if tile.write_rgba16f_into(scratch, &mut buf16, &mut tmp8).is_ok() {
-                let slot = self.acquire_slot_growable(device, queue, key, tile.version);
-                self.pin_slot(slot);
-                pinned.push(slot);
-                converted.push((slot, buf16));
-            }
+            let Some(rgba8) = tile_rgba8_cow(tile, scratch) else {
+                continue;
+            };
+            let slot = self.acquire_slot_growable(device, queue, key, tile.version);
+            self.pin_slot(slot);
+            pinned.push(slot);
+            converted.push((slot, rgba8));
         }
         if !converted.is_empty() {
             let refs: Vec<(u32, &[u8])> = converted
                 .iter()
-                .map(|(s, b)| (*s, b.as_slice()))
+                .map(|(s, b)| (*s, b.as_ref()))
                 .collect();
-            self.upload_rgba16f_batch(device, queue, &refs);
+            self.upload_rgba8_batch(device, queue, &refs);
         }
         for s in pinned {
             self.unpin_slot(s);
         }
     }
 
-    fn write_rgba16f_slice(
+    fn write_rgba8_slice(
         texture: &wgpu::Texture,
         queue: &wgpu::Queue,
         slot: u32,
-        rgba16f: &[u8],
+        rgba8: &[u8],
     ) {
-        debug_assert_eq!(rgba16f.len(), BYTES_16F);
+        debug_assert_eq!(rgba8.len(), ATLAS_SLOT_BYTES);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
@@ -2360,10 +2492,10 @@ impl GpuTilePool {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba16f,
+            rgba8,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some((TILE_SIZE * 8) as u32), // 2048 bytes (multiple of 256)
+                bytes_per_row: Some(ATLAS_ROW_BYTES),
                 rows_per_image: Some(TILE_SIZE as u32),
             },
             wgpu::Extent3d {
@@ -2374,16 +2506,16 @@ impl GpuTilePool {
         );
     }
 
-    /// Directly writes 524,288 bytes of `Rgba16Float` pixel data into `slot`.
-    pub fn upload_rgba16f_slot(&self, queue: &wgpu::Queue, slot: u32, rgba16f: &[u8]) {
-        Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, rgba16f);
+    /// Directly writes 262,144 bytes of straight-alpha RGBA8 pixel data into `slot`.
+    pub fn upload_rgba8_slot(&self, queue: &wgpu::Queue, slot: u32, rgba8: &[u8]) {
+        Self::write_rgba8_slice(&self.color_atlas().texture, queue, slot, rgba8);
     }
 
-    /// Uploads a batch of `(slot, rgba16f_bytes)` tiles into the color atlas using a lazily
-    /// allocated double-buffered 4 MiB reusable `MAP_WRITE | COPY_SRC` staging ring (8 tiles per
+    /// Uploads a batch of `(slot, rgba8_bytes)` tiles into the color atlas using a lazily
+    /// allocated double-buffered 4 MiB reusable `MAP_WRITE | COPY_SRC` staging ring (16 tiles per
     /// chunk), completely eliminating transient `CreateCommittedResource` D3D12 staging allocations
     /// on Intel Iris Xe UMA GPUs!
-    pub fn upload_rgba16f_batch(
+    pub fn upload_rgba8_batch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2392,9 +2524,13 @@ impl GpuTilePool {
         if jobs.is_empty() {
             return;
         }
+        if jobs.len() == 1 {
+            Self::write_rgba8_slice(&self.color_atlas().texture, queue, jobs[0].0, jobs[0].1);
+            return;
+        }
 
-        const CHUNK_TILES: usize = 8;
-        let ring_bytes = (CHUNK_TILES * BYTES_16F) as u64;
+        const CHUNK_TILES: usize = 16;
+        let ring_bytes = (CHUNK_TILES * ATLAS_SLOT_BYTES) as u64;
 
         for chunk in jobs.chunks(CHUNK_TILES) {
             let idx = self.upload_staging_next;
@@ -2416,7 +2552,7 @@ impl GpuTilePool {
                 })
             });
 
-            let chunk_bytes = (chunk.len() * BYTES_16F) as u64;
+            let chunk_bytes = (chunk.len() * ATLAS_SLOT_BYTES) as u64;
             let slice = staging.slice(0..chunk_bytes);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Write, move |res| {
@@ -2434,7 +2570,7 @@ impl GpuTilePool {
                 // Fallback to direct queue.write_texture if map timed out / failed
                 let tex = &self.color_atlas().texture;
                 for &(slot, data) in chunk {
-                    Self::write_rgba16f_slice(tex, queue, slot, data);
+                    Self::write_rgba8_slice(tex, queue, slot, data);
                 }
                 continue;
             }
@@ -2443,14 +2579,14 @@ impl GpuTilePool {
                     staging.unmap();
                     let tex = &self.color_atlas().texture;
                     for &(slot, data) in chunk {
-                        Self::write_rgba16f_slice(tex, queue, slot, data);
+                        Self::write_rgba8_slice(tex, queue, slot, data);
                     }
                     continue;
                 };
                 for (i, &(_, data)) in chunk.iter().enumerate() {
-                    debug_assert_eq!(data.len(), BYTES_16F);
-                    let off = i * BYTES_16F;
-                    view.slice(off..off + BYTES_16F).copy_from_slice(data);
+                    debug_assert_eq!(data.len(), ATLAS_SLOT_BYTES);
+                    let off = i * ATLAS_SLOT_BYTES;
+                    view.slice(off..off + ATLAS_SLOT_BYTES).copy_from_slice(data);
                 }
             }
             staging.unmap();
@@ -2471,8 +2607,8 @@ impl GpuTilePool {
                     wgpu::TexelCopyBufferInfo {
                         buffer: staging_ref,
                         layout: wgpu::TexelCopyBufferLayout {
-                            offset: (i * BYTES_16F) as u64,
-                            bytes_per_row: Some((TILE_SIZE * 8) as u32),
+                            offset: (i * ATLAS_SLOT_BYTES) as u64,
+                            bytes_per_row: Some(ATLAS_ROW_BYTES),
                             rows_per_image: Some(TILE_SIZE as u32),
                         },
                     },
@@ -2824,8 +2960,8 @@ impl GpuTilePool {
         dst_slot
     }
 
-    /// Reads back a `256×256` `Rgba16Float` atlas slice (524,288 bytes) from GPU VRAM into CPU memory.
-    pub fn readback_slot_rgba16f(
+    /// Reads back a `256×256` straight-alpha RGBA8 atlas slice (262,144 bytes) from GPU VRAM.
+    pub fn readback_slot_rgba8(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2833,7 +2969,7 @@ impl GpuTilePool {
     ) -> Result<Vec<u8>, String> {
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-tile-readback-staging"),
-            size: BYTES_16F as u64,
+            size: ATLAS_SLOT_BYTES as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -2856,7 +2992,7 @@ impl GpuTilePool {
                 buffer: &staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some((TILE_SIZE * 8) as u32), // 2048 bytes (aligned to 256)
+                    bytes_per_row: Some(ATLAS_ROW_BYTES),
                     rows_per_image: Some(TILE_SIZE as u32),
                 },
             },
@@ -3180,6 +3316,24 @@ impl GpuTilePool {
         self.doc_intern.clear();
         self.layer_intern.clear();
     }
+}
+
+/// RGBA8 upload bytes for `tile`: borrowed for raw `Color32Bit` tiles, decoded otherwise.
+pub(crate) fn tile_rgba8_cow<'a>(
+    tile: &'a TileData,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Option<Cow<'a, [u8]>> {
+    if tile.kind != crate::tiles::TileKind::Mask && tile.format == TileFormat::Color32Bit {
+        if let crate::tiles::TileStorage::Raw(v) = &tile.storage {
+            if v.len() == ATLAS_SLOT_BYTES {
+                return Some(Cow::Borrowed(v.as_slice()));
+            }
+        }
+    }
+    // Every other storage decodes into `tmp` (never borrows `tile`), so hand `tmp` over as-is.
+    let mut tmp = Vec::new();
+    let ok = tile.rgba8_for_upload(scratch, &mut tmp).is_ok();
+    (ok && tmp.len() == ATLAS_SLOT_BYTES).then_some(Cow::Owned(tmp))
 }
 
 /// Returns `Some(threshold_u8)` when `layer` evaluates in `ExpressionColor::Monochrome`
@@ -3586,26 +3740,25 @@ fn binarize_mono_rgba16f(rgba16f: [u16; 4], thresh: u8) -> [u16; 4] {
     }
 }
 
-/// Computes one LOD `1..=3` `Rgba16Float` tile (`256×256×8 = 524,288` bytes) directly from CPU
+/// Computes one LOD `1..=MAX_TILE_LOD` RGBA8 tile (`256×256×4 = 262,144` bytes) directly from CPU
 /// LOD-0 `grid.tiles` using exact premultiplied-alpha area averaging matching `cs_downsample`
-/// (including optional `mono_thresh` binarization before downsampling).
+/// (including optional `mono_thresh` binarization before downsampling), rounded to 8 bits.
 ///
 /// Eliminates uploading hundreds/thousands of throwaway LOD-0 tiles into `GpuTilePool` when
 /// opening large canvases zoomed out or changing zoom LOD!
-fn build_lod_tile_cpu_rgba16f(
+fn build_lod_tile_cpu_rgba8(
     grid: &SparseLayerGrid,
     lod: u8,
     coord: TileCoord,
     mono_thresh: Option<u8>,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Vec<u8> {
-    let scale = 1usize << lod; // 2, 4, or 8
-    let sub = TILE_SIZE / scale; // 128, 64, or 32
-    let inv_area_255 = 1.0f32 / (255.0 * (scale * scale) as f32);
-    let mut out_u16 = vec![0u16; TILE_SIZE * TILE_SIZE * 4];
-
+    let scale = 1usize << lod; // 2 .. 32
+    let sub = TILE_SIZE / scale; // 128 .. 8
+    let area = (scale * scale) as u32;
+    let half_area = area / 2;
+    let mut out = vec![0u8; ATLAS_SLOT_BYTES];
     let mut tmp_rgba8: Vec<u8> = Vec::new();
-    let mut tmp_rgba16f: Vec<u8> = Vec::new();
 
     for qy in 0..scale {
         for qx in 0..scale {
@@ -3620,15 +3773,15 @@ fn build_lod_tile_cpu_rgba16f(
             let dy0 = qy * sub;
 
             if let Some(solid_16f) = tile.solid_rgba16f() {
-                let px = match mono_thresh {
+                let px16 = match mono_thresh {
                     Some(t) => binarize_mono_rgba16f(solid_16f, t),
                     None => solid_16f,
                 };
-                if px != [0, 0, 0, 0] {
+                if px16 != [0, 0, 0, 0] {
+                    let px = crate::tiles::format::f16_pixel_to_rgba8(px16);
                     for by in 0..sub {
                         let row_off = ((dy0 + by) * TILE_SIZE + dx0) * 4;
-                        let row = &mut out_u16[row_off..row_off + sub * 4];
-                        for dst in row.chunks_exact_mut(4) {
+                        for dst in out[row_off..row_off + sub * 4].chunks_exact_mut(4) {
                             dst.copy_from_slice(&px);
                         }
                     }
@@ -3636,168 +3789,62 @@ fn build_lod_tile_cpu_rgba16f(
                 continue;
             }
 
-            // Fast exact integer-accumulated path for standard 8-bit RGBA tiles
-            if tile.format == TileFormat::Color32Bit {
-                let borrowed_raw: Option<&[u8]> = match &tile.storage {
-                    crate::tiles::TileStorage::Raw(v) => Some(v.as_slice()),
-                    _ => None,
-                };
-                let src_rgba8: &[u8] = if let Some(raw) = borrowed_raw {
-                    raw
-                } else {
-                    match tile.to_rgba8(scratch, false) {
-                        Ok(v) => {
-                            tmp_rgba8 = v;
-                            tmp_rgba8.as_slice()
-                        }
-                        Err(_) => continue,
-                    }
-                };
-                if src_rgba8.len() < TILE_SIZE * TILE_SIZE * 4 {
-                    continue;
-                }
-
-                if let Some(thresh) = mono_thresh {
-                    let thresh_f = f32::from(thresh);
-                    for by in 0..sub {
-                        let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
-                        for bx in 0..sub {
-                            let mut sum_rgb = 0u32;
-                            let mut sum_a = 0u32;
-                            for oy in 0..scale {
-                                let sy = by * scale + oy;
-                                let s_off = (sy * TILE_SIZE + bx * scale) * 4;
-                                for ox in 0..scale {
-                                    let p = s_off + ox * 4;
-                                    let a = src_rgba8[p + 3];
-                                    if a >= 128 {
-                                        sum_a += 255;
-                                        let lum = 0.299 * f32::from(src_rgba8[p])
-                                            + 0.587 * f32::from(src_rgba8[p + 1])
-                                            + 0.114 * f32::from(src_rgba8[p + 2]);
-                                        if lum >= thresh_f {
-                                            sum_rgb += 255 * 255;
-                                        }
-                                    }
-                                }
-                            }
-                            if sum_a > 0 {
-                                let c = (sum_rgb as f32 / (sum_a as f32 * 255.0)).clamp(0.0, 1.0);
-                                let a = (sum_a as f32 * inv_area_255).clamp(0.0, 1.0);
-                                let cb = half::f16::from_f32(c).to_bits();
-                                let ab = half::f16::from_f32(a).to_bits();
-                                let d = out_row_base + bx * 4;
-                                out_u16[d] = cb;
-                                out_u16[d + 1] = cb;
-                                out_u16[d + 2] = cb;
-                                out_u16[d + 3] = ab;
-                            }
-                        }
-                    }
-                } else {
-                    for by in 0..sub {
-                        let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
-                        for bx in 0..sub {
-                            let mut sum_r = 0u32;
-                            let mut sum_g = 0u32;
-                            let mut sum_b = 0u32;
-                            let mut sum_a = 0u32;
-                            for oy in 0..scale {
-                                let sy = by * scale + oy;
-                                let s_off = (sy * TILE_SIZE + bx * scale) * 4;
-                                for ox in 0..scale {
-                                    let p = s_off + ox * 4;
-                                    let a = u32::from(src_rgba8[p + 3]);
-                                    if a > 0 {
-                                        sum_r += u32::from(src_rgba8[p]) * a;
-                                        sum_g += u32::from(src_rgba8[p + 1]) * a;
-                                        sum_b += u32::from(src_rgba8[p + 2]) * a;
-                                        sum_a += a;
-                                    }
-                                }
-                            }
-                            if sum_a > 0 {
-                                let inv_sa = 1.0f32 / (sum_a as f32 * 255.0);
-                                let r = (sum_r as f32 * inv_sa).clamp(0.0, 1.0);
-                                let g = (sum_g as f32 * inv_sa).clamp(0.0, 1.0);
-                                let b = (sum_b as f32 * inv_sa).clamp(0.0, 1.0);
-                                let a = (sum_a as f32 * inv_area_255).clamp(0.0, 1.0);
-                                let d = out_row_base + bx * 4;
-                                out_u16[d] = half::f16::from_f32(r).to_bits();
-                                out_u16[d + 1] = half::f16::from_f32(g).to_bits();
-                                out_u16[d + 2] = half::f16::from_f32(b).to_bits();
-                                out_u16[d + 3] = half::f16::from_f32(a).to_bits();
-                            }
-                        }
-                    }
-                }
+            let Ok(src_rgba8) = tile.rgba8_for_upload(scratch, &mut tmp_rgba8) else {
+                continue;
+            };
+            if src_rgba8.len() < ATLAS_SLOT_BYTES {
                 continue;
             }
 
-            // General fallback for Rgba16Float, Grayscale8Bit, Monochrome1Bit tiles
-            if tile
-                .write_rgba16f_into(scratch, &mut tmp_rgba16f, &mut tmp_rgba8)
-                .is_err()
-            {
-                continue;
-            }
-            let src_u16: &[u16] = bytemuck::cast_slice(&tmp_rgba16f);
-            let inv_area = 1.0f32 / (scale * scale) as f32;
-            let thresh_f = mono_thresh.map(|t| f32::from(t) / 255.0);
             for by in 0..sub {
                 let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
                 for bx in 0..sub {
-                    let mut sum_r = 0.0f32;
-                    let mut sum_g = 0.0f32;
-                    let mut sum_b = 0.0f32;
-                    let mut sum_a = 0.0f32;
+                    let mut sum_r = 0u32;
+                    let mut sum_g = 0u32;
+                    let mut sum_b = 0u32;
+                    let mut sum_a = 0u32;
                     for oy in 0..scale {
-                        let sy = by * scale + oy;
-                        let s_off = (sy * TILE_SIZE + bx * scale) * 4;
+                        let s_off = ((by * scale + oy) * TILE_SIZE + bx * scale) * 4;
                         for ox in 0..scale {
                             let p = s_off + ox * 4;
-                            let mut r = half::f16::from_bits(src_u16[p]).to_f32();
-                            let mut g = half::f16::from_bits(src_u16[p + 1]).to_f32();
-                            let mut b = half::f16::from_bits(src_u16[p + 2]).to_f32();
-                            let mut a = half::f16::from_bits(src_u16[p + 3]).to_f32();
-                            if let Some(tf) = thresh_f {
-                                if a < 0.5 {
-                                    r = 0.0;
-                                    g = 0.0;
-                                    b = 0.0;
-                                    a = 0.0;
-                                } else {
-                                    let lum = r * 0.299 + g * 0.587 + b * 0.114;
-                                    let v = if lum < tf { 0.0 } else { 1.0 };
-                                    r = v;
-                                    g = v;
-                                    b = v;
-                                    a = 1.0;
+                            let a = u32::from(src_rgba8[p + 3]);
+                            if let Some(thresh) = mono_thresh {
+                                // Binarize before averaging (matches `maybe_binarize_mono`).
+                                if a >= 128 {
+                                    sum_a += 255;
+                                    let lum = 0.299 * f32::from(src_rgba8[p])
+                                        + 0.587 * f32::from(src_rgba8[p + 1])
+                                        + 0.114 * f32::from(src_rgba8[p + 2]);
+                                    if lum >= f32::from(thresh) {
+                                        sum_r += 255 * 255;
+                                    }
                                 }
+                            } else if a > 0 {
+                                sum_r += u32::from(src_rgba8[p]) * a;
+                                sum_g += u32::from(src_rgba8[p + 1]) * a;
+                                sum_b += u32::from(src_rgba8[p + 2]) * a;
+                                sum_a += a;
                             }
-                            sum_r += r * a;
-                            sum_g += g * a;
-                            sum_b += b * a;
-                            sum_a += a;
                         }
                     }
-                    if sum_a > 1e-5 {
-                        let inv_sa = 1.0 / sum_a;
-                        let d = out_row_base + bx * 4;
-                        out_u16[d] = half::f16::from_f32((sum_r * inv_sa).clamp(0.0, 1.0)).to_bits();
-                        out_u16[d + 1] =
-                            half::f16::from_f32((sum_g * inv_sa).clamp(0.0, 1.0)).to_bits();
-                        out_u16[d + 2] =
-                            half::f16::from_f32((sum_b * inv_sa).clamp(0.0, 1.0)).to_bits();
-                        out_u16[d + 3] =
-                            half::f16::from_f32((sum_a * inv_area).clamp(0.0, 1.0)).to_bits();
+                    if sum_a == 0 {
+                        continue;
                     }
+                    if mono_thresh.is_some() {
+                        sum_g = sum_r;
+                        sum_b = sum_r;
+                    }
+                    let half_a = sum_a / 2;
+                    let d = out_row_base + bx * 4;
+                    out[d] = ((sum_r + half_a) / sum_a).min(255) as u8;
+                    out[d + 1] = ((sum_g + half_a) / sum_a).min(255) as u8;
+                    out[d + 2] = ((sum_b + half_a) / sum_a).min(255) as u8;
+                    out[d + 3] = ((sum_a + half_area) / area).min(255) as u8;
                 }
             }
         }
     }
-
-    bytemuck::cast_slice(&out_u16).to_vec()
+    out
 }
 
 /// Monochrome-aware variant of [`regenerate_grid_lods_batched`] that binarizes LOD-0 texels
@@ -3922,7 +3969,7 @@ pub fn regenerate_grid_lods_batched_with_mono(
                     .par_iter()
                     .map(|&(lod, coord, ver)| {
                         let bytes =
-                            build_lod_tile_cpu_rgba16f(grid, lod, coord, mono_thresh, scratch);
+                            build_lod_tile_cpu_rgba8(grid, lod, coord, mono_thresh, scratch);
                         (lod, coord, ver, bytes)
                     })
                     .collect()
@@ -3931,7 +3978,7 @@ pub fn regenerate_grid_lods_batched_with_mono(
                     .iter()
                     .map(|&(lod, coord, ver)| {
                         let bytes =
-                            build_lod_tile_cpu_rgba16f(grid, lod, coord, mono_thresh, scratch);
+                            build_lod_tile_cpu_rgba8(grid, lod, coord, mono_thresh, scratch);
                         (lod, coord, ver, bytes)
                     })
                     .collect()
@@ -3956,7 +4003,7 @@ pub fn regenerate_grid_lods_batched_with_mono(
                 .zip(built.iter())
                 .map(|(&slot, (_, _, _, bytes))| (slot, bytes.as_slice()))
                 .collect();
-            tile_pool.upload_rgba16f_batch(device, queue, &upload_jobs);
+            tile_pool.upload_rgba8_batch(device, queue, &upload_jobs);
             tile_pool.mipmaps_generated = tile_pool
                 .mipmaps_generated
                 .saturating_add(built.len() as u64);

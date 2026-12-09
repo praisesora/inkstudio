@@ -656,7 +656,7 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
 
     let device = renderer.device().clone();
     let queue = renderer.queue().clone();
-    let mut pool = GpuTilePool::new(&device, 16 * BYTES_16F as u64);
+    let mut pool = GpuTilePool::new(&device, 16 * BYTES_32BIT as u64);
     assert_eq!(pool.capacity(), 16);
 
     pool.begin_frame();
@@ -730,12 +730,11 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
     );
     assert_eq!(pool.stats().mipmaps_generated, 1);
 
-    // Read back the LOD 1 Rgba16Float slice from DX12 GPU VRAM and verify all 4 quadrants!
-    let lod1_f16 = pool
-        .readback_slot_rgba16f(&device, &queue, lod1_slot)
+    // Read back the LOD 1 RGBA8 slice from DX12 GPU VRAM and verify all 4 quadrants!
+    let lod1_rgba8 = pool
+        .readback_slot_rgba8(&device, &queue, lod1_slot)
         .expect("GPU readback failed");
-    let mut lod1_rgba8 = vec![0u8; BYTES_32BIT];
-    rgba16f_to_rgba8_lossless(&lod1_f16, &mut lod1_rgba8);
+    assert_eq!(lod1_rgba8.len(), BYTES_32BIT);
 
     let px_at = |x: usize, y: usize| -> [u8; 4] {
         let o = (y * TILE_SIZE + x) * 4;
@@ -814,6 +813,105 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
         .expect("GpuRenderer::sync_document failed");
     assert!(!doc.dirty_for_render);
     assert!(renderer.gpu_pool_stats().slots_used > 0);
+}
+
+/// The RGBA8 atlas → `Rgba16Float` working-tile expansion (Natural Paint init) must read the
+/// requested slot (non-zero `first_instance` on DX12) and reproduce every byte as `b / 255`.
+#[test]
+fn test_headless_dx12_atlas_slot_expands_to_rgba16f_exactly() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let renderer = match GpuRenderer::new(
+        SurfaceTarget::Headless {
+            width: 256,
+            height: 256,
+        },
+        512,
+        512,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Skipping atlas slot→f16 test (no adapter): {err}");
+            return;
+        }
+    };
+    let device = renderer.device().clone();
+    let queue = renderer.queue().clone();
+    let mut pool = GpuTilePool::new(&device, 16 * BYTES_32BIT as u64);
+
+    // Slot 0 gets a decoy, slot 5 the gradient we expect back.
+    let decoy = vec![7u8; BYTES_32BIT];
+    let mut grad = vec![0u8; BYTES_32BIT];
+    for y in 0..TILE_SIZE {
+        for x in 0..TILE_SIZE {
+            let o = (y * TILE_SIZE + x) * 4;
+            grad[o] = x as u8;
+            grad[o + 1] = y as u8;
+            grad[o + 2] = (x ^ y) as u8;
+            grad[o + 3] = ((x + 3 * y) % 256) as u8;
+        }
+    }
+    pool.upload_rgba8_slot(&queue, 0, &decoy);
+    pool.upload_rgba8_slot(&queue, 5, &grad);
+
+    let dst = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-slot-to-f16-dst"),
+        size: wgpu::Extent3d {
+            width: TILE_SIZE as u32,
+            height: TILE_SIZE as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-slot-to-f16-staging"),
+        size: BYTES_16F as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    pool.encode_copy_slot_to_rgba16f(&device, &mut encoder, 5, &dst_view);
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &dst,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((TILE_SIZE * 8) as u32),
+                rows_per_image: Some(TILE_SIZE as u32),
+            },
+        },
+        wgpu::Extent3d {
+            width: TILE_SIZE as u32,
+            height: TILE_SIZE as u32,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    crate::gpu_sync::wait_for_buffer_map(&device, &staging, None, &rx, "slot→f16 readback")
+        .expect("map slot→f16 readback");
+    let raw16 = slice.get_mapped_range().expect("mapped range").to_vec();
+    staging.unmap();
+
+    // f16 has 11 bits of mantissa: every b/255 round-trips back to the same byte.
+    let mut back = vec![0u8; BYTES_32BIT];
+    rgba16f_to_rgba8_lossless(&raw16, &mut back);
+    assert_eq!(back, grad, "atlas slot 5 must expand to Rgba16Float bit-exactly");
 }
 
 #[test]

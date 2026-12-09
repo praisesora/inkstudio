@@ -1850,32 +1850,12 @@ impl NaturalPaintTilePools {
     ) {
         for op in &plan.tile_inits {
             if let Some(src_slot) = op.color_src_slot {
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: tile_pool.atlas_texture(),
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: src_slot,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.color_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: op.dst_slot,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
+                // RGBA8 atlas -> Rgba16Float working tile (format-converting pass).
+                tile_pool.encode_copy_slot_to_rgba16f(
+                    device,
+                    encoder,
+                    src_slot,
+                    &self.color_slice_views[op.dst_slot as usize],
                 );
             } else {
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1901,33 +1881,12 @@ impl NaturalPaintTilePools {
                     (self.cmix_base.as_ref(), self.cmix_display.as_ref())
                 {
                     if let Some(src_slot) = op.color_src_slot {
-                        for dst_tex in [&base.tex, &disp.tex] {
-                            encoder.copy_texture_to_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: tile_pool.atlas_texture(),
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d {
-                                        x: 0,
-                                        y: 0,
-                                        z: src_slot,
-                                    },
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: dst_tex,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d {
-                                        x: 0,
-                                        y: 0,
-                                        z: op.dst_slot,
-                                    },
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::Extent3d {
-                                    width: TILE_SIZE as u32,
-                                    height: TILE_SIZE as u32,
-                                    depth_or_array_layers: 1,
-                                },
+                        for dst_view in [
+                            &base.slice_views[op.dst_slot as usize],
+                            &disp.slice_views[op.dst_slot as usize],
+                        ] {
+                            tile_pool.encode_copy_slot_to_rgba16f(
+                                device, encoder, src_slot, dst_view,
                             );
                         }
                     } else {
@@ -2882,11 +2841,6 @@ impl NaturalPaintTilePools {
                 label: Some("ink-np-commit-pack-enc"),
             });
 
-            let src_color_tex = if use_disp {
-                &pools.cmix_display.as_ref().expect("cmix_display").tex
-            } else {
-                &pools.color_tex
-            };
             let pack_bg = &pools.cached_pack_bg.as_ref().expect("pack_bg cached").1;
             let rgba8_storage = pools
                 .commit_rgba8_storage
@@ -2896,37 +2850,7 @@ impl NaturalPaintTilePools {
                 .as_ref()
                 .expect("commit_color_staging allocated");
 
-            // 1. Batch all GPU->GPU color copies into GpuTilePool (immediately resident for next frame!)
-            for (i, &(_coord, src_slot)) in chunk.iter().enumerate() {
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: src_color_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: src_slot,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: tile_pool.atlas_texture(),
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: dst_color_slots[i],
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            // 2. Single batched compute pass (16 tiles per dispatch, pure 2D) for GPU Bayer-dithered RGBA8 pack
+            // 1. Single batched compute pass (16 tiles per dispatch, pure 2D) for GPU Bayer-dithered RGBA8 pack
             {
                 let pack_pipe = pools
                     .pack_pipe
@@ -2943,6 +2867,36 @@ impl NaturalPaintTilePools {
                     cpass.set_bind_group(0, pack_bg, &[dyn_off]);
                     cpass.dispatch_workgroups(cols * 16, rows * 16, 1);
                 }
+            }
+
+            // 2. The `Rgba8Unorm` atlas gets exactly the dithered bytes the CPU tile gets
+            //    (immediately resident for the next frame, bit-identical after any eviction).
+            for (i, &dst_slot) in dst_color_slots.iter().enumerate().take(chunk.len()) {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: rgba8_storage,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: (i * crate::memory::gpu_pool::ATLAS_SLOT_BYTES) as u64,
+                            bytes_per_row: Some(crate::memory::gpu_pool::ATLAS_ROW_BYTES),
+                            rows_per_image: Some(TILE_SIZE as u32),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tile_pool.atlas_texture(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: dst_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
             }
 
             // 3. Single packed buffer copy (256 KB/tile instead of 512 KB/tile!)

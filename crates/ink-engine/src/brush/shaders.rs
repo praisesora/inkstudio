@@ -1447,7 +1447,7 @@ struct TileCommitBatch {{
 @group(0) @binding(1) var base_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var stroke_atlas: texture_2d_array<f32>;
 @group(0) @binding(3) var sel_mask_atlas: texture_2d_array<f32>;
-@group(0) @binding(4) var out_tile_16f: texture_storage_2d<rgba16float, write>;
+// Dithered RGBA8 result: read back for the CPU tile AND copied into the `Rgba8Unorm` atlas.
 @group(0) @binding(5) var<storage, read_write> out_rgba8_buf: array<u32>;
 
 {BLEND_MODES_WGSL}
@@ -1460,8 +1460,9 @@ fn bayer_4x4(xy: vec2<u32>) -> f32 {{
          3.0, 11.0,  1.0,  9.0,
         15.0,  7.0, 13.0,  5.0,
     );
-    // Zero-mean ordered dither scaled to [-0.410, +0.410] LSB (< 0.5 - 0.0625 f16 rounding bound)
-    // so untouched RGBA8 pixels round-tripped through Rgba16Float stay bit-exact across evictions.
+    // Zero-mean ordered dither scaled to [-0.410, +0.410] LSB (< 0.5 LSB) so untouched RGBA8
+    // pixels re-quantize to themselves (bit-exact across commits) while smooth stroke gradients
+    // break up into a fine 4x4 pattern instead of 8-bit bands.
     return ((m[idx] + 0.5) / 16.0 - 0.5) * 0.875;
 }}
 
@@ -1495,7 +1496,6 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let local_x = gid.x & 255u;
     let local_y = gid.y & 255u;
     let xy = vec2<i32>(i32(local_x), i32(local_y));
-    let out_xy = vec2<i32>(i32(gid.x), i32(gid.y));
     var dst = vec4<f32>(0.0);
     if (u.slots.x >= 0) {{
         dst = textureLoad(base_atlas, xy, u.slots.x, 0);
@@ -1603,8 +1603,6 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let bin_a = step(0.5, out_straight.a);
         out_straight = select(vec4<f32>(0.0), vec4<f32>(out_straight.rgb, 1.0), bin_a > 0.5);
     }}
-
-    textureStore(out_tile_16f, out_xy, out_straight);
 
     let tile_idx = u32(max(0, u.slots.w));
     let flat = tile_idx * 65536u + local_y * 256u + local_x;

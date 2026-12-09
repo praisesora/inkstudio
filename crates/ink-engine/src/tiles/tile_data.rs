@@ -491,6 +491,47 @@ impl TileData {
         ))
     }
 
+    /// RGBA8 pixels (262,144 bytes, straight alpha) for an `Rgba8Unorm` GPU atlas upload.
+    ///
+    /// Borrows the buffer of an uncompressed `Color32Bit` tile (zero copy, zero allocation) and
+    /// decodes every other storage / format into `tmp` (reused by the caller across tiles).
+    pub fn rgba8_for_upload<'a>(
+        &'a self,
+        scratch: Option<&dyn ScratchBackend>,
+        tmp: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        if self.kind != TileKind::Mask && self.format == TileFormat::Color32Bit {
+            if let TileStorage::Raw(v) = &self.storage {
+                if v.len() == BYTES_32BIT {
+                    return Ok(v.as_slice());
+                }
+            }
+        }
+        if let TileStorage::SolidColor { rgba8, .. } = self.storage {
+            tmp.resize(BYTES_32BIT, 0);
+            for px in tmp.chunks_exact_mut(4) {
+                px.copy_from_slice(&rgba8);
+            }
+            return Ok(tmp.as_slice());
+        }
+        let raw = self.materialize_raw(scratch)?;
+        if self.kind == TileKind::Mask {
+            tmp.resize(BYTES_32BIT, 0);
+            unpack_mask8_to_rgba8(&raw, tmp);
+        } else if self.format == TileFormat::Color32Bit {
+            *tmp = raw;
+        } else {
+            *tmp = convert_tile_bytes(&raw, self.format, TileFormat::Color32Bit, 128, false);
+        }
+        if tmp.len() != BYTES_32BIT {
+            return Err(format!(
+                "tile decoded to {} bytes, expected {BYTES_32BIT} RGBA8 bytes",
+                tmp.len()
+            ));
+        }
+        Ok(tmp.as_slice())
+    }
+
     /// Writes this tile's 524,288-byte `Rgba16Float` pixel payload into `out_16f` reusing
     /// caller-owned scratch buffers (zero 512 KB heap allocation per uploaded tile!).
     pub fn write_rgba16f_into(

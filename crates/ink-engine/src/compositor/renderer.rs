@@ -5717,9 +5717,8 @@ fn prepare_layer_gpu_resources(
         if missing_non_solid >= 4 {
             // Batch-upload missing non-solid tiles through the reusable double-buffered staging
             // ring instead of issuing dozens of transient `queue.write_texture` allocations!
-            let mut staged_slots: Vec<(u32, Vec<u8>)> =
+            let mut staged_slots: Vec<(u32, std::borrow::Cow<'_, [u8]>)> =
                 Vec::with_capacity(missing_non_solid as usize);
-            let mut tmp8 = Vec::new();
             for coord in missing_coords {
                 let Some(tile) = layer.grid.tiles.get(&coord) else {
                     continue;
@@ -5729,8 +5728,8 @@ fn prepare_layer_gpu_resources(
                     tile_pool.pin_slot(slot);
                     continue;
                 }
-                let mut buf16 = Vec::new();
-                if tile.write_rgba16f_into(scratch, &mut buf16, &mut tmp8).is_ok() {
+                // Raw RGBA8 tiles upload straight from their CPU buffer (no 256 KB copy each).
+                if let Some(rgba8) = crate::memory::gpu_pool::tile_rgba8_cow(tile, scratch) {
                     let key = GpuTileKey {
                         doc_id: doc_key,
                         layer_id: layer_key,
@@ -5739,15 +5738,15 @@ fn prepare_layer_gpu_resources(
                     };
                     let slot = tile_pool.acquire_slot_growable(device, queue, key, tile.version);
                     tile_pool.pin_slot(slot);
-                    staged_slots.push((slot, buf16));
+                    staged_slots.push((slot, rgba8));
                 }
             }
             if !staged_slots.is_empty() {
                 let refs: Vec<(u32, &[u8])> = staged_slots
                     .iter()
-                    .map(|(slot, bytes)| (*slot, bytes.as_slice()))
+                    .map(|(slot, bytes)| (*slot, bytes.as_ref()))
                     .collect();
-                tile_pool.upload_rgba16f_batch(device, queue, &refs);
+                tile_pool.upload_rgba8_batch(device, queue, &refs);
             }
         } else {
             for coord in missing_coords {

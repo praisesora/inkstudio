@@ -250,3 +250,80 @@ fn test_subpixel_hairline_ink_is_uniform_on_both_rasterizers() {
         }
     }
 }
+
+/// Since the L1 atlas is RGBA8, the commit writes the same dithered bytes into the atlas that
+/// it hands to the CPU grid: after a commit (including a second stroke blended over the first)
+/// every resident atlas slot must equal its CPU tile bit for bit.
+#[test]
+fn test_committed_atlas_slots_match_cpu_tiles_bit_exact() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_renderer() else {
+        eprintln!("Skipping atlas/CPU commit parity test (no DX12 adapter)");
+        return;
+    };
+    let mut doc = make_quality_doc("atlas-parity");
+    let lid = doc.active_layer_id.clone().unwrap();
+    let doc_id = doc.id.clone();
+    let mk = |x: f64, y: f64, p: f32, size: f32| StrokePoint {
+        x,
+        y,
+        pressure: p,
+        width: size,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+        velocity: 1.0,
+        timestamp_ms: x,
+        is_corner: false,
+    };
+    let strokes = [
+        ([0.82f32, 0.31, 0.12], [mk(30.0, 60.0, 0.4, 180.0), mk(470.0, 420.0, 1.0, 180.0)]),
+        ([0.05f32, 0.18, 0.66], [mk(40.0, 430.0, 1.0, 140.0), mk(480.0, 90.0, 0.5, 140.0)]),
+    ];
+    for (stroke_idx, (rgb, pts)) in strokes.iter().enumerate() {
+        let brush = NativeBrushConfig {
+            size: pts[0].width,
+            hardness: 0.2,
+            flow: 0.35,
+            spacing: 0.08,
+            fg_color: *rgb,
+            ..Default::default()
+        };
+        let segs = polyline_to_bezier_segments(pts, 0.0);
+        let mut em = StrokeDabEmitter::new(brush.clone(), 7 + stroke_idx as u64, 1, 1.0);
+        let mut dabs = Vec::new();
+        em.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+        for seg in &segs {
+            em.emit_segment(seg, None, 0.0, &mut dabs);
+        }
+        renderer.begin_gpu_stroke(Q_DOC, Q_DOC, false, brush, [0.0, 0.0]);
+        let _ = renderer.stamp_gpu_stroke_dabs(&dabs, &[]);
+        let batch = renderer
+            .commit_gpu_stroke_to_layer(&doc_id, &lid, &doc.layer(&lid).unwrap().grid, None, false, false)
+            .expect("commit parity stroke");
+        assert!(!batch.tiles.is_empty(), "stroke {stroke_idx} must touch tiles");
+        let mut partial_alpha_px = 0usize;
+        for (coord, cpu_rgba8, ver) in &batch.tiles {
+            let key = renderer.tile_pool_mut().make_key(&doc_id, &lid, 0, *coord);
+            let slot = renderer
+                .tile_pool_mut()
+                .get_slot_if_version(&key, *ver)
+                .unwrap_or_else(|| panic!("committed tile {coord:?} must be resident"));
+            let gpu = renderer
+                .tile_pool()
+                .readback_slot_rgba8(renderer.device(), renderer.queue(), slot)
+                .expect("atlas slot readback");
+            assert!(
+                gpu == *cpu_rgba8,
+                "stroke {stroke_idx}: atlas slot for {coord:?} differs from the CPU tile"
+            );
+            partial_alpha_px += cpu_rgba8.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count();
+        }
+        assert!(partial_alpha_px > 10_000, "soft stroke must produce many fractional-alpha pixels");
+        let _ = doc
+            .layer_mut(&lid)
+            .unwrap()
+            .grid
+            .apply_gpu_committed_tiles(&lid, batch.tiles, &HashMap::new(), 128);
+    }
+}

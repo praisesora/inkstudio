@@ -796,16 +796,6 @@ impl GpuBrushEngine {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
@@ -4156,9 +4146,6 @@ impl GpuBrushEngine {
             TILE_SIZE * TILE_SIZE * 4,
         );
         let buf_tile_req = jobs.len().min(max_chunk_tiles);
-        if buf_tile_req >= 2 {
-            self.ensure_post_scratch_1024(device);
-        }
         Self::ensure_batch_uniform_buf(
             device,
             &mut self.commit_uniform_buf,
@@ -4436,10 +4423,6 @@ impl GpuBrushEngine {
                         resource: wgpu::BindingResource::TextureView(sel_atlas_view),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 5,
                         resource: self.commit_rgba8_storage_buf.as_entire_binding(),
                     },
@@ -4466,15 +4449,18 @@ impl GpuBrushEngine {
                     cp.set_bind_group(0, &commit_bg, &[dyn_off]);
                     cp.dispatch_workgroups(cols * 16, rows * 16, 1);
                 }
+                // The atlas receives exactly the dithered RGBA8 bytes the CPU tile gets, so the
+                // GPU copy and the CPU truth stay bit-identical across evictions.
                 for (k, &(_, _, _, dst_slot, _)) in b_chunk.iter().enumerate() {
-                    let sx = ((k & 3) * TILE_SIZE) as u32;
-                    let sy = ((k >> 2) * TILE_SIZE) as u32;
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.post_scratch_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
+                    let tile_i = b_idx * BATCH_TILES_16 + k;
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &self.commit_rgba8_storage_buf,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: (tile_i * tile_bytes) as u64,
+                                bytes_per_row: Some(crate::memory::gpu_pool::ATLAS_ROW_BYTES),
+                                rows_per_image: Some(TILE_SIZE as u32),
+                            },
                         },
                         wgpu::TexelCopyTextureInfo {
                             texture: gpu_pool.atlas_texture(),
