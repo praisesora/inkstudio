@@ -1,5 +1,60 @@
 # Changelog
 
+## v2.1.0
+
+### New
+- Added a new CPU compatibility renderer: PCs that can't run the graphics engine (older Intel graphics like 4th-gen Core / Haswell, older GeForce cards, virtual machines, and Remote Desktop) now draw the canvas on the processor instead of showing a black canvas
+- Ink Studio switches to CPU mode automatically if your graphics card isn't supported or keeps crashing, and you can also pick it yourself in `Preferences` -> `Performance` -> `CPU (Compatibility)`
+- `Free Transform` and `Perspective` (`Ctrl+T`) now work in CPU mode too, on a layer or a selection, with full undo. Mesh, Puppet and Cage warps and Liquify still need a graphics card and now show a clear notice instead of silently failing
+- Canvases can now be up to 20000 × 20000 px (in `New Canvas`, `Resize Canvas`, and collab sessions). PNG and JPEG export and image import also go up to 20000 px (WebP stays at its format limit of 16384 px)
+- Added worldwide invite links for collab: hosting now opens a secure Cloudflare tunnel, and anyone on any network can join with one link (up to 16 people). Opening the link launches Ink Studio and connects automatically, or you can paste it in the `Join` tab
+- Opening an invite link in a browser without the app now shows a download page for the latest Ink Studio
+- New `Tone` settings for halftone layers with 26 dot shapes (`Circle`, `Square`, `Lozenge`, `Line`, `Cross`, `Ellipse`, `Noise`, `Star`, `Heart`, `Club`, `Spade`, `Diamond`, `Ninja star`, `Flower`, `Clover`, `Cherry`, and more) and texture tones (`Pebble leather`, `Sand grain`, `Cloud`, `Drawing paper`, `Rough print`, and more)
+- You can now import your own pictures as tone textures (or drop them in), with `Seamless import` to hide tile edges and `Flatten lighting` to clean uneven light and blotches from scans and photos
+- Added `Texture roughness` to roughen tone dot edges with paper or grain, plus `Offset X` / `Offset Y` and `Reflect layer opacity` (choose whether layer opacity lowers tone density or fades the 1-bit tone)
+- Added `Startup Mode` in `Preferences` -> `Appearance`: open the `Home` screen, a `New Canvas`, or an empty `Workspace` when Ink Studio launches
+- Added `File` -> `Save Incremental` (`Ctrl+Alt+S`, or the `Save +` button) that saves a new numbered copy next to the current file
+- Double-click the `Background` layer (or use `Change Background Color...`) to quickly change the paper color with presets (`Pure White`, `Soft Cream`, `Light Gray`, `Dark Charcoal`, `Soft Sky`, `Soft Sage`, and more), a hex field, or `Use Current Color`
+- The Quick Palette is now editable: pick its colors, sliders, and pinned quick action buttons right in the popover or in `Preferences` -> `Modifier Keys` -> `Quick Palette`
+- Added `Confirm before closing Ink Studio` in `Preferences` -> `Appearance` -> `Application`, so you can turn off the quit prompt when nothing is unsaved (or tick `Don't show this message again` right in the prompt)
+- The visual `Keyboard` view in `Preferences` -> `Shortcuts` now has a full numeric keypad, and numpad keys (`Num/`, `Num*`, `Num-`, `Num+`, `NumEnter`, `Num0`–`Num9`) can be assigned as their own shortcuts
+
+### Improvements
+- Much smoother drawing at 100% zoom on big canvases: in our tests on laptop graphics, stuttery frames dropped from about 1 in 7 to 1 in 200
+- Committed layer tiles now use half the video memory, so the same graphics card holds twice as much of your artwork before swapping
+- Zooming far out on huge canvases is faster thanks to two more detail levels, and layer thumbnails no longer use gigabytes of temporary memory on very large layers
+- Very large strokes no longer hitch as they grow, and there is no longer a limit on how much canvas one stroke can cover
+- Lower memory use across the app: the interface's memory is capped, imported brushes only load their tips and textures when you select them (the last 4 used stay ready), and Timelapse and Sub View free their memory when not in use
+- Natural Paint, Color Mixing, and impasto brushes use much less memory on long strokes
+- Clip Studio brush tips now take 4× less memory, and very large tips are prepared in the background instead of slowing the canvas
+- More Clip Studio `.sut` settings now carry over: spray particle size, direction, and spread, per-tip and per-stroke color jitter (hue, saturation, value, and sub color), the brush angle sensor, and ribbon repeat mode
+- Collaborators' cursors now move smoothly along the exact path of their brush, show while their pen hovers, hide when the pen leaves the canvas, and stay the same size at any zoom or rotation
+- Strokes from collaborators now appear exactly as drawn with their real brush instead of a rough preview first
+- `Performance` settings are now honest: `Auto` sizes memory from your real graphics card and RAM, undo and freed-memory numbers are real, and `Free Memory` is faster. Toggles that did nothing were removed (`GPU Brush Acceleration`, `Zoom Texture Filtering`, `In-RAM Undo Steps`, `Undo purge`, `Native Rust Acceleration`, `QuickShape`)
+- Software mode now only moves the canvas engine to the CPU, so the interface stays fast
+- No more restart prompt for the graphics card preference on PCs with only one graphics card
+- Closing an unsaved tab now asks `Save` / `Don't Save` / `Cancel` for just that tab
+- Spanish and Japanese translations for all new features
+
+### Bug Fixes
+- Fixed crashes and a black canvas on weak or older graphics cards, and improved recovery when the graphics driver resets
+- Fixed Ink Studio crashing or freezing on launch on PCs with leftover or broken tablet drivers (old Huion, XP-Pen, Gaomon, or Wacom installs). The broken driver is now detected and skipped on the next launch, and pen pressure keeps working through Windows Ink
+- Fixed the Animation Timeline sometimes losing cels after `Ctrl+S` or crash recovery, and a turned-off timeline coming back after reopening a file
+- Fixed files that lost their timeline data not reopening with their cels: the timeline is now rebuilt from your cel layers
+- Fixed cels created by drawing on an empty frame sometimes not showing up on the timeline
+- Fixed imported brushes losing their tip or texture after restarting the app while they were selected, and missing previews in the brush list
+- Fixed Color Mixing strokes on Monochrome layers turning grey or showing square blocks while zoomed out until you lifted the pen
+- Fixed parts of very large Color Mixing strokes disappearing until you lifted the pen
+- Fixed some Clip Studio `.sut` brushes drawing in `Darken` mode instead of normal
+- Fixed Clip Studio spray brushes with a fixed direction rotating randomly
+- Fixed one-finger pan, rotate, and zoom being ignored for a few seconds after lifting the stylus
+- Fixed a stray palm touch sometimes blocking one-finger gestures until the app was restarted
+- Fixed palm rejection working differently for brushes and other tools
+- Fixed numpad keys getting mixed up with the same keys on the main keyboard in shortcuts
+- Fixed `Expand`, `Contract`, and `Feather` selection on huge canvases needing several gigabytes of memory
+- Fixed transform and floating selection previews failing on images wider than 16384 px
+- Fixed a rough preview of a collaborator's stroke sometimes getting stuck on screen
+
 ## v2.0.2
 
 ### New

@@ -10,7 +10,7 @@ No subscription, no account, no AI features. It runs offline on your own machine
 
 ## Download
 
-The current version is **2.0.2**. Get it from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases/latest).
+The current version is **2.1.0**. Get it from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases/latest).
 
 There's an installer (it updates itself) and a portable ZIP if you'd rather not install anything. Windows 10 or 11 is required.
 

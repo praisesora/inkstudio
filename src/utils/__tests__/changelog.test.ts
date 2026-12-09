@@ -8,12 +8,23 @@ import {
 } from '../changelog';
 
 describe('changelog parser', () => {
-  it('parses bundled CHANGELOG.md including v2.0.2, v2.0.1, v2.0.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
+  it('parses bundled CHANGELOG.md including v2.1.0, v2.0.2, v2.0.1, v2.0.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
     const entries = getChangelogEntries();
-    expect(entries.length).toBeGreaterThanOrEqual(11);
+    expect(entries.length).toBeGreaterThanOrEqual(12);
 
     const latest = getChangelogForVersion();
-    expect(latest?.version).toBe('2.0.2');
+    expect(latest?.version).toBe('2.1.0');
+
+    const v210 = getChangelogForVersion('2.1.0');
+    expect(v210).toBeDefined();
+    expect(v210?.sections.map((s) => s.title)).toEqual([
+      'New',
+      'Improvements',
+      'Bug Fixes',
+    ]);
+    expect(v210?.sections[0].items).toContain(
+      'Added `File` -> `Save Incremental` (`Ctrl+Alt+S`, or the `Save +` button) that saves a new numbered copy next to the current file'
+    );
 
     const v202 = getChangelogForVersion('2.0.2');
     expect(v202).toBeDefined();

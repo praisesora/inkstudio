@@ -28,8 +28,8 @@
 
   <link rel="icon" href="./assets/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" href="./assets/app-icon.png">
-  <link rel="stylesheet" href="./styles.css?v=2.0.2">
-  <script src="./app.js?v=2.0.2" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=2.1.0">
+  <script src="./app.js?v=2.1.0" defer></script>
 </head>
 <body>
   <header class="site-header">
@@ -65,7 +65,7 @@
       >
 
       <div class="wrap hero-inner">
-        <h1 class="hero-title">Ink Studio <span class="hero-ver">2.0</span></h1>
+        <h1 class="hero-title">Ink Studio <span class="hero-ver">2.1</span></h1>
         <p class="hero-lead">
           A free painting and comics app. Paint that mixes like real paint,
           your Clip Studio brushes, and a shared canvas for drawing with friends.
@@ -75,7 +75,7 @@
           <a id="primary-download-btn" href="https://github.com/praisesora/inkstudio/releases/latest" class="btn btn-lg">
             <span id="primary-download-label">Download</span>
           </a>
-          <a href="#new" class="btn btn-lg btn-ghost">What's new in 2.0</a>
+          <a href="#new" class="btn btn-lg btn-ghost">What's new in 2.1</a>
         </div>
         <p id="primary-download-meta" class="hero-meta">Windows installer. macOS and Linux can be built from source.</p>
 
@@ -148,38 +148,38 @@
     <section id="new" class="section section-alt">
       <div class="wrap split">
         <div class="split-side">
-          <h2>New in 2.0</h2>
+          <h2>New in 2.1</h2>
           <p>
-            The whole drawing engine was rewritten in Rust and now runs on your graphics card.
-            Same app, same files, a lot faster.
+            Ink Studio now runs on almost any Windows PC, handles canvases up to 20000 px,
+            and lets friends join your room from anywhere with one link.
           </p>
           <a href="https://github.com/praisesora/inkstudio/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="text-link">Full changelog</a>
         </div>
 
         <ul class="news">
           <li>
-            <h3>Faster everything</h3>
-            <p>The line follows the pen with much less delay. Panning, zooming and rotating stay smooth on 4K and 8K canvases with many layers.</p>
+            <h3>Works on older PCs</h3>
+            <p>No DX12? The canvas now draws on the processor instead of going black. Older Intel graphics, old GeForce cards, virtual machines and Remote Desktop all work.</p>
           </li>
           <li>
-            <h3>Instant undo</h3>
-            <p>Undo, redo and the eyedropper respond right away, even on big files. Large canvases also use far less memory.</p>
+            <h3>20000 px canvases</h3>
+            <p>Canvases up to 20000 × 20000 px, with smoother drawing at 100% zoom and half the video memory per tile.</p>
           </li>
           <li>
-            <h3>Pressure per brush</h3>
-            <p>A new Pressure tab in Brush Studio. Each brush gets its own curve, start threshold, smoothing, and size, opacity and flow by pressure.</p>
+            <h3>Invite anyone, anywhere</h3>
+            <p>One link joins your room from any network. It opens Ink Studio and connects on its own, up to 16 people.</p>
           </li>
           <li>
-            <h3>Japanese interface</h3>
-            <p>Menus, panels and dialogs are now available in 日本語. Switch it in Preferences, Appearance.</p>
+            <h3>New halftone tones</h3>
+            <p>26 dot shapes, texture tones, and your own scanned textures with seamless tiling and lighting cleanup.</p>
           </li>
           <li>
-            <h3>Four new papers</h3>
-            <p>Sketch Tooth, Sanded Pastel, Portrait Linen and Primed Panel.</p>
+            <h3>Save Incremental</h3>
+            <p>Ctrl+Alt+S saves a numbered copy next to your file, so you can keep every version.</p>
           </li>
           <li>
-            <h3>A tidier brush set</h3>
-            <p>50 built-in brushes instead of 71. Brushes you already use are switched to the closest new one automatically.</p>
+            <h3>Quick paper color</h3>
+            <p>Double-click the Background layer to change the paper color. The Quick Palette is now editable too.</p>
           </li>
         </ul>
       </div>
