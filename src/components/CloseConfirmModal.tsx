@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { HelpCircle, Loader2, X } from 'lucide-react';
 import { uiStoreActions, useDocumentStore, useUiStore } from '../stores';
 import {
@@ -28,14 +28,22 @@ function renderHighlightedTemplate(
 
 export interface CloseConfirmModalProps {
   onSaveDocumentById: (docId: string) => Promise<SaveDocumentResult>;
+  onCloseDocumentById?: (docId: string) => void;
   onFinalizeClose?: () => Promise<void>;
 }
 
 export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
-  ({ onSaveDocumentById, onFinalizeClose }) => {
+  ({ onSaveDocumentById, onCloseDocumentById, onFinalizeClose }) => {
     const { t } = useI18n();
     const prompt = useUiStore((s) => s.appClosePrompt);
     const documents = useDocumentStore((s) => s.documents);
+    const [dontShowAgain, setDontShowAgain] = useState(false);
+
+    useEffect(() => {
+      if (prompt.isOpen) {
+        setDontShowAgain(false);
+      }
+    }, [prompt.isOpen, prompt.step]);
 
     const runFinalize = useCallback(async () => {
       if (onFinalizeClose) {
@@ -44,6 +52,14 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
         await finalizeAppClose();
       }
     }, [onFinalizeClose]);
+
+    const closeSingleDocumentAndReset = useCallback(
+      (docId: string) => {
+        uiStoreActions.resetAppClosePrompt();
+        onCloseDocumentById?.(docId);
+      },
+      [onCloseDocumentById]
+    );
 
     const handleCancel = useCallback(() => {
       cancelAppClose();
@@ -101,6 +117,14 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
       });
     }, [runFinalize]);
 
+    const handleConfirmQuit = useCallback(async () => {
+      if (useUiStore.getState().appClosePrompt.isBusy) return;
+      if (dontShowAgain) {
+        uiStoreActions.setConfirmBeforeCloseApp(false);
+      }
+      await runFinalize();
+    }, [dontShowAgain, runFinalize]);
+
     const handleDiscardAll = useCallback(async () => {
       if (useUiStore.getState().appClosePrompt.isBusy) return;
       await runFinalize();
@@ -112,27 +136,44 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
 
       const targetDocId = state.pendingDocIds[state.currentIndex];
       if (!targetDocId) {
-        await runFinalize();
+        if (state.mode === 'document') {
+          uiStoreActions.resetAppClosePrompt();
+        } else {
+          await runFinalize();
+        }
         return;
       }
 
       uiStoreActions.setAppClosePrompt((prev) => ({ ...prev, isBusy: true }));
       const result = await onSaveDocumentById(targetDocId);
       if (result === 'saved') {
-        await advanceOrFinalize(state.currentIndex, state.pendingDocIds);
+        if (state.mode === 'document') {
+          closeSingleDocumentAndReset(targetDocId);
+        } else {
+          await advanceOrFinalize(state.currentIndex, state.pendingDocIds);
+        }
       } else {
         // Keep modal open on the same canvas if user canceled the Save dialog or save failed.
         uiStoreActions.setAppClosePrompt((prev) =>
           prev.isOpen ? { ...prev, isBusy: false } : prev
         );
       }
-    }, [advanceOrFinalize, onSaveDocumentById, runFinalize]);
+    }, [advanceOrFinalize, closeSingleDocumentAndReset, onSaveDocumentById, runFinalize]);
 
     const handleDoNotSaveCurrent = useCallback(async () => {
       const state = useUiStore.getState().appClosePrompt;
       if (state.isBusy || state.step !== 'per-canvas') return;
+      if (state.mode === 'document') {
+        const targetDocId = state.pendingDocIds[state.currentIndex];
+        if (targetDocId) {
+          closeSingleDocumentAndReset(targetDocId);
+        } else {
+          uiStoreActions.resetAppClosePrompt();
+        }
+        return;
+      }
       await advanceOrFinalize(state.currentIndex, state.pendingDocIds);
-    }, [advanceOrFinalize]);
+    }, [advanceOrFinalize, closeSingleDocumentAndReset]);
 
     if (!prompt.isOpen) return null;
 
@@ -187,7 +228,19 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
 
             <div className="flex-1 min-w-0 space-y-1 text-[12.5px] leading-relaxed text-ui-primary">
               {prompt.step === 'confirm-quit' && (
-                <p>{t('Are you sure you want to close Ink Studio?')}</p>
+                <>
+                  <p>{t('Are you sure you want to close Ink Studio?')}</p>
+                  <label className="mt-2.5 flex items-center gap-2 text-[11.5px] text-ui-secondary hover:text-ui-primary cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="close-confirm-dont-show-again"
+                      disabled={prompt.isBusy}
+                      checked={dontShowAgain}
+                      onChange={(e) => setDontShowAgain(e.target.checked)}
+                    />
+                    <span>{t("Don't show this message again")}</span>
+                  </label>
+                </>
               )}
 
               {prompt.step === 'summary' && (
@@ -230,7 +283,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   type="button"
                   autoFocus
                   disabled={prompt.isBusy}
-                  onClick={() => void handleDiscardAll()}
+                  onClick={() => void handleConfirmQuit()}
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 disabled:opacity-50 font-medium transition-opacity cursor-pointer inline-flex items-center gap-1.5"
                 >
                   {prompt.isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}

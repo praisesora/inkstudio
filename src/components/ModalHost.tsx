@@ -173,6 +173,7 @@ export interface ModalHostProps {
   onCaptureTimelapseNow?: () => void;
   handleSave?: () => void;
   handleSaveDocumentById: (docId: string) => Promise<SaveDocumentResult>;
+  handleForceCloseDocument?: (docId: string) => void;
   showToast: (msg: string) => void;
 }
 
@@ -231,6 +232,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     onCaptureTimelapseNow,
     handleSave,
     handleSaveDocumentById,
+    handleForceCloseDocument,
     showToast,
   }) => {
     const { t } = useI18n();
@@ -538,7 +540,10 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
 
         {hasAppClosePrompt && (
           <React.Suspense fallback={null}>
-            <CloseConfirmModal onSaveDocumentById={handleSaveDocumentById} />
+            <CloseConfirmModal
+              onSaveDocumentById={handleSaveDocumentById}
+              onCloseDocumentById={handleForceCloseDocument}
+            />
           </React.Suspense>
         )}
 

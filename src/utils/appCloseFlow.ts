@@ -54,6 +54,17 @@ export function computeInitialClosePromptState(dirtyDocIds: string[]): AppCloseP
   };
 }
 
+export function computeDocumentClosePromptState(docId: string): AppClosePromptState {
+  return {
+    isOpen: true,
+    mode: 'document',
+    step: 'per-canvas',
+    pendingDocIds: [docId],
+    currentIndex: 0,
+    isBusy: false,
+  };
+}
+
 export function findNextPendingDirtyIndex(
   pendingDocIds: readonly string[],
   afterIndex: number,
@@ -83,13 +94,32 @@ export function _resetAppCloseFlowForTests(): void {
 /**
  * Initiates the app-close confirmation workflow.
  * No-ops if a close prompt is already open or shutdown is already underway.
+ * When there are no unsaved canvases and the user opted out of the quit confirmation dialog
+ * (`confirmBeforeCloseApp === false`), skips the modal and closes immediately.
  */
-export function requestAppClose(): boolean {
+export function requestAppClose(deps?: FinalizeAppCloseDeps): boolean {
   if (finalizingAppClose) return false;
-  if (useUiStore.getState().appClosePrompt.isOpen) return false;
+  const uiState = useUiStore.getState();
+  if (uiState.appClosePrompt.isOpen) return false;
 
   const dirtyIds = getUnsavedDocumentIds(useDocumentStore.getState().documents);
+  if (dirtyIds.length === 0 && uiState.appSettings.confirmBeforeCloseApp === false) {
+    void finalizeAppClose(deps);
+    return true;
+  }
+
   uiStoreActions.setAppClosePrompt(computeInitialClosePromptState(dirtyIds));
+  return true;
+}
+
+/**
+ * Prompts the user to Save / Do Not Save / Cancel before closing a single unsaved document tab.
+ * No-ops if a close prompt is already open or app shutdown is underway.
+ */
+export function requestDocumentClosePrompt(docId: string): boolean {
+  if (finalizingAppClose || !docId) return false;
+  if (useUiStore.getState().appClosePrompt.isOpen) return false;
+  uiStoreActions.setAppClosePrompt(computeDocumentClosePromptState(docId));
   return true;
 }
 

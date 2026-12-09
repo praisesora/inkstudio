@@ -2771,6 +2771,7 @@ export function App() {
         onCaptureTimelapseNow={handleCaptureTimelapseNow}
         handleSave={docLifecycle.handleSave}
         handleSaveDocumentById={docLifecycle.handleSaveDocumentById}
+        handleForceCloseDocument={docLifecycle.handleForceCloseDocument}
         showToast={showToast}
       />
     </AppShell>

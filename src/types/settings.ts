@@ -246,6 +246,7 @@ export interface AppSettings {
   showCheckerboard: boolean;
   showCursorCoordinates: boolean;
   showPressureInStatusBar: boolean;
+  confirmBeforeCloseApp: boolean;
 
   // Canvas Defaults
   defaultWidth: number;
@@ -314,6 +315,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   showCheckerboard: true,
   showCursorCoordinates: true,
   showPressureInStatusBar: true,
+  confirmBeforeCloseApp: true,
 
   defaultWidth: 1920,
   defaultHeight: 1080,
@@ -659,6 +661,10 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.autoCheckUpdates === 'boolean'
           ? parsed.autoCheckUpdates
           : DEFAULT_APP_SETTINGS.autoCheckUpdates;
+      const validConfirmBeforeCloseApp: boolean =
+        typeof parsed.confirmBeforeCloseApp === 'boolean'
+          ? parsed.confirmBeforeCloseApp
+          : DEFAULT_APP_SETTINGS.confirmBeforeCloseApp;
       const validSkippedUpdateVersion: string =
         typeof parsed.skippedUpdateVersion === 'string'
           ? parsed.skippedUpdateVersion.trim()
@@ -744,6 +750,7 @@ export function loadAppSettings(): AppSettings {
         preview3DMaxResolution: validPreview3DMaxResolution,
         preview3DAntialias: validPreview3DAntialias,
         autoCheckUpdates: validAutoCheckUpdates,
+        confirmBeforeCloseApp: validConfirmBeforeCloseApp,
         skippedUpdateVersion: validSkippedUpdateVersion,
         shortcuts: sanitizeShortcuts(parsed.shortcuts),
         modifierKeys: sanitizeModifierKeys(parsed.modifierKeys),

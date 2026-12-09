@@ -399,6 +399,7 @@ export const JA_WORKSPACE: TranslationDictionary = {
   '{name} has been changed. Do you want to save it?':
     '「{name}」は変更されています。保存しますか？',
   'Are you sure you want to close Ink Studio?': 'Ink Studio を終了してもよろしいですか？',
+  "Don't show this message again": '次回からこのメッセージを表示しない',
   'Discard changes': '変更を破棄',
   'Do Not Save': '保存しない',
   'Artist Profile': 'アーティストプロフィール',

@@ -12,7 +12,11 @@ import {
   ModifierAction,
   resolveEffectiveSingleSwipeAction,
 } from '../../types/settings';
-import { CanvasNavigationHandle, isCanvasMultiTouchActive } from '../../hooks/useCanvasNavigation';
+import {
+  CanvasNavigationHandle,
+  TOUCH_PALM_MAX_CONTACT_PX,
+  isCanvasMultiTouchActive,
+} from '../../hooks/useCanvasNavigation';
 import {
   EYEDROPPER_OPTIONS_STORAGE_KEY,
   getEyedropperOptions,
@@ -47,6 +51,7 @@ import { extractCoalescedEvents, extractPredictedEvents } from './types';
 export type PalmRejectionMode = 'smart' | 'pen-only' | 'off';
 
 export const PEN_PROXIMITY_PALM_GUARD_MS = 2500;
+export const TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS = 120;
 export const PALM_CONTACT_THRESHOLD_PX = 42;
 export const TOUCH_LONG_PRESS_EYEDROPPER_MS = 450;
 export const TOUCH_LONG_PRESS_MAX_MOVE_PX = 10;
@@ -133,6 +138,49 @@ export function shouldRejectTouchDrawingStroke(params: {
   if (
     (typeof params.contactWidth === 'number' && params.contactWidth > PALM_CONTACT_THRESHOLD_PX) ||
     (typeof params.contactHeight === 'number' && params.contactHeight > PALM_CONTACT_THRESHOLD_PX)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether a single-finger touch navigation gesture (1-finger pan/rotate/zoom/eyedropper)
+ * should be rejected as an accidental palm.
+ *
+ * Unlike `shouldRejectTouchDrawingStroke`, this intentionally does NOT apply the long
+ * `penProximityGuardMs` (2.5 s) or hover-only pen activity window — otherwise lifting a stylus and
+ * immediately panning with one finger (including in "Pen-Only + 1-Finger Pan" mode) is silently
+ * ignored. Instead, it only blocks while the pen is actively in contact, within a brief pen-lift
+ * bounce window, or when the touch contact area exceeds `TOUCH_PALM_MAX_CONTACT_PX`.
+ */
+export function shouldRejectTouchNavigation(params: {
+  pointerType: string;
+  mode?: PalmRejectionMode;
+  nowMs: number;
+  isPenInContact?: boolean;
+  lastPenContactEndMs?: number;
+  contactWidth?: number;
+  contactHeight?: number;
+  isMultiTouchActive?: boolean;
+}): boolean {
+  if (params.pointerType !== 'touch') return false;
+  if (params.isMultiTouchActive) return true;
+  const mode = params.mode ?? getPalmRejectionMode();
+  if (mode === 'off') return false;
+  if (params.isPenInContact) return true;
+  if (
+    typeof params.lastPenContactEndMs === 'number' &&
+    Number.isFinite(params.lastPenContactEndMs) &&
+    params.lastPenContactEndMs >= 0 &&
+    params.nowMs >= params.lastPenContactEndMs &&
+    params.nowMs - params.lastPenContactEndMs <= TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS
+  ) {
+    return true;
+  }
+  if (
+    (typeof params.contactWidth === 'number' && params.contactWidth > TOUCH_PALM_MAX_CONTACT_PX) ||
+    (typeof params.contactHeight === 'number' && params.contactHeight > TOUCH_PALM_MAX_CONTACT_PX)
   ) {
     return true;
   }
@@ -238,6 +286,8 @@ export function useCanvasPointerHandlers({
   const pendingNativePenHoverSampleRef = useRef<NativeWebviewPenSample | null>(null);
   const pendingNativePenHoverRafRef = useRef<number | null>(null);
   const lastPenActivityMsRef = useRef<number>(-Infinity);
+  const isPenInContactRef = useRef<boolean>(false);
+  const lastPenContactEndMsRef = useRef<number>(-Infinity);
   const activeTouchIdsRef = useRef<Set<number>>(new Set());
   const touchLongPressCleanupRef = useRef<(() => void) | null>(null);
 
@@ -846,9 +896,24 @@ export function useCanvasPointerHandlers({
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const recordPen = (ev: PointerEvent) => {
-      if (ev.pointerType === 'pen') {
-        lastPenActivityMsRef.current =
-          typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (ev.pointerType !== 'pen') return;
+      const ts = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      lastPenActivityMsRef.current = ts;
+      if (ev.type === 'pointerdown') {
+        isPenInContactRef.current = true;
+      } else if (ev.type === 'pointerup' || ev.type === 'pointercancel') {
+        if (isPenInContactRef.current) {
+          lastPenContactEndMsRef.current = ts;
+        }
+        isPenInContactRef.current = false;
+      } else if (ev.type === 'pointermove') {
+        const inContact = isPenEventInContact(ev);
+        if (inContact) {
+          isPenInContactRef.current = true;
+        } else if (isPenInContactRef.current) {
+          isPenInContactRef.current = false;
+          lastPenContactEndMsRef.current = ts;
+        }
       }
     };
     const trackNonCanvasPenDown = (ev: PointerEvent) => {
@@ -881,6 +946,7 @@ export function useCanvasPointerHandlers({
       nativeHwTabletUntilMsRef.current = 0;
       activeNativePenAcceptedRef.current = false;
       ignoredPenPointerIdsRef.current.clear();
+      isPenInContactRef.current = false;
       activeTouchIdsRef.current.clear();
       touchLongPressCleanupRef.current?.();
       touchLongPressCleanupRef.current = null;
@@ -923,6 +989,7 @@ export function useCanvasPointerHandlers({
     window.addEventListener('pointerdown', recordPen, { passive: true, capture: true });
     window.addEventListener('pointerdown', trackNonCanvasPenDown, true);
     window.addEventListener('pointerup', recordPen, { passive: true, capture: true });
+    window.addEventListener('pointercancel', recordPen, { passive: true, capture: true });
     window.addEventListener('pointerup', trackPointerEnd, true);
     window.addEventListener('pointercancel', trackPointerEnd, true);
     window.addEventListener('blur', resetOnBlur);
@@ -947,6 +1014,7 @@ export function useCanvasPointerHandlers({
       window.removeEventListener('pointerdown', recordPen, true);
       window.removeEventListener('pointerdown', trackNonCanvasPenDown, true);
       window.removeEventListener('pointerup', recordPen, true);
+      window.removeEventListener('pointercancel', recordPen, true);
       window.removeEventListener('pointerup', trackPointerEnd, true);
       window.removeEventListener('pointercancel', trackPointerEnd, true);
       window.removeEventListener('blur', resetOnBlur);
@@ -1552,8 +1620,14 @@ export function useCanvasPointerHandlers({
     if (e.pointerType === 'pen') {
       lastPenActivityMsRef.current =
         typeof performance !== 'undefined' ? performance.now() : Date.now();
+      isPenInContactRef.current = true;
       restoreTouchSwappedTool();
     } else if (e.pointerType === 'touch') {
+      // Per W3C Pointer Events, `isPrimary === true` on touch pointerdown starts a fresh contact
+      // cluster; clear any orphaned IDs whose pointerup/pointercancel was dropped by the OS.
+      if (e.isPrimary && !activeTouchIdsRef.current.has(e.pointerId)) {
+        activeTouchIdsRef.current.clear();
+      }
       activeTouchIdsRef.current.add(e.pointerId);
       if (activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive()) {
         touchLongPressCleanupRef.current?.();
@@ -1575,6 +1649,7 @@ export function useCanvasPointerHandlers({
       e.stopPropagation();
     } else {
       if (e.pointerType === 'pen') ignoredPenPointerIdsRef.current.add(e.pointerId);
+      if (e.pointerType === 'touch') activeTouchIdsRef.current.delete(e.pointerId);
       return;
     }
 
@@ -1587,56 +1662,58 @@ export function useCanvasPointerHandlers({
       const singleAction = resolveEffectiveSingleSwipeAction(touchGestures);
       const touchNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const multiTouchActive = activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive();
+      const isDrawingSingleAction =
+        singleAction === 'same-tool' || singleAction === 'different-tool';
 
-      // Physical palm / stylus-proximity rejection applies uniformly BEFORE 1-finger navigation,
-      // eyedropper, disable, or long-press so resting a palm while drawing with a pen never pans
-      // the canvas or fires a long-press Eyedropper / Quick Palette.
-      if (
-        touchGestures.palmRejection !== 'off' &&
-        shouldRejectTouchDrawingStroke({
-          pointerType: e.pointerType,
-          tool: effectiveTool,
-          mode: 'smart',
-          penProximityGuardMs: touchGestures.penProximityGuardMs,
-          nowMs: touchNowMs,
-          lastPenActivityMs: lastPenActivityMsRef.current,
-          contactWidth: e.width,
-          contactHeight: e.height,
-          isMultiTouchActive: multiTouchActive,
-        })
-      ) {
-        activeTouchIdsRef.current.delete(e.pointerId);
-        return;
-      }
-
-      if (singleAction === 'disable') {
-        armTouchLongPress(e);
-        return;
-      }
-      if (singleAction === 'move-canvas') {
-        armTouchLongPress(e);
-        onStartPan(e);
-        return;
-      }
-      if (singleAction === 'rotate-canvas') {
-        armTouchLongPress(e);
-        onStartRotate(e);
-        return;
-      }
-      if (singleAction === 'zoom-canvas') {
-        armTouchLongPress(e);
-        if (onStartZoomDrag) {
-          onStartZoomDrag(e);
+      if (!isDrawingSingleAction) {
+        // For 1-finger navigation / eyedropper / disable: reject active simultaneous pen contact
+        // and large palm areas (> 56 px), without blocking for 2.5 s after lifting or hovering pen.
+        if (
+          shouldRejectTouchNavigation({
+            pointerType: e.pointerType,
+            mode: touchGestures.palmRejection,
+            nowMs: touchNowMs,
+            isPenInContact: isPenInContactRef.current,
+            lastPenContactEndMs: lastPenContactEndMsRef.current,
+            contactWidth: e.width,
+            contactHeight: e.height,
+            isMultiTouchActive: multiTouchActive,
+          })
+        ) {
+          activeTouchIdsRef.current.delete(e.pointerId);
+          return;
         }
-        return;
-      }
-      if (singleAction === 'eyedropper') {
-        startEyedropperSession(e.pointerId, e.clientX, e.clientY);
-        return;
+
+        if (singleAction === 'disable') {
+          armTouchLongPress(e);
+          return;
+        }
+        if (singleAction === 'move-canvas') {
+          armTouchLongPress(e);
+          onStartPan(e);
+          return;
+        }
+        if (singleAction === 'rotate-canvas') {
+          armTouchLongPress(e);
+          onStartRotate(e);
+          return;
+        }
+        if (singleAction === 'zoom-canvas') {
+          armTouchLongPress(e);
+          if (onStartZoomDrag) {
+            onStartZoomDrag(e);
+          }
+          return;
+        }
+        if (singleAction === 'eyedropper') {
+          startEyedropperSession(e.pointerId, e.clientX, e.clientY);
+          return;
+        }
       }
 
-      // Tool drawing mode ('same-tool' or 'different-tool'): also enforce 'pen-only' palm rejection
-      // uniformly across BOTH native DX12 brushes and DOM tools (#7.20).
+      // Tool drawing mode ('same-tool' or 'different-tool'): enforce full palm rejection
+      // (including configurable penProximityGuardMs and 'pen-only' mode) uniformly across
+      // BOTH native DX12 brushes and DOM tools (#7.20).
       if (
         shouldRejectTouchDrawingStroke({
           pointerType: e.pointerType,

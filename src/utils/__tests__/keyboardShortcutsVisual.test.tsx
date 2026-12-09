@@ -353,6 +353,24 @@ describe('keyboardLayoutData geometry & shortcut indexing', () => {
           }
         }
       }
+
+      // Extended numeric keypad keys are present with unique IDs and distinct Num* tokens
+      expect(layout.numpad.length).toBeGreaterThan(0);
+      for (const spec of layout.numpad) {
+        expect(seenIds.has(spec.id), `duplicate numpad id ${spec.id} in ${layoutId}`).toBe(false);
+        seenIds.add(spec.id);
+        if (spec.kind === 'key' && spec.keyToken) {
+          expect(
+            seenTokens.has(spec.keyToken),
+            `duplicate numpad keyToken ${spec.keyToken} in ${layoutId}`
+          ).toBe(false);
+          seenTokens.add(spec.keyToken);
+        }
+      }
+      expect(seenTokens.has('Num/')).toBe(true);
+      expect(seenTokens.has('Num8')).toBe(true);
+      expect(seenTokens.has('Num+')).toBe(true);
+      expect(seenTokens.has('NumEnter')).toBe(true);
     }
   });
 
@@ -652,5 +670,88 @@ describe('SettingsModal visual Keyboard Shortcuts view', () => {
       onUpdateSettings.mock.calls[onUpdateSettings.mock.calls.length - 1][0].shortcuts;
     expect(lastShortcuts['tool.brush']).toBe('T');
     expect(lastShortcuts['tool.text']).toBe('');
+  });
+
+  it('displays the extended numeric keypad by default and assigns Numpad / distinctly from main Slash', async () => {
+    const onUpdateSettings = vi.fn();
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <SettingsModal
+          isOpen={true}
+          onClose={() => {}}
+          initialTab="shortcuts"
+          settings={{ ...DEFAULT_APP_SETTINGS, shortcuts: {} }}
+          onUpdateSettings={onUpdateSettings}
+          onShowToast={() => {}}
+        />
+      );
+      await Promise.resolve();
+    });
+
+    // Switch to Keyboard view -> extended numeric keypad is visible by default
+    act(() => {
+      invokeReactProp(
+        dom.container.findByAttr('data-testid', 'settings-shortcuts-view-keyboard'),
+        'onClick'
+      );
+    });
+
+    expect(dom.container.findByAttr('data-testid', 'kbd-numpad-section')).not.toBeNull();
+    const numDivideKey = dom.container.findByAttr('data-testid', 'kbd-key-Num/');
+    const mainSlashKey = dom.container.findByAttr('data-testid', 'kbd-key-/');
+    expect(numDivideKey).not.toBeNull();
+    expect(mainSlashKey).not.toBeNull();
+
+    // Click Numpad / -> inspect & assign Flip View Horizontally to Num/
+    act(() => {
+      invokeReactProp(numDivideKey, 'onClick');
+    });
+    const assignFlipBtn = dom.container.findByAttr(
+      'data-testid',
+      'kbd-assign-cmd-view.flipHorizontal'
+    );
+    expect(assignFlipBtn).not.toBeNull();
+    act(() => {
+      invokeReactProp(assignFlipBtn, 'onClick');
+    });
+
+    expect(onUpdateSettings).toHaveBeenCalledTimes(1);
+    expect(onUpdateSettings.mock.calls[0][0].shortcuts['view.flipHorizontal']).toBe('Num/');
+    // Bound on Numpad /, NOT on main / next to Shift
+    expect(dom.container.findByAttr('data-testid', 'kbd-key-Num/')?.textContent).toContain(
+      'Flip View Horizontally'
+    );
+    expect(dom.container.findByAttr('data-testid', 'kbd-key-/')?.textContent).not.toContain(
+      'Flip View Horizontally'
+    );
+
+    // Recording physical NumpadDivide assigns 'Num/' to the command (NOT '/')
+    act(() => {
+      invokeReactProp(
+        dom.container.findByAttr('data-testid', 'kbd-inspector-rebind-view.flipHorizontal'),
+        'onClick'
+      );
+    });
+    act(() => {
+      dom.dispatchKeyDown({ key: '/', code: 'NumpadDivide' });
+    });
+    expect(
+      onUpdateSettings.mock.calls[onUpdateSettings.mock.calls.length - 1][0].shortcuts[
+        'view.flipHorizontal'
+      ]
+    ).toBe('Num/');
+
+    // Toggling Numpad hides and restores the numeric keypad cleanly
+    const toggleBtn = dom.container.findByAttr('data-testid', 'kbd-numpad-toggle');
+    expect(toggleBtn).not.toBeNull();
+    act(() => {
+      invokeReactProp(toggleBtn, 'onClick');
+    });
+    expect(dom.container.findByAttr('data-testid', 'kbd-numpad-section')).toBeNull();
+    act(() => {
+      invokeReactProp(toggleBtn, 'onClick');
+    });
+    expect(dom.container.findByAttr('data-testid', 'kbd-numpad-section')).not.toBeNull();
   });
 });

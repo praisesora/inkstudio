@@ -66,6 +66,10 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Transparency Checkerboard': '透明部分の市松模様',
   'Cursor Coordinates': 'カーソル座標',
   'Stylus Pressure Readout': '筆圧インジケーター',
+  'Application': 'アプリケーション',
+  'Confirm before closing Ink Studio': 'Ink Studio を閉じる前に確認する',
+  'Ask for confirmation when closing the application with no unsaved canvases':
+    '未保存のキャンバスがない状態でアプリを終了するときに確認メッセージを表示します',
 
   // =========================================================================
   // Settings Modal — Canvas Tab
@@ -163,6 +167,9 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Imported keyboard shortcuts': 'キーボードショートカットを読み込みました',
   'Failed to import keyboard shortcuts': 'キーボードショートカットの読み込みに失敗しました',
   'Keyboard layout': 'キーボード配列',
+  'Numpad': 'テンキー',
+  'Show or hide extended numeric keypad': '拡張テンキーの表示 / 非表示を切り替え',
+  'Modifier / lock key': '修飾キー / ロックキー',
   'Modifier layer': '修飾キーレイヤー',
   'Plain': '標準',
   'Click to preview modifier layer': 'クリックして修飾キーレイヤーを切り替え',

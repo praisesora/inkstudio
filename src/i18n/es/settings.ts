@@ -66,6 +66,10 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Transparency Checkerboard': 'Damero de transparencia',
   'Cursor Coordinates': 'Coordenadas del cursor',
   'Stylus Pressure Readout': 'Indicador de presión del lápiz',
+  'Application': 'Aplicación',
+  'Confirm before closing Ink Studio': 'Confirmar antes de cerrar Ink Studio',
+  'Ask for confirmation when closing the application with no unsaved canvases':
+    'Pedir confirmación al cerrar la aplicación si no hay lienzos sin guardar',
 
   // =========================================================================
   // Settings Modal — Canvas Tab
@@ -163,6 +167,9 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Imported keyboard shortcuts': 'Atajos de teclado importados',
   'Failed to import keyboard shortcuts': 'No se pudieron importar los atajos de teclado',
   'Keyboard layout': 'Distribución del teclado',
+  'Numpad': 'Teclado numérico',
+  'Show or hide extended numeric keypad': 'Mostrar u ocultar el teclado numérico extendido',
+  'Modifier / lock key': 'Tecla modificadora / de bloqueo',
   'Modifier layer': 'Capa de modificadores',
   'Plain': 'Normal',
   'Click to preview modifier layer': 'Haz clic para ver esta capa de modificadores',

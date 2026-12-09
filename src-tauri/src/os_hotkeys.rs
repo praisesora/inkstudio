@@ -59,8 +59,11 @@ pub fn dom_code_to_vks(code: &str) -> Vec<u32> {
             }
         }
         return match d {
+            "Multiply" => vec![0x6A],
             "Add" => vec![0x6B],
             "Subtract" => vec![0x6D],
+            "Decimal" => vec![0x6E],
+            "Divide" => vec![0x6F],
             "Enter" => vec![0x0D],
             _ => vec![],
         };
@@ -152,8 +155,11 @@ pub fn vk_to_dom_code_and_key(vk: u32, is_extended: bool) -> Option<(&'static st
         0x67 => Some(("Numpad7", "7")),
         0x68 => Some(("Numpad8", "8")),
         0x69 => Some(("Numpad9", "9")),
+        0x6A => Some(("NumpadMultiply", "*")),
         0x6B => Some(("NumpadAdd", "+")),
         0x6D => Some(("NumpadSubtract", "-")),
+        0x6E => Some(("NumpadDecimal", ".")),
+        0x6F => Some(("NumpadDivide", "/")),
         0x70 => Some(("F1", "F1")),
         0x71 => Some(("F2", "F2")),
         0x72 => Some(("F3", "F3")),
@@ -701,6 +707,11 @@ mod tests {
             ("Digit0", 0x30, "0"),
             ("Digit9", 0x39, "9"),
             ("Numpad1", 0x61, "1"),
+            ("NumpadMultiply", 0x6A, "*"),
+            ("NumpadAdd", 0x6B, "+"),
+            ("NumpadSubtract", 0x6D, "-"),
+            ("NumpadDecimal", 0x6E, "."),
+            ("NumpadDivide", 0x6F, "/"),
             ("F1", 0x70, "F1"),
             ("F12", 0x7B, "F12"),
             ("BracketLeft", 0xDB, "["),

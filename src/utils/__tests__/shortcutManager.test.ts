@@ -88,6 +88,50 @@ describe('Shortcut Parsing, Normalization & Matching', () => {
     ).toBe(true);
   });
 
+  it('supports distinct numeric keypad keys (Num/, Num*, Num-, Num+, Num., Num0-9, NumEnter) separately from main keyboard keys', () => {
+    // Recording Numpad / produces 'Num/', NOT main keyboard '/'
+    expect(formatShortcutFromEvent({ key: '/', code: 'NumpadDivide' })).toBe('Num/');
+    expect(formatShortcutFromEvent({ key: '/', code: 'Slash' })).toBe('/');
+    expect(formatShortcutFromEvent({ key: '*', code: 'NumpadMultiply' })).toBe('Num*');
+    expect(formatShortcutFromEvent({ key: '-', code: 'NumpadSubtract' })).toBe('Num-');
+    expect(formatShortcutFromEvent({ key: '+', code: 'NumpadAdd' })).toBe('Num+');
+    expect(formatShortcutFromEvent({ key: '+', code: 'NumpadAdd', ctrlKey: true })).toBe('Ctrl+Num+');
+    expect(formatShortcutFromEvent({ key: '.', code: 'NumpadDecimal' })).toBe('Num.');
+    expect(formatShortcutFromEvent({ key: 'Enter', code: 'NumpadEnter' })).toBe('NumEnter');
+    expect(formatShortcutFromEvent({ key: '8', code: 'Numpad8' })).toBe('Num8');
+
+    // Parse & normalize round-trip (including trailing '+' in Num+)
+    expect(normalizeShortcut('Num/')).toBe('Num/');
+    expect(normalizeShortcut('Ctrl+Num/')).toBe('Ctrl+Num/');
+    expect(normalizeShortcut('Num+')).toBe('Num+');
+    expect(normalizeShortcut('Ctrl+Num+')).toBe('Ctrl+Num+');
+    expect(normalizeShortcut('Ctrl + Num +')).toBe('Ctrl+Num+');
+    expect(normalizeShortcut('Shift+Num*')).toBe('Shift+Num*');
+    expect(normalizeShortcut('Num8')).toBe('Num8');
+    expect(parseShortcut('Num/')).toMatchObject({ key: 'Num/', code: 'NumpadDivide' });
+    expect(parseShortcut('Ctrl+Num+')).toMatchObject({ ctrl: true, key: 'Num+', code: 'NumpadAdd' });
+
+    // NumpadDivide matches 'Num/' and NEVER main '/' (and vice versa)
+    expect(matchesKeyboardEvent({ key: '/', code: 'NumpadDivide' }, 'Num/')).toBe(true);
+    expect(matchesKeyboardEvent({ key: '/', code: 'NumpadDivide' }, '/')).toBe(false);
+    expect(matchesKeyboardEvent({ key: '/', code: 'Slash' }, 'Num/')).toBe(false);
+    expect(matchesKeyboardEvent({ key: '/', code: 'Slash' }, '/')).toBe(true);
+
+    // ShortcutManager: explicit Num/ and Ctrl+Num+ bindings trigger accurately and win over altCodes fallbacks
+    const mgr = new ShortcutManager(DEFAULT_COMMANDS);
+    mgr.setOverrides({
+      'view.flipHorizontal': 'Num/',
+      'view.flipVertical': 'Ctrl+Num+',
+    });
+    expect(mgr.matchEvent({ key: '/', code: 'NumpadDivide' })?.id).toBe('view.flipHorizontal');
+    // Main '/' (Slash) stays independent and continues triggering its default command
+    expect(mgr.matchEvent({ key: '/', code: 'Slash' })?.id).toBe('layer.toggleAlphaLock');
+    // Explicit Ctrl+Num+ wins over default Ctrl+= (view.zoomIn)
+    expect(mgr.matchEvent({ key: '+', code: 'NumpadAdd', ctrlKey: true })?.id).toBe('view.flipVertical');
+    // Unbound Ctrl+NumpadSubtract still falls back to default Ctrl+- (view.zoomOut)
+    expect(mgr.matchEvent({ key: '-', code: 'NumpadSubtract', ctrlKey: true })?.id).toBe('view.zoomOut');
+  });
+
   it('captures live KeyboardEvents for recording UI and ignores bare modifiers', () => {
     expect(formatShortcutFromEvent({ key: 'Control', code: 'ControlLeft', ctrlKey: true })).toBeNull();
     expect(formatShortcutFromEvent({ key: 'Shift', code: 'ShiftLeft', shiftKey: true })).toBeNull();

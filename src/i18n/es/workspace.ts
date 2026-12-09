@@ -399,6 +399,7 @@ export const ES_WORKSPACE: TranslationDictionary = {
   '{name} has been changed. Do you want to save it?':
     '«{name}» ha cambiado. ¿Quieres guardarlo?',
   'Are you sure you want to close Ink Studio?': '¿Seguro que quieres cerrar Ink Studio?',
+  "Don't show this message again": 'No volver a mostrar este mensaje',
   'Discard changes': 'Descartar cambios',
   'Do Not Save': 'No guardar',
   'Artist Profile': 'Perfil del artista',

@@ -241,6 +241,7 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
   const [autoResolvedLayout, setAutoResolvedLayout] = useState<ResolvedKeyboardLayoutId>(() =>
     inferKeyboardLayoutFromLocale(lang)
   );
+  const [showNumpad, setShowNumpad] = useState<boolean>(true);
   const [activeLayer, setActiveLayer] = useState<KeyboardModifierLayer>('plain');
   const [hoveredKeyId, setHoveredKeyId] = useState<string | null>(null);
   const [selectedKeyToken, setSelectedKeyToken] = useState<string | null>(null);
@@ -268,10 +269,10 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
   const effectiveLayoutId: ResolvedKeyboardLayoutId =
     selectedLayout === 'auto' ? autoResolvedLayout : selectedLayout;
 
-  const layout = useMemo(
-    () => getKeyboardLayout(effectiveLayoutId, platform),
-    [effectiveLayoutId, platform]
-  );
+  const layout = useMemo(() => {
+    const base = getKeyboardLayout(effectiveLayoutId, platform);
+    return showNumpad ? base : { ...base, numpad: [] };
+  }, [effectiveLayoutId, platform, showNumpad]);
 
   const index = useMemo(
     () => buildKeyboardBindingsIndex(commands, shortcuts, modifierKeys, layout),
@@ -472,9 +473,15 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
       >
         {bindings.length === 0 && holds.length === 0 ? (
           <div className="text-[10.5px] text-ui-muted">
-            <span className="font-ui-mono font-semibold text-ui-primary mr-1.5">{spec.label}</span>
+            <span className="font-ui-mono font-semibold text-ui-primary mr-1.5">
+              {spec.keyToken?.startsWith('Num') ? spec.keyToken : spec.label}
+            </span>
             {spec.kind === 'modifier'
-              ? t('Click to preview modifier layer')
+              ? spec.modifierRole === 'shift' ||
+                spec.modifierRole === 'alt' ||
+                spec.modifierRole === 'os'
+                ? t('Click to preview modifier layer')
+                : t('Modifier / lock key')
               : t('No shortcuts assigned · Click to assign')}
           </div>
         ) : (
@@ -534,19 +541,19 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
   const renderKeyCell = (
     spec: PhysicalKeySpec,
     rowIndex: number,
-    section: 'main' | 'nav',
+    section: 'main' | 'nav' | 'numpad',
     colOffset: number,
     totalSectionCols: number,
     compactRow: boolean
   ) => {
+    const cellStyle: React.CSSProperties = {
+      gridColumn: `span ${spec.colSpan} / span ${spec.colSpan}`,
+      ...(spec.rowSpan && spec.rowSpan > 1
+        ? { gridRow: `span ${spec.rowSpan} / span ${spec.rowSpan}` }
+        : {}),
+    };
     if (spec.kind === 'spacer') {
-      return (
-        <div
-          key={spec.id}
-          style={{ gridColumn: `span ${spec.colSpan} / span ${spec.colSpan}` }}
-          aria-hidden="true"
-        />
-      );
+      return <div key={spec.id} style={cellStyle} aria-hidden="true" />;
     }
 
     const isModifier = spec.kind === 'modifier';
@@ -595,7 +602,7 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
     );
 
     const tooltipAlign: 'left' | 'center' | 'right' =
-      section === 'nav'
+      section === 'nav' || section === 'numpad'
         ? 'right'
         : colOffset < totalSectionCols * 0.22
           ? 'left'
@@ -603,7 +610,8 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
             ? 'right'
             : 'center';
 
-    const heightClass = compactRow ? 'h-[44px]' : 'h-[54px]';
+    const heightClass =
+      section === 'numpad' ? 'h-full' : compactRow ? 'h-[44px]' : 'h-[54px]';
     const isClickable = isModifier
       ? spec.modifierRole === 'shift' || spec.modifierRole === 'alt' || spec.modifierRole === 'os'
       : Boolean(keyToken);
@@ -632,11 +640,12 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
     }
 
     const dimClass = isSearchActive && !isSearchMatch && !isSelected ? 'opacity-30' : '';
+    const ariaKeyName = keyToken?.startsWith('Num') ? keyToken : spec.label;
 
     return (
       <div
         key={spec.id}
-        style={{ gridColumn: `span ${spec.colSpan} / span ${spec.colSpan}` }}
+        style={cellStyle}
         className="relative"
         onMouseEnter={() => setHoveredKeyId(spec.id)}
         onMouseLeave={() => setHoveredKeyId((cur) => (cur === spec.id ? null : cur))}
@@ -653,10 +662,10 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
           aria-pressed={isSelected || isModifierLayerActive}
           aria-label={
             slots.primary
-              ? `${spec.label}: ${td(slots.primary.command.label)}`
+              ? `${ariaKeyName}: ${td(slots.primary.command.label)}`
               : slots.ctrlSecondary
-                ? `${spec.label}: Ctrl+${spec.label} ${td(slots.ctrlSecondary.command.label)}`
-                : spec.label
+                ? `${ariaKeyName}: Ctrl+${ariaKeyName} ${td(slots.ctrlSecondary.command.label)}`
+                : ariaKeyName
           }
           disabled={!isClickable}
           onClick={() => {
@@ -762,6 +771,21 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
             </select>
           </div>
 
+          <button
+            type="button"
+            data-testid="kbd-numpad-toggle"
+            aria-pressed={showNumpad}
+            onClick={() => setShowNumpad((v) => !v)}
+            title={t('Show or hide extended numeric keypad')}
+            className={`h-6 px-2 rounded-ui-sm text-[10.5px] transition-colors cursor-pointer border ${
+              showNumpad
+                ? 'bg-ui-control-active text-ui-primary font-medium border-ui-accent-border'
+                : 'bg-ui-input text-ui-muted border-ui-subtle hover:text-ui-primary hover:bg-ui-control-hover'
+            }`}
+          >
+            {t('Numpad')}
+          </button>
+
           <div
             className="flex items-center gap-0.5 bg-ui-input p-0.5 rounded-ui-sm border border-ui-subtle"
             role="tablist"
@@ -812,42 +836,64 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
       </div>
 
       {/* Visual Keyboard Board */}
-      <div className="overflow-x-auto min-[1060px]:overflow-visible pb-1">
-        <div className="min-w-[820px] rounded-ui-md bg-ui-void/45 border border-ui-subtle p-2 space-y-1">
-          {layout.rows.map((row, rowIdx) => {
-            let mainOffset = 0;
-            let navOffset = 0;
-            return (
-              <div
-                key={row.id}
-                className="flex items-stretch gap-2"
-              >
-                {/* Main 15u block (60 sub-columns) */}
-                <div
-                  className="grid gap-1 flex-[15]"
-                  style={{ gridTemplateColumns: 'repeat(60, minmax(0, 1fr))' }}
-                >
-                  {row.main.map((spec) => {
-                    const colStart = mainOffset;
-                    mainOffset += spec.colSpan;
-                    return renderKeyCell(spec, rowIdx, 'main', colStart, 60, Boolean(row.compact));
-                  })}
-                </div>
+      <div className="overflow-x-auto min-[1220px]:overflow-visible pb-1">
+        <div
+          className={`${
+            showNumpad ? 'min-w-[1020px]' : 'min-w-[820px]'
+          } rounded-ui-md bg-ui-void/45 border border-ui-subtle p-2 flex items-stretch gap-2`}
+        >
+          {/* Main 15u + Navigation 3u (18u total) */}
+          <div className="flex-[18] min-w-0 space-y-1">
+            {layout.rows.map((row, rowIdx) => {
+              let mainOffset = 0;
+              let navOffset = 0;
+              return (
+                <div key={row.id} className="flex items-stretch gap-2">
+                  {/* Main 15u block (60 sub-columns) */}
+                  <div
+                    className="grid gap-1 flex-[15]"
+                    style={{ gridTemplateColumns: 'repeat(60, minmax(0, 1fr))' }}
+                  >
+                    {row.main.map((spec) => {
+                      const colStart = mainOffset;
+                      mainOffset += spec.colSpan;
+                      return renderKeyCell(spec, rowIdx, 'main', colStart, 60, Boolean(row.compact));
+                    })}
+                  </div>
 
-                {/* Right 3u navigation / arrows cluster (12 sub-columns) */}
-                <div
-                  className="grid gap-1 flex-[3]"
-                  style={{ gridTemplateColumns: 'repeat(12, minmax(0, 1fr))' }}
-                >
-                  {row.nav.map((spec) => {
-                    const colStart = navOffset;
-                    navOffset += spec.colSpan;
-                    return renderKeyCell(spec, rowIdx, 'nav', colStart, 12, Boolean(row.compact));
-                  })}
+                  {/* Right 3u navigation / arrows cluster (12 sub-columns) */}
+                  <div
+                    className="grid gap-1 flex-[3]"
+                    style={{ gridTemplateColumns: 'repeat(12, minmax(0, 1fr))' }}
+                  >
+                    {row.nav.map((spec) => {
+                      const colStart = navOffset;
+                      navOffset += spec.colSpan;
+                      return renderKeyCell(spec, rowIdx, 'nav', colStart, 12, Boolean(row.compact));
+                    })}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
+
+          {/* Extended 4u Numeric Keypad (aligned row-for-row with Main + Nav) */}
+          {showNumpad && layout.numpad.length > 0 && (
+            <div
+              data-testid="kbd-numpad-section"
+              className="grid gap-1 flex-[4] min-w-0"
+              style={{
+                gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                gridTemplateRows: '44px repeat(5, 54px)',
+              }}
+            >
+              {layout.numpad.map((spec, idx) => {
+                // Row 0 = spacer (idx 0); Row 1 = NumLock, /, *, - (idx 1..4) -> place tooltips below
+                const approxRow = idx === 0 ? 0 : idx <= 4 ? 1 : 2;
+                return renderKeyCell(spec, approxRow, 'numpad', 0, 4, false);
+              })}
+            </div>
+          )}
         </div>
       </div>
 

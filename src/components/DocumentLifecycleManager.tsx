@@ -64,6 +64,7 @@ import {
   SaveDocumentResult,
   isFinalizingAppClose,
   requestAppClose,
+  requestDocumentClosePrompt,
 } from '../utils/appCloseFlow';
 import { installReloadGuard } from '../utils/reloadGuard';
 import { reportSplashProgress } from '../utils/splashBridge';
@@ -1297,7 +1298,7 @@ export function useDocumentLifecycle({
     [resetZoomAndCenter, setDefaultToneFrequency, switchDocumentSession]
   );
 
-  const handleCloseDocument = useCallback(
+  const closeDocumentImmediate = useCallback(
     (id: string) => {
       const storeState = useDocumentStore.getState();
       const curActiveId = storeState.activeDocumentId;
@@ -1378,6 +1379,19 @@ export function useDocumentLifecycle({
       }
     },
     [clearDocument, resetZoomAndCenter, setDefaultToneFrequency, switchDocumentSession]
+  );
+
+  const handleCloseDocument = useCallback(
+    (id: string) => {
+      const targetDoc = useDocumentStore.getState().documents.find((d) => d.id === id);
+      if (!targetDoc) return;
+      if (targetDoc.isDirty) {
+        requestDocumentClosePrompt(id);
+        return;
+      }
+      closeDocumentImmediate(id);
+    },
+    [closeDocumentImmediate]
   );
 
   const handleRestoreCrashedSession = useCallback(
@@ -2239,6 +2253,7 @@ export function useDocumentLifecycle({
     handleOpenFilePaths,
     handleSelectDocument,
     handleCloseDocument,
+    handleForceCloseDocument: closeDocumentImmediate,
     handleRestoreCrashedSession,
     handleDiscardCrashedSession,
     handleDiscardAllCrashedSessions,

@@ -632,4 +632,37 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     expect(layerMgrApi!.layers.map((l) => l.name)).toEqual(['Default Ink', 'Layer 1', 'Background']);
     expect(nativeCallOrder).toEqual([`switch:${defaultDocId}`, `close:${psdDocId}`]);
   });
+
+  it('prompts to save instead of closing immediately when clicking close on a dirty document tab', () => {
+    mountAppHarness();
+    createDefaultCanvas();
+
+    const docId = useDocumentStore.getState().activeDocumentId!;
+    act(() => {
+      documentStoreActions.markDocumentDirty(docId, true);
+    });
+    expect(useDocumentStore.getState().documents[0].isDirty).toBe(true);
+
+    // Clicking tab close ('x') on a dirty tab must open the save prompt and keep the tab open
+    act(() => {
+      lifecycleApi!.handleCloseDocument(docId);
+    });
+    expect(useDocumentStore.getState().documents).toHaveLength(1);
+    expect(useUiStore.getState().appClosePrompt).toEqual({
+      isOpen: true,
+      mode: 'document',
+      step: 'per-canvas',
+      pendingDocIds: [docId],
+      currentIndex: 0,
+      isBusy: false,
+    });
+
+    // Confirming close via handleForceCloseDocument closes the tab cleanly
+    act(() => {
+      uiStoreActions.resetAppClosePrompt();
+      lifecycleApi!.handleForceCloseDocument(docId);
+    });
+    expect(useDocumentStore.getState().documents).toHaveLength(0);
+    expect(useDocumentStore.getState().activeDocumentId).toBeNull();
+  });
 });

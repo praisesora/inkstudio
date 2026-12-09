@@ -300,6 +300,7 @@ export interface TouchContactSample {
   timestampMs: number;
   width?: number;
   height?: number;
+  isPrimary?: boolean;
 }
 
 interface TrackedTouchContact {
@@ -508,6 +509,11 @@ export class MultiTouchGestureRecognizer {
   }
 
   public onPointerDown(sample: TouchContactSample): { gestureActive: boolean } {
+    // Per W3C Pointer Events, `isPrimary === true` on a touch `pointerdown` always starts a new
+    // contact cluster; reset any orphaned contacts whose pointerup/pointercancel was dropped by OS.
+    if (sample.isPrimary && this.contacts.size > 0 && !this.contacts.has(sample.pointerId)) {
+      this.reset();
+    }
     if (this.contacts.size === 0) {
       this.clusterStartMs = sample.timestampMs;
       this.peakFingerCount = 0;
@@ -1790,6 +1796,15 @@ export function useCanvasNavigation({
 
       const activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
       const isTouchDrag = e.pointerType === 'touch';
+      const captureTarget =
+        ((e as React.PointerEvent).currentTarget as HTMLElement | null) ?? viewportRef.current;
+      if (activePointerId !== null) {
+        try {
+          captureTarget?.setPointerCapture?.(activePointerId);
+        } catch {
+          // Ignore synthetic pointer capture errors
+        }
+      }
       isPanningRef.current = true;
       panStartRef.current = {
         clientX: e.clientX,
@@ -1803,6 +1818,16 @@ export function useCanvasNavigation({
         window.removeEventListener('pointerup', handleWindowPointerUp, true);
         window.removeEventListener('pointercancel', handleWindowPointerUp, true);
         window.removeEventListener('mouseup', handleWindowMouseUp, true);
+        window.removeEventListener('blur', finishPan);
+        if (activePointerId !== null) {
+          try {
+            if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+              captureTarget.releasePointerCapture(activePointerId);
+            }
+          } catch {
+            // Ignore synthetic capture release errors
+          }
+        }
         setNavBodyCursor(null);
         if (activeDragCleanupRef.current === teardown) {
           activeDragCleanupRef.current = null;
@@ -1826,6 +1851,10 @@ export function useCanvasNavigation({
           ev.pointerId !== activePointerId
         ) {
           return;
+        }
+        if (isTouchDrag) {
+          if (isCanvasMultiTouchActive()) return;
+          if (ev.cancelable) ev.preventDefault();
         }
         // Recover immediately if pen/mouse button lifted without delivering pointerup (XP-Pen / WinTab proximity drop).
         // Skip for touch: touch drivers occasionally report buttons=0 mid-drag and rely on pointerup/pointercancel.
@@ -1862,10 +1891,13 @@ export function useCanvasNavigation({
       };
 
       activeDragCleanupRef.current = teardown;
-      window.addEventListener('pointermove', handleWindowPointerMove, { passive: true });
+      window.addEventListener('pointermove', handleWindowPointerMove, {
+        passive: !isTouchDrag,
+      });
       window.addEventListener('pointerup', handleWindowPointerUp, true);
       window.addEventListener('pointercancel', handleWindowPointerUp, true);
       window.addEventListener('mouseup', handleWindowMouseUp, true);
+      window.addEventListener('blur', finishPan);
       setNavBodyCursor('grabbing');
       setIsPanning(true);
     },
@@ -1910,6 +1942,15 @@ export function useCanvasNavigation({
 
       const activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
       const isTouchDrag = e.pointerType === 'touch';
+      const captureTarget =
+        ((e as React.PointerEvent).currentTarget as HTMLElement | null) ?? viewport;
+      if (activePointerId !== null) {
+        try {
+          captureTarget?.setPointerCapture?.(activePointerId);
+        } catch {
+          // Ignore synthetic pointer capture errors
+        }
+      }
       let smoothRafId: number | null = null;
       let lastFrameTs = performance.now();
       let snappedCardinal: number | null =
@@ -1976,6 +2017,16 @@ export function useCanvasNavigation({
         window.removeEventListener('pointerup', handleWindowPointerUp, true);
         window.removeEventListener('pointercancel', handleWindowPointerUp, true);
         window.removeEventListener('mouseup', handleWindowMouseUp, true);
+        window.removeEventListener('blur', finishRotate);
+        if (activePointerId !== null) {
+          try {
+            if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+              captureTarget.releasePointerCapture(activePointerId);
+            }
+          } catch {
+            // Ignore synthetic capture release errors
+          }
+        }
         setNavBodyCursor(null);
         if (activeDragCleanupRef.current === teardown) {
           activeDragCleanupRef.current = null;
@@ -2000,6 +2051,10 @@ export function useCanvasNavigation({
           ev.pointerId !== activePointerId
         ) {
           return;
+        }
+        if (isTouchDrag) {
+          if (isCanvasMultiTouchActive()) return;
+          if (ev.cancelable) ev.preventDefault();
         }
         if (!isTouchDrag && ev.pointerType !== 'touch' && typeof ev.buttons === 'number' && ev.buttons === 0) {
           finishRotate();
@@ -2059,10 +2114,13 @@ export function useCanvasNavigation({
 
       isRotatingRef.current = true;
       activeDragCleanupRef.current = teardown;
-      window.addEventListener('pointermove', handleWindowPointerMove, { passive: true });
+      window.addEventListener('pointermove', handleWindowPointerMove, {
+        passive: !isTouchDrag,
+      });
       window.addEventListener('pointerup', handleWindowPointerUp, true);
       window.addEventListener('pointercancel', handleWindowPointerUp, true);
       window.addEventListener('mouseup', handleWindowMouseUp, true);
+      window.addEventListener('blur', finishRotate);
       setNavBodyCursor(ROTATE_CURSOR_CSS);
       setIsRotating(true);
     },
@@ -2098,12 +2156,31 @@ export function useCanvasNavigation({
 
       const activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
       const isTouchDrag = e.pointerType === 'touch';
+      const captureTarget =
+        ((e as React.PointerEvent).currentTarget as HTMLElement | null) ?? viewport;
+      if (activePointerId !== null) {
+        try {
+          captureTarget?.setPointerCapture?.(activePointerId);
+        } catch {
+          // Ignore synthetic pointer capture errors
+        }
+      }
 
       const teardown = () => {
         window.removeEventListener('pointermove', handleWindowPointerMove);
         window.removeEventListener('pointerup', handleWindowPointerUp, true);
         window.removeEventListener('pointercancel', handleWindowPointerUp, true);
         window.removeEventListener('mouseup', handleWindowMouseUp, true);
+        window.removeEventListener('blur', finishZoomDrag);
+        if (activePointerId !== null) {
+          try {
+            if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+              captureTarget.releasePointerCapture(activePointerId);
+            }
+          } catch {
+            // Ignore synthetic capture release errors
+          }
+        }
         setNavBodyCursor(null);
         if (activeDragCleanupRef.current === teardown) {
           activeDragCleanupRef.current = null;
@@ -2127,6 +2204,10 @@ export function useCanvasNavigation({
           ev.pointerId !== activePointerId
         ) {
           return;
+        }
+        if (isTouchDrag) {
+          if (isCanvasMultiTouchActive()) return;
+          if (ev.cancelable) ev.preventDefault();
         }
         if (!isTouchDrag && ev.pointerType !== 'touch' && typeof ev.buttons === 'number' && ev.buttons === 0) {
           finishZoomDrag();
@@ -2169,10 +2250,13 @@ export function useCanvasNavigation({
 
       isZoomDraggingRef.current = true;
       activeDragCleanupRef.current = teardown;
-      window.addEventListener('pointermove', handleWindowPointerMove, { passive: true });
+      window.addEventListener('pointermove', handleWindowPointerMove, {
+        passive: !isTouchDrag,
+      });
       window.addEventListener('pointerup', handleWindowPointerUp, true);
       window.addEventListener('pointercancel', handleWindowPointerUp, true);
       window.addEventListener('mouseup', handleWindowMouseUp, true);
+      window.addEventListener('blur', finishZoomDrag);
       setNavBodyCursor('zoom-in');
       setIsZoomDragging(true);
     },
@@ -2546,6 +2630,15 @@ export function useCanvasNavigation({
     };
 
     const handleTouchDown = (e: PointerEvent) => {
+      if (e.pointerType === 'pen') {
+        // A single lingering contact when the stylus touches down is an orphaned palm touch
+        // whose pointerup was dropped by the OS; clear it so future 1-finger pans stay unblocked.
+        if (recognizer.getActiveTouchCount() === 1 && !recognizer.isGestureActive()) {
+          recognizer.reset();
+          syncGlobalTouchCount();
+        }
+        return;
+      }
       if (e.pointerType !== 'touch') return;
       if (isWorkspaceInteractionActive()) return;
       if (
@@ -2567,6 +2660,7 @@ export function useCanvasNavigation({
         timestampMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
         width: e.width,
         height: e.height,
+        isPrimary: e.isPrimary,
       });
       syncGlobalTouchCount();
 

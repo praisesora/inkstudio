@@ -49,6 +49,7 @@ vi.mock('../nativeEngineBridge', async (importOriginal) => {
 
 import {
   shouldRejectTouchDrawingStroke,
+  shouldRejectTouchNavigation,
   useCanvasPointerHandlers,
 } from '../../components/canvasArea/useCanvasPointerHandlers';
 import { useTouchPaletteController } from '../../hooks/useTouchPaletteController';
@@ -531,6 +532,74 @@ describe('Full Touch Support — Settings, Multi-Touch Engine, Native Touch Brid
         })
       ).toBe(false);
     });
+
+    it('allows 1-finger touch navigation after pen lift/hover while blocking active pen contact and oversized palms', () => {
+      // Pen lifted 200ms ago: 1-finger pan MUST succeed even with pen-only/smart palm rejection!
+      expect(
+        shouldRejectTouchNavigation({
+          pointerType: 'touch',
+          mode: 'pen-only',
+          nowMs: 1200,
+          isPenInContact: false,
+          lastPenContactEndMs: 1000,
+          contactWidth: 28,
+          contactHeight: 28,
+        })
+      ).toBe(false);
+
+      // Pen actively touching screen right now: reject resting palm so it never pans mid-stroke
+      expect(
+        shouldRejectTouchNavigation({
+          pointerType: 'touch',
+          mode: 'smart',
+          nowMs: 1200,
+          isPenInContact: true,
+          lastPenContactEndMs: 1000,
+          contactWidth: 20,
+          contactHeight: 20,
+        })
+      ).toBe(true);
+
+      // Large palm (> 56px) is rejected, whereas a 48px thumb/angled finger is accepted
+      expect(
+        shouldRejectTouchNavigation({
+          pointerType: 'touch',
+          mode: 'smart',
+          nowMs: 5000,
+          isPenInContact: false,
+          contactWidth: 48,
+          contactHeight: 48,
+        })
+      ).toBe(false);
+      expect(
+        shouldRejectTouchNavigation({
+          pointerType: 'touch',
+          mode: 'smart',
+          nowMs: 5000,
+          isPenInContact: false,
+          contactWidth: 64,
+          contactHeight: 64,
+        })
+      ).toBe(true);
+    });
+
+    it('recovers cleanly from orphaned touch contacts when a new primary touch arrives', () => {
+      const rec = new MultiTouchGestureRecognizer();
+      // Simulates an OS-dropped pointerup for pointer 1 (e.g. rejected palm)
+      rec.onPointerDown({ pointerId: 1, clientX: 100, clientY: 100, timestampMs: 10, isPrimary: true });
+      expect(rec.getActiveTouchCount()).toBe(1);
+
+      // Next fresh single-finger touch has isPrimary: true -> prunes orphan pointer 1 instead of jamming into 2-finger mode
+      const next = rec.onPointerDown({
+        pointerId: 2,
+        clientX: 250,
+        clientY: 250,
+        timestampMs: 500,
+        isPrimary: true,
+      });
+      expect(rec.getActiveTouchCount()).toBe(1);
+      expect(next.gestureActive).toBe(false);
+    });
   });
 
   describe('DOM runtime: Single-finger canvas, native touch bridge, dual pen/finger tools, palette limits & Settings UI', () => {
@@ -694,6 +763,64 @@ describe('Full Touch Support — Settings, Multi-Touch Engine, Native Touch Brid
             pointerId: 10,
             clientX: 180,
             clientY: 160,
+            currentTarget: surfaceEl,
+          })
+        );
+      });
+
+      // 1b) Pen-Only + 1-Finger Pan preset: pen hover MUST NOT block 1-finger pan for 2.5s,
+      // and orphaned prior touches MUST reset cleanly when a new primary touch arrives.
+      uiStoreActions.updateTouchGestures(
+        {
+          useToolsWithFinger: false,
+          singleSwipeNoTool: 'move-canvas',
+          palmRejection: 'pen-only',
+          penProximityGuardMs: 2500,
+        },
+        { persist: false }
+      );
+      const penHoverEv = new Event('pointermove') as any;
+      penHoverEv.pointerId = 99;
+      penHoverEv.pointerType = 'pen';
+      penHoverEv.buttons = 0;
+      penHoverEv.pressure = 0;
+      window.dispatchEvent(penHoverEv);
+
+      const panAfterHover = {
+        ...makeTouchPointerEvent('pointerdown', {
+          pointerId: 11,
+          clientX: 150,
+          clientY: 150,
+          currentTarget: surfaceEl,
+        }),
+        isPrimary: true,
+      } as unknown as React.PointerEvent<HTMLElement>;
+      act(() => {
+        handlersRef!.handleCanvasPointerDown(panAfterHover);
+      });
+      expect(onStartPan).toHaveBeenCalledTimes(2);
+
+      // Simulate dropped pointerup for touch 11, then a fresh primary touch 12 -> still pans!
+      const panAfterOrphan = {
+        ...makeTouchPointerEvent('pointerdown', {
+          pointerId: 12,
+          clientX: 160,
+          clientY: 160,
+          currentTarget: surfaceEl,
+        }),
+        isPrimary: true,
+      } as unknown as React.PointerEvent<HTMLElement>;
+      act(() => {
+        handlersRef!.handleCanvasPointerDown(panAfterOrphan);
+      });
+      expect(onStartPan).toHaveBeenCalledTimes(3);
+
+      act(() => {
+        handlersRef!.handleCanvasPointerUp(
+          makeTouchPointerEvent('pointerup', {
+            pointerId: 12,
+            clientX: 200,
+            clientY: 180,
             currentTarget: surfaceEl,
           })
         );

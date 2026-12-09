@@ -31,14 +31,16 @@ export interface PhysicalKeySpec {
   /** Stable unique ID within the layout (e.g. 'KeyQ', 'ShiftLeft', 'Spacer0') */
   id: string;
   kind: PhysicalKeyKind;
-  /** Width in grid sub-columns where 1u = 4 sub-columns (main block = 60 cols, nav = 12 cols) */
+  /** Width in grid sub-columns where 1u = 4 sub-columns (main = 60 cols, nav = 12 cols; numpad = 4 cols) */
   colSpan: number;
-  /** Canonical shortcut key token matching `ParsedShortcut.key` (e.g. 'Q', '[', 'Space', 'ArrowUp') */
+  /** Optional vertical row span (used for tall 2u numeric keypad keys like Num+ and NumEnter) */
+  rowSpan?: number;
+  /** Canonical shortcut key token matching `ParsedShortcut.key` (e.g. 'Q', '[', 'Space', 'ArrowUp', 'Num/') */
   keyToken?: string;
   /** Display legend printed in the bottom-left corner of the keycap */
   label?: string;
   /** Which modifier layer this physical modifier key activates when clicked */
-  modifierRole?: 'ctrl' | 'shift' | 'alt' | 'os' | 'caps' | 'menu';
+  modifierRole?: 'ctrl' | 'shift' | 'alt' | 'os' | 'caps' | 'menu' | 'numlock';
 }
 
 export interface KeyboardRowSpec {
@@ -55,6 +57,8 @@ export interface KeyboardLayoutDefinition {
   id: ResolvedKeyboardLayoutId;
   name: string;
   rows: KeyboardRowSpec[];
+  /** Full-size extended numeric keypad block (4 cols × 6 rows aligned with `rows[0..5]`) */
+  numpad: PhysicalKeySpec[];
 }
 
 export interface KeyBindingEntry {
@@ -133,11 +137,13 @@ const k = (
   id: string,
   keyToken: string | undefined,
   label: string,
-  colSpan = 4
+  colSpan = 4,
+  rowSpan?: number
 ): PhysicalKeySpec => ({
   id,
   kind: 'key',
   colSpan,
+  ...(rowSpan && rowSpan > 1 ? { rowSpan } : {}),
   keyToken,
   label,
 });
@@ -242,6 +248,35 @@ interface LayoutRowOverrides {
   botRow: PhysicalKeySpec[]; // 10 keys * 4 = 40 cols (+ LShift 9 + RShift 11 = 60)
 }
 
+function buildNumpadBlock(): PhysicalKeySpec[] {
+  return [
+    // Row 0 (Function row alignment spacer: 4 columns × 1 row)
+    sp('sp-numpad-fn', 4),
+    // Row 1: NumLock, /, *, -
+    mod('NumLock', 'Num', 'numlock', 1),
+    k('NumpadDivide', 'Num/', '/', 1),
+    k('NumpadMultiply', 'Num*', '*', 1),
+    k('NumpadSubtract', 'Num-', '-', 1),
+    // Row 2: 7, 8, 9, + (2 rows tall)
+    k('Numpad7', 'Num7', '7', 1),
+    k('Numpad8', 'Num8', '8', 1),
+    k('Numpad9', 'Num9', '9', 1),
+    k('NumpadAdd', 'Num+', '+', 1, 2),
+    // Row 3: 4, 5, 6 (col 4 occupied by Num+)
+    k('Numpad4', 'Num4', '4', 1),
+    k('Numpad5', 'Num5', '5', 1),
+    k('Numpad6', 'Num6', '6', 1),
+    // Row 4: 1, 2, 3, Enter (2 rows tall)
+    k('Numpad1', 'Num1', '1', 1),
+    k('Numpad2', 'Num2', '2', 1),
+    k('Numpad3', 'Num3', '3', 1),
+    k('NumpadEnter', 'NumEnter', 'Ent', 1, 2),
+    // Row 5: 0 (2 cols wide), . (col 4 occupied by NumEnter)
+    k('Numpad0', 'Num0', '0', 2),
+    k('NumpadDecimal', 'Num.', '.', 1),
+  ];
+}
+
 function buildLayoutFromSpec(
   id: ResolvedKeyboardLayoutId,
   name: string,
@@ -287,6 +322,7 @@ function buildLayoutFromSpec(
       },
       buildBottomRow(platform),
     ],
+    numpad: buildNumpadBlock(),
   };
 }
 
@@ -530,6 +566,11 @@ export function getLayoutKeyTokens(layout: KeyboardLayoutDefinition): Set<string
       if (spec.kind === 'key' && spec.keyToken) {
         tokens.add(spec.keyToken);
       }
+    }
+  }
+  for (const spec of layout.numpad) {
+    if (spec.kind === 'key' && spec.keyToken) {
+      tokens.add(spec.keyToken);
     }
   }
   return tokens;

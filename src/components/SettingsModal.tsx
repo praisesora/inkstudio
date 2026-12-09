@@ -649,7 +649,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         data-shortcuts-view={activeTab === 'shortcuts' ? shortcutsViewMode : undefined}
         className={`bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-full flex flex-col overflow-hidden text-xs text-ui-primary max-h-full transition-[max-width,height] duration-150 ${
           activeTab === 'shortcuts' && shortcutsViewMode === 'keyboard'
-            ? 'max-w-[1160px] h-[min(700px,calc(100vh-32px))]'
+            ? 'max-w-[1340px] h-[min(700px,calc(100vh-32px))]'
             : 'max-w-3xl h-[600px]'
         }`}
       >
@@ -1022,6 +1022,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         type="checkbox"
                         checked={localSettings.showPressureInStatusBar}
                         onChange={(e) => handleChange('showPressureInStatusBar', e.target.checked)}
+                      />
+                    </label>
+                  </div>
+                </section>
+
+                <section className="space-y-2">
+                  <h3 className="text-xs font-medium text-ui-primary">{t('Application')}</h3>
+                  <div className="space-y-1 bg-ui-header border border-ui-subtle rounded-ui-md p-2.5">
+                    <label className="flex items-center justify-between py-1 gap-3 cursor-pointer">
+                      <div className="min-w-0">
+                        <div className="text-xs text-ui-primary">
+                          {t('Confirm before closing Ink Studio')}
+                        </div>
+                        <div className="text-[10.5px] text-ui-muted">
+                          {t('Ask for confirmation when closing the application with no unsaved canvases')}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        data-testid="settings-confirm-before-close"
+                        checked={localSettings.confirmBeforeCloseApp !== false}
+                        onChange={(e) => handleChange('confirmBeforeCloseApp', e.target.checked)}
                       />
                     </label>
                   </div>

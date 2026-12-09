@@ -37,6 +37,7 @@ export type {
   FilterModalState,
   AdjustmentModalState,
   LayerStylesModalState,
+  AppClosePromptMode,
   AppClosePromptStep,
   AppClosePromptState,
   AppDialogVariant,

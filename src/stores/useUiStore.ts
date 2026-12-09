@@ -130,9 +130,11 @@ export interface LayerStylesModalState {
 }
 
 export type AppClosePromptStep = 'confirm-quit' | 'summary' | 'per-canvas';
+export type AppClosePromptMode = 'app' | 'document';
 
 export interface AppClosePromptState {
   isOpen: boolean;
+  mode?: AppClosePromptMode;
   step: AppClosePromptStep;
   pendingDocIds: string[];
   currentIndex: number;
@@ -387,6 +389,18 @@ export const uiStoreActions = {
     const nextSettings: AppSettings = {
       ...prevSettings,
       language: validLanguage,
+    };
+    useUiStore.setState({ appSettings: nextSettings });
+    if (options.persist !== false) {
+      saveAppSettings(nextSettings);
+    }
+  },
+
+  setConfirmBeforeCloseApp(confirm: boolean, options: { persist?: boolean } = {}): void {
+    const prevSettings = useUiStore.getState().appSettings;
+    const nextSettings: AppSettings = {
+      ...prevSettings,
+      confirmBeforeCloseApp: Boolean(confirm),
     };
     useUiStore.setState({ appSettings: nextSettings });
     if (options.persist !== false) {

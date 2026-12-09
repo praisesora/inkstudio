@@ -855,6 +855,12 @@ const SPECIAL_KEY_SPECS: readonly KeyCodeSpec[] = [
   { key: '`', code: 'Backquote', aliases: ['backquote', '~'] },
   { key: '=', code: 'Equal', altCodes: ['NumpadAdd'], aliases: ['equal', 'plus', '+'] },
   { key: '-', code: 'Minus', altCodes: ['NumpadSubtract'], aliases: ['minus', 'subtract', '_'] },
+  { key: 'Num/', code: 'NumpadDivide', aliases: ['numpaddivide', 'num /', 'numpad/', 'kp/'] },
+  { key: 'Num*', code: 'NumpadMultiply', aliases: ['numpadmultiply', 'num *', 'numpad*', 'kp*', '*'] },
+  { key: 'Num-', code: 'NumpadSubtract', aliases: ['numpadsubtract', 'num -', 'numpad-', 'kp-'] },
+  { key: 'Num+', code: 'NumpadAdd', aliases: ['numpadadd', 'num +', 'numpad+', 'kp+'] },
+  { key: 'Num.', code: 'NumpadDecimal', aliases: ['numpaddecimal', 'num .', 'numpad.', 'kp.'] },
+  { key: 'NumEnter', code: 'NumpadEnter', aliases: ['numpadenter', 'num enter', 'kpenter'] },
   { key: 'Tab', code: 'Tab', aliases: ['tab'] },
   { key: 'Space', code: 'Space', aliases: ['space', ' '] },
   { key: 'Enter', code: 'Enter', altCodes: ['NumpadEnter'], aliases: ['enter', 'return'] },
@@ -914,6 +920,13 @@ function resolveKeyToken(rawToken: string): KeyCodeSpec | null {
     return { key: token, code: `Digit${token}`, altCodes: [`Numpad${token}`] };
   }
 
+  // Dedicated numeric keypad digits Num0-Num9 / Numpad0-Numpad9 / KP0-KP9
+  const numDigitMatch = /^(?:num(?:pad)?\s*|kp)([0-9])$/i.exec(token);
+  if (numDigitMatch) {
+    const d = numDigitMatch[1];
+    return { key: `Num${d}`, code: `Numpad${d}` };
+  }
+
   // Function keys F1-F12
   const fMatch = /^f([1-9]|1[0-2])$/i.exec(token);
   if (fMatch) {
@@ -970,14 +983,21 @@ function resolveEventKeySpec(e: KeyboardEventLike): KeyCodeSpec | null {
   }
   if (/^Numpad[0-9]$/.test(code)) {
     const d = code.slice(6);
-    return { key: d, code: `Digit${d}`, altCodes: [code] };
+    return { key: `Num${d}`, code };
   }
   if (/^F([1-9]|1[0-2])$/.test(code)) {
     return { key: code, code };
   }
 
+  // Match exact physical e.code first so distinct numpad keys (Num/, Num*, Num-, Num+, Num., NumEnter)
+  // never collapse onto main-keyboard keys that list them as altCodes.
   for (const spec of SPECIAL_KEY_SPECS) {
-    if (spec.code === code || spec.altCodes?.includes(code)) {
+    if (spec.code === code) {
+      return spec;
+    }
+  }
+  for (const spec of SPECIAL_KEY_SPECS) {
+    if (spec.altCodes?.includes(code)) {
       return spec;
     }
   }
@@ -1014,7 +1034,11 @@ export function parseShortcut(raw: string): ParsedShortcut | null {
       const ch = trimmed[i];
       if (ch === '+') {
         const cleaned = buf.trim();
-        if (cleaned) {
+        const restIsWhitespace = trimmed.slice(i + 1).trim() === '';
+        if (cleaned && restIsWhitespace && /^(?:num|numpad|kp)$/i.test(cleaned)) {
+          // Trailing '+' in 'Num+' / 'Numpad+' / 'KP+' is part of the numpad plus key token
+          buf += '+';
+        } else if (cleaned) {
           parts.push(cleaned);
           buf = '';
         } else {
@@ -1157,9 +1181,14 @@ export function formatShortcutFromEvent(e: KeyboardEventLike): string | null {
  * Matches a live KeyboardEvent against a shortcut string (layout-independent via e.code).
  * Treats Ctrl and OS/Win/Meta as independent modifiers so users can bind distinct OS-key hotkeys.
  */
-export function matchesKeyboardEvent(e: KeyboardEventLike, shortcutStr: string): boolean {
+export function matchesKeyboardEvent(
+  e: KeyboardEventLike,
+  shortcutStr: string,
+  options?: { allowAltCodes?: boolean }
+): boolean {
   const parsed = parseShortcut(shortcutStr);
   if (!parsed) return false;
+  const allowAltCodes = options?.allowAltCodes !== false;
 
   const eventCtrl = Boolean(e.ctrlKey);
   const eventMeta = Boolean(e.metaKey);
@@ -1184,7 +1213,7 @@ export function matchesKeyboardEvent(e: KeyboardEventLike, shortcutStr: string):
 
   if (e.code) {
     if (e.code === parsed.code) return true;
-    if (parsed.altCodes && parsed.altCodes.includes(e.code)) return true;
+    if (allowAltCodes && parsed.altCodes && parsed.altCodes.includes(e.code)) return true;
     return false;
   }
 
@@ -1583,16 +1612,33 @@ export class ShortcutManager {
     const allCommands = this.getCommands();
 
     const tryMatch = (ev: KeyboardEventLike): CommandDefinition | null => {
+      // Pass 1: exact physical key match (so explicit Num+, Num-, Num0..9, NumEnter bindings
+      // always take priority over main-keyboard altCodes fallbacks).
       for (const cmd of allCommands) {
         const bound = resolveCommandShortcut(cmd, activeOverrides);
-        if (bound && matchesKeyboardEvent(ev, bound)) {
+        if (bound && matchesKeyboardEvent(ev, bound, { allowAltCodes: false })) {
           return cmd;
         }
         const isOverridden = Object.prototype.hasOwnProperty.call(activeOverrides, cmd.id);
         if (
           !isOverridden &&
           cmd.altDefaultShortcut &&
-          matchesKeyboardEvent(ev, cmd.altDefaultShortcut)
+          matchesKeyboardEvent(ev, cmd.altDefaultShortcut, { allowAltCodes: false })
+        ) {
+          return cmd;
+        }
+      }
+      // Pass 2: altCodes fallback (e.g. Ctrl+NumpadAdd -> Ctrl+= Zoom In when Num+ isn't explicitly bound).
+      for (const cmd of allCommands) {
+        const bound = resolveCommandShortcut(cmd, activeOverrides);
+        if (bound && matchesKeyboardEvent(ev, bound, { allowAltCodes: true })) {
+          return cmd;
+        }
+        const isOverridden = Object.prototype.hasOwnProperty.call(activeOverrides, cmd.id);
+        if (
+          !isOverridden &&
+          cmd.altDefaultShortcut &&
+          matchesKeyboardEvent(ev, cmd.altDefaultShortcut, { allowAltCodes: true })
         ) {
           return cmd;
         }

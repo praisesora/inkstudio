@@ -19,6 +19,7 @@ import {
   getUnsavedDocumentIds,
   isFinalizingAppClose,
   requestAppClose,
+  requestDocumentClosePrompt,
   SaveDocumentResult,
 } from '../appCloseFlow';
 import { CloseConfirmModal } from '../../components/CloseConfirmModal';
@@ -66,6 +67,8 @@ class MiniElement extends EventTarget implements MiniNode {
   public childNodes: MiniNode[] = [];
   public style: Record<string, string> = {};
   public disabled = false;
+  public checked = false;
+  public type = '';
   public className = '';
   public isContentEditable = false;
   private attrs = new Map<string, string>();
@@ -501,5 +504,177 @@ describe('App Close Confirmation & Multi-Canvas Save Flow', () => {
     expect(closeRecoverySession).toHaveBeenCalledWith('doc-b');
     expect(destroyTauriWindow).toHaveBeenCalledTimes(1);
     expect(isFinalizingAppClose()).toBe(true);
+  });
+
+  it('supports "Don\'t show this message again" to skip future clean app-close confirmations while still prompting for unsaved canvases', async () => {
+    documentStoreActions.setDocuments([makeDoc('clean-1', 'Saved.ink', false)]);
+    const onSaveDocumentById = vi.fn(async (): Promise<SaveDocumentResult> => 'saved');
+    const onFinalizeClose = vi.fn(async () => {
+      uiStoreActions.resetAppClosePrompt();
+    });
+
+    await act(async () => {
+      root = createRoot(container as unknown as Element);
+      root.render(
+        <CloseConfirmModal
+          onSaveDocumentById={onSaveDocumentById}
+          onFinalizeClose={onFinalizeClose}
+        />
+      );
+      requestAppClose();
+    });
+
+    const findCheckbox = (): MiniElement | null => {
+      let found: MiniElement | null = null;
+      const walk = (n: MiniNode) => {
+        if (n instanceof MiniElement) {
+          if (n.getAttribute('data-testid') === 'close-confirm-dont-show-again') {
+            found = n;
+            return;
+          }
+          for (const c of n.childNodes) walk(c);
+        }
+      };
+      walk(container);
+      return found;
+    };
+
+    const clickCheckbox = (el: MiniElement) => {
+      el.checked = !el.checked;
+      const ev = new Event('click', { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'target', { value: el, enumerable: true });
+      let cur: any = el;
+      while (cur) {
+        cur.dispatchEvent(ev);
+        cur = cur.parentNode;
+      }
+    };
+
+    expect(container.textContent).toContain("Don't show this message again");
+    const cb1 = findCheckbox();
+    expect(cb1).not.toBeNull();
+
+    // Check box and Cancel -> MUST NOT persist skip preference
+    await act(async () => {
+      clickCheckbox(cb1!);
+    });
+    await act(async () => {
+      clickButtonByText(container, 'Cancel');
+    });
+    expect(useUiStore.getState().appSettings.confirmBeforeCloseApp).toBe(true);
+    expect(onFinalizeClose).not.toHaveBeenCalled();
+
+    // Reopen, check box, and Confirm Close -> persists confirmBeforeCloseApp = false
+    await act(async () => {
+      requestAppClose();
+    });
+    const cb2 = findCheckbox();
+    await act(async () => {
+      clickCheckbox(cb2!);
+    });
+    await act(async () => {
+      clickButtonByText(container, 'Close');
+    });
+    expect(onFinalizeClose).toHaveBeenCalledTimes(1);
+    expect(useUiStore.getState().appSettings.confirmBeforeCloseApp).toBe(false);
+
+    // Subsequent requestAppClose with 0 dirty canvases skips modal and closes immediately
+    const destroyTauriWindow = vi.fn(async () => {});
+    const closeRecoverySession = vi.fn(async () => {});
+    const closeTimelapseSession = vi.fn(async () => {});
+    await act(async () => {
+      const started = requestAppClose({
+        isTauri: () => true,
+        destroyTauriWindow,
+        closeRecoverySession,
+        closeTimelapseSession,
+        flushBrushSettings: vi.fn(),
+      });
+      expect(started).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useUiStore.getState().appClosePrompt.isOpen).toBe(false);
+    expect(destroyTauriWindow).toHaveBeenCalledTimes(1);
+
+    // Even when confirmBeforeCloseApp is false, dirty canvases MUST still prompt to save!
+    _resetAppCloseFlowForTests();
+    documentStoreActions.setDocuments([makeDoc('dirty-1', 'Draft*', true)]);
+    await act(async () => {
+      requestAppClose();
+    });
+    expect(useUiStore.getState().appClosePrompt.isOpen).toBe(true);
+    expect(useUiStore.getState().appClosePrompt.step).toBe('per-canvas');
+  });
+
+  it('prompts to Save / Do Not Save / Cancel when closing an unsaved document tab without closing the app', async () => {
+    documentStoreActions.setDocuments([makeDoc('tab-1', 'Sketch*', true)]);
+    const saveResults: SaveDocumentResult[] = ['canceled', 'saved'];
+    const onSaveDocumentById = vi.fn(async (id: string): Promise<SaveDocumentResult> => {
+      const next = saveResults.shift() ?? 'saved';
+      if (next === 'saved') {
+        documentStoreActions.markDocumentDirty(id, false);
+      }
+      return next;
+    });
+    const onCloseDocumentById = vi.fn();
+    const onFinalizeClose = vi.fn(async () => {});
+
+    await act(async () => {
+      root = createRoot(container as unknown as Element);
+      root.render(
+        <CloseConfirmModal
+          onSaveDocumentById={onSaveDocumentById}
+          onCloseDocumentById={onCloseDocumentById}
+          onFinalizeClose={onFinalizeClose}
+        />
+      );
+      requestDocumentClosePrompt('tab-1');
+    });
+
+    expect(container.textContent).toContain('Sketch has been changed. Do you want to save it?');
+
+    // Cancel keeps the tab open
+    await act(async () => {
+      clickButtonByText(container, 'Cancel');
+    });
+    expect(onCloseDocumentById).not.toHaveBeenCalled();
+    expect(onFinalizeClose).not.toHaveBeenCalled();
+    expect(useUiStore.getState().appClosePrompt.isOpen).toBe(false);
+
+    // Reopen -> Save canceled in OS picker -> keeps modal & tab open
+    await act(async () => {
+      requestDocumentClosePrompt('tab-1');
+    });
+    await act(async () => {
+      clickButtonByText(container, 'Save');
+    });
+    expect(onSaveDocumentById).toHaveBeenCalledWith('tab-1');
+    expect(onCloseDocumentById).not.toHaveBeenCalled();
+    expect(useUiStore.getState().appClosePrompt.isOpen).toBe(true);
+
+    // Save succeeds -> closes ONLY the tab (never the app)
+    await act(async () => {
+      clickButtonByText(container, 'Save');
+    });
+    expect(onCloseDocumentById).toHaveBeenCalledTimes(1);
+    expect(onCloseDocumentById).toHaveBeenCalledWith('tab-1');
+    expect(onFinalizeClose).not.toHaveBeenCalled();
+    expect(useUiStore.getState().appClosePrompt.isOpen).toBe(false);
+
+    // Do Not Save -> closes tab without calling save or app close
+    documentStoreActions.setDocuments([makeDoc('tab-2', 'DiscardMe*', true)]);
+    onSaveDocumentById.mockClear();
+    onCloseDocumentById.mockClear();
+    await act(async () => {
+      requestDocumentClosePrompt('tab-2');
+    });
+    await act(async () => {
+      clickButtonByText(container, 'Do Not Save');
+    });
+    expect(onSaveDocumentById).not.toHaveBeenCalled();
+    expect(onCloseDocumentById).toHaveBeenCalledTimes(1);
+    expect(onCloseDocumentById).toHaveBeenCalledWith('tab-2');
+    expect(onFinalizeClose).not.toHaveBeenCalled();
   });
 });
