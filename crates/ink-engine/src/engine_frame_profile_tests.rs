@@ -748,3 +748,226 @@ fn engine_large_canvas_brush_and_memory_profile() {
         }
     }
 }
+
+/// Paints `layers` textured layers over a centered `paint_frac` region of a `doc_w×doc_h` canvas
+/// (non-solid per-tile content so neither solid dedup nor LZ4 trivially collapses it).
+fn build_centered_document(doc_w: u32, doc_h: u32, layers: usize, paint_frac: f32) -> Document {
+    let mut doc = Document::new_blank(
+        "big-doc",
+        "big-doc",
+        CanvasDimensions {
+            width: doc_w,
+            height: doc_h,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "white",
+        60.0,
+        50,
+    );
+    let paint_w = ((doc_w as f32 * paint_frac) as u32).clamp(256, doc_w);
+    let paint_h = ((doc_h as f32 * paint_frac) as u32).clamp(256, doc_h);
+    let tiles_x = paint_w.div_ceil(256) as i32;
+    let tiles_y = paint_h.div_ceil(256) as i32;
+    let ox = ((doc_w / 256) as i32 - tiles_x).max(0) / 2;
+    let oy = ((doc_h / 256) as i32 - tiles_y).max(0) / 2;
+    let mut base_tile = vec![0u8; 256 * 256 * 4];
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let o = ((y * 256 + x) * 4) as usize;
+            let n = (x.wrapping_mul(2_654_435_761).wrapping_add(y.wrapping_mul(40_503)) >> 14) as u8;
+            base_tile[o] = (x as u8) ^ n;
+            base_tile[o + 1] = (y as u8).wrapping_add(n >> 1);
+            base_tile[o + 2] = ((x ^ y) as u8).wrapping_add(n >> 2);
+            base_tile[o + 3] = 160 + (n >> 2);
+        }
+    }
+    for i in 0..layers {
+        let mut meta = LayerNodeMeta::new_raster(format!("big-layer-{i}"), format!("Layer {i}"));
+        meta.blend_mode = match i % 3 {
+            1 => BlendMode::Multiply,
+            2 => BlendMode::Overlay,
+            _ => BlendMode::Normal,
+        };
+        meta.opacity = 0.9;
+        let meta = doc.add_layer(meta, None, true, false);
+        let layer = doc.layer_mut(&meta.id).expect("big layer");
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let mut buf = base_tile.clone();
+                let seed = ((i as u8).wrapping_mul(41))
+                    .wrapping_add((tx as u8).wrapping_mul(13))
+                    .wrapping_add((ty as u8).wrapping_mul(29));
+                buf[0] ^= seed;
+                buf[1024] ^= seed.wrapping_mul(3);
+                buf[8192] ^= seed.wrapping_mul(7);
+                layer.grid.set_tile(
+                    crate::tiles::TileCoord::new(ox + tx, oy + ty),
+                    std::sync::Arc::new(crate::tiles::TileData::from_raw(
+                        crate::tiles::TileFormat::Color32Bit,
+                        crate::tiles::TileKind::Raster,
+                        buf,
+                    )),
+                );
+            }
+        }
+    }
+    doc
+}
+
+/// Peak engine VRAM (bytes, engine's own allocation accounting) and process RAM (MB) seen while
+/// `f` runs, sampled every 4 ms on a helper thread.
+fn with_peak_sampler<R>(handle: &EngineHandle, f: impl FnOnce() -> R) -> (R, u64, f64, f64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let sampler = s.spawn(|| {
+            let (mut vram, mut ws, mut pv) = (0u64, 0f64, 0f64);
+            while !stop.load(Ordering::Relaxed) {
+                vram = vram.max(handle.diagnostics().total_allocated_vram_bytes);
+                let (w, p) = process_memory_mb();
+                ws = ws.max(w);
+                pv = pv.max(p);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            (vram, ws, pv)
+        });
+        let r = f();
+        stop.store(true, Ordering::Relaxed);
+        let (vram, ws, pv) = sampler.join().unwrap_or((0, 0.0, 0.0));
+        (r, vram, ws, pv)
+    })
+}
+
+/// 1000 px brush on a 20000×20000 canvas at 25% and 100% zoom: per-frame time, engine VRAM
+/// (peak during the stroke and after idle) and process RAM. `#[ignore]`d; run with
+/// `cargo test -p ink-engine --release engine_20k_brush_1000_profile -- --ignored --nocapture --test-threads=1`.
+/// `INK_20K_DOC` overrides the canvas side, `INK_20K_LAYERS` the painted layer count.
+#[test]
+#[ignore]
+fn engine_20k_brush_1000_profile() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let doc_w = env_u32("INK_20K_DOC", 20000);
+    let doc_h = doc_w;
+    let layers = env_u32("INK_20K_LAYERS", 3) as usize;
+    let samples = env_u32("INK_20K_SAMPLES", 480).max(16) as usize;
+
+    let mut mem_budget = crate::memory::MemoryBudgetConfig::default();
+    mem_budget.vram_budget_bytes = u64::from(env_u32("INK_20K_VRAM_MB", 512)) * 1024 * 1024;
+    mem_budget.ram_budget_bytes = 4 * 1024 * 1024 * 1024;
+
+    let Ok((handle, mut producers)) = EngineHandle::spawn(
+        SurfaceTarget::Headless {
+            width: view_w(),
+            height: view_h(),
+        },
+        EngineConfig {
+            doc_width: doc_w,
+            doc_height: doc_h,
+            memory_budget: mem_budget,
+            prewarm_headless: true,
+            ..Default::default()
+        },
+    ) else {
+        eprintln!("Skipping 20K profile (no DX12 adapter)");
+        return;
+    };
+    {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        mgr.insert_and_activate(build_centered_document(doc_w, doc_h, layers, 0.4));
+    }
+    handle.send_command(EngineCommand::SetVisible(true));
+    handle.send_command(EngineCommand::SetViewport(ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: view_w(),
+        height_px: view_h(),
+        dpr: 1.0,
+    }));
+    handle.send_command(EngineCommand::SyncActiveDocument);
+    println!(
+        "[20k] adapter={} doc={doc_w}x{doc_h} layers={layers} viewport={}x{} vram_budget={} MB",
+        handle.diagnostics().adapter_name,
+        view_w(),
+        view_h(),
+        mem_budget.vram_budget_bytes / 1048576,
+    );
+
+    let brush = NativeBrushConfig {
+        fg_color: [0.12, 0.24, 0.55],
+        size: 1000.0,
+        hardness: 0.5,
+        flow: 0.6,
+        spacing: 0.08,
+        stabilization: 0.0,
+        smoothing: false,
+        post_correction: 0,
+        ..Default::default()
+    };
+    handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(brush)));
+
+    for (zi, zoom) in [0.25f32, 1.0].into_iter().enumerate() {
+        handle.send_command(EngineCommand::SetCamera(CameraState {
+            pan_x: view_w() as f32 * 0.5,
+            pan_y: view_h() as f32 * 0.5,
+            zoom,
+            rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
+        }));
+        std::thread::sleep(Duration::from_millis(2500));
+        for _ in handle.events().try_iter() {}
+        let (ws_view, priv_view) = process_memory_mb();
+        let vram_view = handle.diagnostics().total_allocated_vram_bytes;
+        let zoom_pct = (zoom * 100.0).round() as u32;
+        println!(
+            "[20k] zoom={zoom_pct:>3}% view settled: VRAM={:.1} MB  RAM ws={ws_view:.0} MB priv={priv_view:.0} MB",
+            vram_view as f64 / 1048576.0
+        );
+        // Warm-up stroke (pipelines/pools), then two measured strokes.
+        let _ = play_stroke_fast(&handle, &mut producers, samples, zi * 3);
+        std::thread::sleep(Duration::from_millis(150));
+        for pass in 1..=2 {
+            handle.reset_perf_stages();
+            let (ok, vram_peak, ws_peak, priv_peak) = with_peak_sampler(&handle, || {
+                play_stroke_fast(&handle, &mut producers, samples, zi * 3 + pass)
+            });
+            std::thread::sleep(Duration::from_millis(80));
+            let s = handle.perf_stages();
+            let f = s.frames.max(1) as f64;
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let frame_avg =
+                (ms(s.ns_input) + ms(s.ns_stroke_flush) + ms(s.ns_acquire) + ms(s.ns_render)) / f;
+            println!(
+                "[20k] zoom={zoom_pct:>3}% stroke#{pass}{} frames={:>4} avg_frame={frame_avg:.2} ms \
+                 (stamp={:.2} composite={:.2}) max={:.1} ms >16.7ms={} commit={:.1} ms | \
+                 VRAM peak={:.1} MB | RAM peak ws={ws_peak:.0} MB priv={priv_peak:.0} MB",
+                if ok { "" } else { " [TIMEOUT]" },
+                s.frames,
+                ms(s.ns_stroke_flush) / f,
+                ms(s.ns_render) / f,
+                ms(s.ns_frame_max),
+                s.frames_over_16ms,
+                ms(s.ns_commit) / s.commits.max(1) as f64,
+                vram_peak as f64 / 1048576.0,
+            );
+        }
+    }
+    std::thread::sleep(Duration::from_secs(u64::from(env_u32("INK_20K_IDLE_SECS", 8))));
+    // Nudge one frame so the diagnostics VRAM counter refreshes after idle trimming.
+    handle.send_command(EngineCommand::SetCamera(CameraState {
+        pan_x: view_w() as f32 * 0.5 + 1.0,
+        pan_y: view_h() as f32 * 0.5,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    }));
+    std::thread::sleep(Duration::from_millis(500));
+    let (ws, pv) = process_memory_mb();
+    println!(
+        "[20k] after idle: VRAM={:.1} MB  RAM ws={ws:.0} MB priv={pv:.0} MB",
+        handle.diagnostics().total_allocated_vram_bytes as f64 / 1048576.0
+    );
+}
