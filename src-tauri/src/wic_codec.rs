@@ -72,7 +72,8 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
     use windows::Win32::System::Variant::VARIANT;
     use windows_core::PWSTR;
 
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+    let max_dim = ink_engine::MAX_CANVAS_DIM;
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
         return Err(format!("Invalid JPEG dimensions: {width}x{height}"));
     }
     let expected = (width as usize)
@@ -251,7 +252,8 @@ fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         frame
             .GetSize(&mut width, &mut height)
             .map_err(|e| format!("WIC GetSize failed: {e}"))?;
-        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        let max_dim = ink_engine::MAX_CANVAS_DIM;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(format!("Unsupported image dimensions: {width}x{height}"));
         }
 
