@@ -17,6 +17,7 @@
 //!    `isBgEraser`, monochrome 1-bit binarization, selection-mask hook, and simultaneous
 //!    packed RGBA8 readback generation for `SparseLayerGrid` + CoW Undo.
 
+use super::stroke_pages::paged_pool_wgsl;
 use crate::compositor::shaders::blend_modes::BLEND_MODES_WGSL;
 
 /// Shared WGSL paper grain sampling & 9-mode CSP paper texture modulation.
@@ -618,6 +619,7 @@ fn subpixel_footprint(half_size: vec2<f32>, enabled: bool) -> vec3<f32> {
 /// - Mode 1 (`Darken`): frame-rate-independent per-dab Darken (identical on `is_new` & finalize),
 /// - Mode 2 (`Compare`): premul-safe Compare Density (`rgb <= a` strictly preserved, zero magenta/white corruption).
 pub fn build_stroke_dab_compute_wgsl() -> String {
+    let acc_pool_pages = paged_pool_wgsl("acc_pool", 0, 2, 16);
     format!(
         r#"
 struct DabComputeUniforms {{
@@ -656,7 +658,7 @@ struct GpuBrushDab {{
 
 @group(0) @binding(0) var<uniform> batch: DabComputeBatch;
 @group(0) @binding(1) var<storage, read> dabs: array<GpuBrushDab>;
-@group(0) @binding(2) var acc_pool: texture_2d_array<f32>;
+{acc_pool_pages}
 @group(0) @binding(3) var tip_tex_array: texture_2d_array<f32>;
 @group(0) @binding(4) var tip_sampler: sampler;
 @group(0) @binding(5) var paper_tex: texture_2d<f32>;
@@ -871,7 +873,7 @@ fn cs_stamp(
 
     var acc = vec4<f32>(0.0);
     if (u.range.x >= 0) {{
-        acc = textureLoad(acc_pool, xy, u.range.x, 0);
+        acc = acc_pool_load(xy, u.range.x);
     }}
     let in_doc = doc_coord.x >= 0.0
         && doc_coord.y >= 0.0
@@ -1066,6 +1068,8 @@ fn combine_dual_alpha(a1: f32, a2: f32, mode: u32) -> f32 {
 /// 2. Per-stroke Paper Grain (`paperTextureApplyEachPlot == false`, i.e., `TextureForPlot = 0`)
 ///    across all 9 `CspPaperTextureMode`s.
 pub fn build_stroke_post_tile_wgsl() -> String {
+    let primary_pool_pages = paged_pool_wgsl("primary_pool", 0, 1, 16);
+    let secondary_pool_pages = paged_pool_wgsl("secondary_pool", 0, 2, 32);
     format!(
         r#"
 struct StrokePostUniforms {{
@@ -1097,8 +1101,8 @@ struct StrokePostBatch {{
 }};
 
 @group(0) @binding(0) var<uniform> batch: StrokePostBatch;
-@group(0) @binding(1) var primary_pool: texture_2d_array<f32>;
-@group(0) @binding(2) var secondary_pool: texture_2d_array<f32>;
+{primary_pool_pages}
+{secondary_pool_pages}
 @group(0) @binding(3) var paper_tex: texture_2d<f32>;
 @group(0) @binding(4) var paper_sampler: sampler;
 @group(0) @binding(5) var out_tile: texture_storage_2d<rgba16float, write>;
@@ -1123,8 +1127,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let local_y = gid.y & 255u;
     let xy = vec2<i32>(i32(local_x), i32(local_y));
     let out_xy = vec2<i32>(i32(gid.x), i32(gid.y));
-    let p_px = select(vec4<f32>(0.0), textureLoad(primary_pool, xy, u.slots.x, 0), u.slots.x >= 0);
-    let s_px = select(vec4<f32>(0.0), textureLoad(secondary_pool, xy, u.slots.y, 0), u.slots.y >= 0);
+    let p_px = select(vec4<f32>(0.0), primary_pool_load(xy, u.slots.x), u.slots.x >= 0);
+    let s_px = select(vec4<f32>(0.0), secondary_pool_load(xy, u.slots.y), u.slots.y >= 0);
 
     var rgb = select(vec3<f32>(0.0), clamp(p_px.rgb / p_px.a, vec3<f32>(0.0), vec3<f32>(1.0)), p_px.a > 0.0005);
     var out_a = p_px.a;
@@ -1210,6 +1214,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 /// Builds the seamless 2-pass separable Gaussian alpha-blur + OKLab watercolor inner-rim
 /// darkening & alpha-boost compute shader (`320×320` padded scratch, radius up to `30px`!).
 pub fn build_wet_edge_tile_wgsl() -> String {
+    let src_pool_pages = paged_pool_wgsl("src_pool", 0, 1, 16);
     format!(
         r#"
 struct WetEdgeUniforms {{
@@ -1227,7 +1232,7 @@ struct WetEdgeBatch {{
 }};
 
 @group(0) @binding(0) var<uniform> batch: WetEdgeBatch;
-@group(0) @binding(1) var src_pool: texture_2d_array<f32>;
+{src_pool_pages}
 @group(0) @binding(2) var padded_in: texture_2d<f32>;
 @group(0) @binding(3) var out_tex: texture_storage_2d<rgba16float, write>;
 
@@ -1276,7 +1281,7 @@ fn load_src_alpha(u: WetEdgeUniforms, px: i32, py: i32) -> f32 {{
     if (slot < 0) {{
         return 0.0;
     }}
-    return textureLoad(src_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), slot, 0).a;
+    return src_pool_load(vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), slot).a;
 }}
 
 // Pass 1: Batched (up to 4 tiles horizontally in 1024x320) SLM-accelerated horizontal Gaussian
@@ -1382,7 +1387,7 @@ fn cs_wet_vert(
         textureStore(out_tex, out_xy, vec4<f32>(0.0));
         return;
     }}
-    let src = textureLoad(src_pool, xy, center_slot, 0);
+    let src = src_pool_load(xy, center_slot);
     if (src.a <= 0.001) {{
         // Strictly preserve transparent exterior (zero outer halo!)
         textureStore(out_tex, out_xy, vec4<f32>(0.0));
@@ -1425,6 +1430,7 @@ fn cs_wet_vert(
 /// - Simultaneously writes straight `Rgba16Float` to `out_tile_16f` AND packed `u32` RGBA8
 ///   to `out_rgba8_buf[tile_offset + y * 256 + x]` for fast single-submit CoW Undo sync!
 pub fn build_tile_commit_compute_wgsl() -> String {
+    let stroke_atlas_pages = paged_pool_wgsl("stroke_atlas", 0, 2, 16);
     format!(
         r#"
 struct TileCommitUniforms {{
@@ -1445,7 +1451,7 @@ struct TileCommitBatch {{
 // Batched 4x4 (up to 16 tiles/ComputePass) dynamic-offset uniform (pure 2D `gid.xy`, zero `gid.z`).
 @group(0) @binding(0) var<uniform> batch: TileCommitBatch;
 @group(0) @binding(1) var base_atlas: texture_2d_array<f32>;
-@group(0) @binding(2) var stroke_atlas: texture_2d_array<f32>;
+{stroke_atlas_pages}
 @group(0) @binding(3) var sel_mask_atlas: texture_2d_array<f32>;
 // Dithered RGBA8 result: read back for the CPU tile AND copied into the `Rgba8Unorm` atlas.
 @group(0) @binding(5) var<storage, read_write> out_rgba8_buf: array<u32>;
@@ -1502,7 +1508,7 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
     var s_premul = vec4<f32>(0.0);
     if (u.slots.y >= 0) {{
-        s_premul = textureLoad(stroke_atlas, xy, u.slots.y, 0);
+        s_premul = stroke_atlas_load(xy, u.slots.y);
     }}
 
     var sel_a = 1.0;

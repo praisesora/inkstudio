@@ -327,3 +327,127 @@ fn test_committed_atlas_slots_match_cpu_tiles_bit_exact() {
             .apply_gpu_committed_tiles(&lid, batch.tiles, &HashMap::new(), 128);
     }
 }
+
+/// A stroke covering a whole 4096² canvas touches 256 tiles, more than the first three stroke
+/// pool pages hold (32 + 64 + 128): the pool must add pages mid-stroke (no copy, no wait) and
+/// neither rasterizer nor the commit may lose a tile that lives on a later page.
+#[test]
+fn test_paged_stroke_pool_spans_pages_without_losing_tiles() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_renderer() else {
+        eprintln!("Skipping paged stroke pool test (no DX12 adapter)");
+        return;
+    };
+    let mk = |x: f64, y: f64, t: f64| StrokePoint {
+        x,
+        y,
+        pressure: 1.0,
+        width: 420.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+        velocity: 1.0,
+        timestamp_ms: t,
+        is_corner: false,
+    };
+    // Serpentine rows 190 px apart with a 420 px hard brush: every pixel of the canvas is inked.
+    let mut pts = Vec::new();
+    let mut t = 0.0;
+    for row in 0..23 {
+        let y = 40.0 + row as f64 * 190.0;
+        let xs: Vec<f64> = (0..=16).map(|i| i as f64 * 256.0).collect();
+        let iter: Box<dyn Iterator<Item = &f64>> = if row % 2 == 0 {
+            Box::new(xs.iter())
+        } else {
+            Box::new(xs.iter().rev())
+        };
+        for &x in iter {
+            pts.push(mk(x, y, t));
+            t += 4.0;
+        }
+    }
+    for compute_path in [false, true] {
+        let mut doc = Document::new_blank(
+            "paged-pool",
+            "paged-pool",
+            CanvasDimensions {
+                width: DOC_W,
+                height: DOC_H,
+                dpi: 300,
+            },
+            CanvasColorMode::Color,
+            "transparent",
+            60.0,
+            50,
+        );
+        doc.layers
+            .retain(|l| !Document::is_background_layer_id(&l.meta.id));
+        if doc.layers.is_empty() {
+            let _ = doc.add_layer(
+                crate::document::LayerNodeMeta::new_raster("layer-1", "Layer 1"),
+                None,
+                true,
+                false,
+            );
+        }
+        let lid = doc.layers[0].meta.id.clone();
+        let brush = NativeBrushConfig {
+            size: 420.0,
+            hardness: 1.0,
+            flow: 1.0,
+            spacing: 0.1,
+            opacity_sensor: compute_path.then(|| CspSensorConfig {
+                use_pressure: true,
+                pressure_min: 0.9,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let segs = polyline_to_bezier_segments(&pts, 0.0);
+        let mut em = StrokeDabEmitter::new(brush.clone(), 11, 1, 1.0);
+        let mut dabs = Vec::new();
+        em.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+        for seg in &segs {
+            em.emit_segment(seg, None, 0.0, &mut dabs);
+        }
+        renderer.begin_gpu_stroke(DOC_W, DOC_H, false, brush, [0.0, 0.0]);
+        // Feed the stroke in frame-sized chunks so the pool grows page by page mid-stroke.
+        for chunk in dabs.chunks(64) {
+            let _ = renderer.stamp_gpu_stroke_dabs(chunk, &[]);
+        }
+        let touched = renderer.touched_stroke_coords().len();
+        assert_eq!(touched, 256, "compute={compute_path}: every canvas tile must be touched");
+        let batch = renderer
+            .commit_gpu_stroke_to_layer(&doc.id, &lid, &doc.layer(&lid).unwrap().grid, None, false, false)
+            .expect("commit paged stroke");
+        assert_eq!(batch.tiles.len(), 256, "compute={compute_path}: all 256 tiles must commit");
+        for (coord, bytes, _) in &batch.tiles {
+            let center_alpha = if bytes.len() == 4 {
+                bytes[3]
+            } else {
+                bytes[(128 * 256 + 128) * 4 + 3]
+            };
+            assert!(
+                center_alpha > 200,
+                "compute={compute_path}: tile {coord:?} lost its ink (alpha {center_alpha})"
+            );
+        }
+        renderer.clear_live_stroke();
+    }
+
+    // Pen lift keeps the grown pages for the next stroke...
+    let page_bytes = |slots: u64| slots * crate::brush::stroke_pages::STROKE_SLOT_BYTES;
+    let held = renderer.stroke_pools_vram_bytes();
+    assert!(held >= page_bytes(256), "pages must survive the pen lift, held {held} B");
+    assert!(!renderer.release_idle_stroke_pools(), "nothing is released before the idle TTL");
+    // ...and hands them back once the pools have been idle for the TTL (first page stays).
+    renderer.age_stroke_pools_for_test(
+        crate::brush::sparse_stroke::STROKE_POOL_IDLE_TTL + std::time::Duration::from_secs(1),
+    );
+    assert!(renderer.release_idle_stroke_pools(), "idle pages must be released after the TTL");
+    let after = renderer.stroke_pools_vram_bytes();
+    assert!(
+        after + page_bytes(200) <= held,
+        "idle release must free the grown pages: {held} B -> {after} B"
+    );
+}

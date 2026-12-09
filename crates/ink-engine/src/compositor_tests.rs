@@ -26,7 +26,8 @@ use crate::compositor::lut::{
 };
 use crate::compositor::shaders::blend_mode_to_code;
 use crate::compositor::stack_cache::{
-    calculate_visible_doc_bounds, doc_bounds_to_scissor, select_lod_for_zoom, DocBounds,
+    calculate_doc_bounds_of_css_rect, calculate_visible_doc_bounds, doc_bounds_to_scissor,
+    select_lod_for_zoom, DocBounds,
     LayerStackCacheTracker,
 };
 use crate::compositor::{
@@ -581,6 +582,50 @@ fn test_frame_geometry_and_frustum_scissor_math() {
     .unwrap();
     // Top-left origin for wgpu!
     assert_eq!((sc.x, sc.y, sc.width, sc.height), (100, 50, 200, 200));
+
+    // A dirty scissor maps back to a document box that covers the original doc rect (used to
+    // cull live-stroke tile instances), under zoom, rotation, flip and dpr.
+    for (rotation, flip_x, flip_y, zoom, dpr) in [
+        (0.0f32, false, false, 0.25f32, 1.0f32),
+        (37.0, false, false, 0.5, 1.5),
+        (90.0, true, false, 2.0, 1.25),
+        (-160.0, false, true, 0.07, 2.0),
+    ] {
+        let cam = CameraState {
+            pan_x: 600.0,
+            pan_y: 340.0,
+            zoom,
+            rotation,
+            flip_x,
+            flip_y,
+        };
+        let doc_rect = DocBounds { min_x: 9900, min_y: 9950, max_x: 10156, max_y: 10078 };
+        let sc = doc_bounds_to_scissor(doc_rect, &cam, 20000, 20000, 2560, 1440, dpr, 0)
+            .expect("rect on screen");
+        let back = calculate_doc_bounds_of_css_rect(
+            [
+                sc.x as f32 / dpr,
+                sc.y as f32 / dpr,
+                (sc.x + sc.width) as f32 / dpr,
+                (sc.y + sc.height) as f32 / dpr,
+            ],
+            &cam,
+            20000,
+            20000,
+        );
+        let slack = (2.0 / zoom).ceil() as i32 + 2;
+        assert!(
+            back.min_x <= doc_rect.min_x + slack
+                && back.min_y <= doc_rect.min_y + slack
+                && back.max_x >= doc_rect.max_x - slack
+                && back.max_y >= doc_rect.max_y - slack,
+            "rot={rotation} flip=({flip_x},{flip_y}) zoom={zoom}: {back:?} must cover {doc_rect:?}"
+        );
+        // ...and stays local: far smaller than the 20K canvas.
+        let w = back.max_x - back.min_x;
+        let h = back.max_y - back.min_y;
+        assert!(w < 4000 && h < 4000, "scissor box must stay local, got {w}x{h}");
+    }
 }
 
 // ============================================================================

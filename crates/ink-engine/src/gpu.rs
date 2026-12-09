@@ -1071,10 +1071,10 @@ impl GpuRenderer {
             adapter_info.name.clone()
         };
 
-        let required_limits = if conservative_limits {
+        let adapter_limits = adapter.limits();
+        let mut required_limits = if conservative_limits {
             wgpu::Limits::default()
         } else {
-            let adapter_limits = adapter.limits();
             let mut limits = wgpu::Limits::default().using_resolution(adapter_limits.clone());
             // `using_resolution` only copies 1D/2D/3D texture dimensions and leaves
             // `max_texture_array_layers` at the WebGPU default (256), artificially capping
@@ -1082,6 +1082,13 @@ impl GpuRenderer {
             limits.max_texture_array_layers = adapter_limits.max_texture_array_layers;
             limits
         };
+        // Paged stroke pools bind every page of up to two pools in one shader (see
+        // `brush::stroke_pages`). Every D3D12 device exposes at least 128 SRVs per stage (resource
+        // binding tier 1), so asking for 32 is safe even in conservative mode.
+        required_limits.max_sampled_textures_per_shader_stage = required_limits
+            .max_sampled_textures_per_shader_stage
+            .max(crate::brush::stroke_pages::STROKE_POOL_MIN_SAMPLED_TEXTURES)
+            .min(adapter_limits.max_sampled_textures_per_shader_stage);
 
         let profile_init = std::env::var_os("INK_ENGINE_PROFILE_INIT").is_some();
         let t_dev = std::time::Instant::now();
@@ -2114,6 +2121,38 @@ impl GpuRenderer {
 
     pub fn set_selection_brush_stroke(&mut self, active: bool) {
         self.brush_engine.set_selection_brush_stroke(active);
+    }
+
+    /// Hands stroke pool pages (and oversized commit/dab staging buffers) back once they have sat
+    /// unused for [`crate::brush::sparse_stroke::STROKE_POOL_IDLE_TTL`]. Cheap no-op otherwise;
+    /// the engine calls it from its idle tick.
+    pub fn release_idle_stroke_pools(&mut self) -> bool {
+        let before = self.total_allocated_vram_bytes();
+        if !self
+            .brush_engine
+            .shrink_pools_if_oversized(&self.device, false)
+        {
+            return false;
+        }
+        self.compositor.invalidate_live_stroke_bind_groups();
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let after = self.total_allocated_vram_bytes();
+        self.uma_freed_bytes_since_flush = self
+            .uma_freed_bytes_since_flush
+            .saturating_add(before.saturating_sub(after));
+        true
+    }
+
+    /// Test hook: VRAM held by the brush engine's stroke pools and staging buffers.
+    #[cfg(test)]
+    pub(crate) fn stroke_pools_vram_bytes(&self) -> u64 {
+        self.brush_engine.stroke_pools_vram_bytes()
+    }
+
+    /// Test hook: pretends the stroke pools were last used `by` ago (idle TTL tests).
+    #[cfg(test)]
+    pub(crate) fn age_stroke_pools_for_test(&mut self, by: std::time::Duration) {
+        self.brush_engine.age_stroke_pools_for_test(by);
     }
 
     pub fn clear_live_stroke(&mut self) {

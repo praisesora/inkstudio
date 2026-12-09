@@ -13,6 +13,7 @@ use super::shaders::{
     build_brush_dab_wgsl, build_stroke_dab_compute_wgsl, build_stroke_post_tile_wgsl,
     build_tile_commit_compute_wgsl, build_wet_edge_tile_wgsl,
 };
+use super::stroke_pages;
 use super::tip_cache::{BrushTextureKind, TipTextureCache};
 use crate::document::{Document, ImpastoLayerLight, LayerNode};
 use crate::memory::{GpuTileKey, GpuTilePool, ScratchBackend};
@@ -147,40 +148,51 @@ const _: () = assert!(POST_BATCH_BYTES % 256 == 0);
 const _: () = assert!(WET_BATCH_BYTES % 256 == 0);
 const _: () = assert!(COMMIT_BATCH_BYTES % 256 == 0);
 
-/// Sparse `256×256` `Rgba16Float` `Texture2DArray` pool for active stroke tiles.
-/// Dynamically grows only if a single stroke exceeds current capacity (starts lean at 32 slots).
-struct SparseStrokePool {
-    label: &'static str,
+/// How long stroke pool pages (and the commit/dab staging buffers) survive without a stroke
+/// before [`GpuBrushEngine::shrink_pools_if_oversized`] hands them back.
+pub const STROKE_POOL_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One `Rgba16Float` `Texture2DArray` page of a [`SparseStrokePool`].
+struct StrokePage {
     texture: wgpu::Texture,
     array_view: wgpu::TextureView,
     slice_views: Vec<wgpu::TextureView>,
     capacity: u32,
+}
+
+/// Sparse paged `256×256` `Rgba16Float` pool for active stroke tiles.
+///
+/// Pages (32, 64, 128, then 256 layers each, see [`stroke_pages`]) are allocated lazily as the
+/// stroke grows; existing slots never move, so growth needs no VRAM copy and no CPU wait. Pages
+/// are kept across pen lifts and handed back only after the pool has sat idle (see
+/// [`GpuBrushEngine::release_idle_stroke_pages`]) or on a forced trim.
+struct SparseStrokePool {
+    label: &'static str,
+    pages: Vec<StrokePage>,
+    max_layers: u32,
+    /// Bumped whenever a page is added or released so cached bind groups are rebuilt.
     gen: u64,
     coord_to_slot: HashMap<TileCoord, u32>,
+    /// Number of slots handed out in the current stroke (linear index of the next free slot).
     next_slot: u32,
+    /// Last time the pool was reset or grew; drives the idle TTL release.
+    last_used: std::time::Instant,
 }
 
 impl SparseStrokePool {
-    fn new(device: &wgpu::Device, label: &'static str, initial_capacity: u32) -> Self {
-        let cap = initial_capacity.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let (texture, array_view, slice_views) = Self::alloc_texture(device, label, cap);
+    fn new(device: &wgpu::Device, label: &'static str) -> Self {
         Self {
             label,
-            texture,
-            array_view,
-            slice_views,
-            capacity: cap,
+            pages: Vec::new(),
+            max_layers: device.limits().max_texture_array_layers.max(1),
             gen: 1,
-            coord_to_slot: HashMap::with_capacity(cap as usize),
+            coord_to_slot: HashMap::new(),
             next_slot: 0,
+            last_used: std::time::Instant::now(),
         }
     }
 
-    fn alloc_texture(
-        device: &wgpu::Device,
-        label: &'static str,
-        capacity: u32,
-    ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
+    fn alloc_page(device: &wgpu::Device, label: &'static str, capacity: u32) -> StrokePage {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -216,100 +228,95 @@ impl SparseStrokePool {
                 })
             })
             .collect();
-        (texture, array_view, slice_views)
+        StrokePage {
+            texture,
+            array_view,
+            slice_views,
+            capacity,
+        }
+    }
+
+    /// Slots addressable by the pages allocated so far.
+    #[inline]
+    fn capacity(&self) -> u32 {
+        self.pages.iter().map(|p| p.capacity).sum()
+    }
+
+    /// Encoded slot of the `index`-th slot handed out in a stroke.
+    fn slot_for_index(&self, mut index: u32) -> Option<u32> {
+        for (p, page) in self.pages.iter().enumerate() {
+            if index < page.capacity {
+                return Some(stroke_pages::encode_slot(p, index));
+            }
+            index -= page.capacity;
+        }
+        None
+    }
+
+    #[inline]
+    fn page(&self, slot: u32) -> &StrokePage {
+        &self.pages[stroke_pages::slot_page(slot)]
+    }
+
+    /// Single-layer render/copy view of an encoded slot.
+    #[inline]
+    fn slice_view(&self, slot: u32) -> &wgpu::TextureView {
+        &self.page(slot).slice_views[stroke_pages::slot_layer(slot) as usize]
+    }
+
+    /// Copy location (page texture + layer) of an encoded slot.
+    #[inline]
+    fn copy_slot(&self, slot: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+        wgpu::TexelCopyTextureInfo {
+            texture: &self.page(slot).texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: 0,
+                y: 0,
+                z: stroke_pages::slot_layer(slot),
+            },
+            aspect: wgpu::TextureAspect::All,
+        }
+    }
+
+    /// Array views of every page, `dummy` standing in for pages not allocated yet.
+    fn page_views<'a>(
+        &'a self,
+        dummy: &'a wgpu::TextureView,
+    ) -> [&'a wgpu::TextureView; stroke_pages::STROKE_POOL_PAGES] {
+        let mut views = [dummy; stroke_pages::STROKE_POOL_PAGES];
+        for (v, page) in views.iter_mut().zip(&self.pages) {
+            *v = &page.array_view;
+        }
+        views
     }
 
     fn reset(&mut self) {
         self.coord_to_slot.clear();
         self.next_slot = 0;
+        self.last_used = std::time::Instant::now();
     }
 
-    fn grow_if_needed(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        needed_total: u32,
-    ) {
-        if needed_total <= self.capacity {
-            return;
+    /// Adds pages until `needed_total` slots fit (or every page is allocated). Existing slots stay
+    /// where they are, so there is nothing to copy and nothing to wait for.
+    fn grow_if_needed(&mut self, device: &wgpu::Device, needed_total: u32) {
+        let mut cap = self.capacity();
+        while needed_total > cap && self.pages.len() < stroke_pages::STROKE_POOL_PAGES {
+            let page_cap = stroke_pages::page_capacity(self.pages.len(), self.max_layers);
+            self.pages.push(Self::alloc_page(device, self.label, page_cap));
+            cap += page_cap;
+            self.gen = self.gen.saturating_add(1);
         }
-        let max_layers = device.limits().max_texture_array_layers.max(16);
-        let new_cap = if needed_total <= 64 {
-            needed_total.next_power_of_two().max(16)
-        } else if needed_total <= 256 {
-            needed_total.div_ceil(32).saturating_mul(32)
-        } else {
-            needed_total.div_ceil(64).saturating_mul(64)
-        }
-        .min(max_layers);
-        if new_cap <= self.capacity {
-            return;
-        }
-        let (new_tex, new_array_view, new_slices) =
-            Self::alloc_texture(device, self.label, new_cap);
-
-        // Preserve already-allocated active stroke slices via VRAM copy
-        let copy_sub = if self.next_slot > 0 {
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ink-sparse-pool-grow-copy"),
-            });
-            enc.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &new_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: TILE_SIZE as u32,
-                    height: TILE_SIZE as u32,
-                    depth_or_array_layers: self.next_slot,
-                },
-            );
-            Some(queue.submit(Some(enc.finish())))
-        } else {
-            None
-        };
-
-        let old_tex = std::mem::replace(&mut self.texture, new_tex);
-        self.array_view = new_array_view;
-        self.slice_views = new_slices;
-        self.capacity = new_cap;
-        self.gen = self.gen.saturating_add(1);
-
-        if let Some(sub_idx) = copy_sub {
-            let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: Some(sub_idx),
-                timeout: Some(std::time::Duration::from_millis(500)),
-            });
-        }
-        old_tex.destroy();
-        drop(old_tex);
-        let _ = device.poll(wgpu::PollType::Poll);
+        self.last_used = std::time::Instant::now();
     }
 
     /// Returns `(slot, is_newly_allocated)`.
-    fn get_or_alloc(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        coord: TileCoord,
-    ) -> Option<(u32, bool)> {
+    fn get_or_alloc(&mut self, device: &wgpu::Device, coord: TileCoord) -> Option<(u32, bool)> {
         if let Some(&slot) = self.coord_to_slot.get(&coord) {
             return Some((slot, false));
         }
-        let target = self.next_slot + 1;
-        self.grow_if_needed(device, queue, target);
-        if self.next_slot >= self.capacity {
-            return None;
-        }
-        let slot = self.next_slot;
+        self.grow_if_needed(device, self.next_slot + 1);
+        let slot = self.slot_for_index(self.next_slot)?;
         self.next_slot += 1;
         self.coord_to_slot.insert(coord, slot);
         Some((slot, true))
@@ -320,41 +327,34 @@ impl SparseStrokePool {
         self.coord_to_slot.get(coord).copied()
     }
 
-    /// Grows the pool once for `new_coords` more tiles, instead of letting per-tile
-    /// `get_or_alloc` double it step by step (16→32→…→1024), each step a VRAM copy + submit.
-    fn reserve_new_tiles(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, new_coords: u32) {
+    /// Adds the pages `new_coords` more tiles need in one go, before any bind group is built.
+    fn reserve_new_tiles(&mut self, device: &wgpu::Device, new_coords: u32) {
         if new_coords > 0 {
-            self.grow_if_needed(device, queue, self.next_slot.saturating_add(new_coords));
+            self.grow_if_needed(device, self.next_slot.saturating_add(new_coords));
         }
     }
 
-    /// Shrinks an idle oversized sparse stroke pool back to `target_capacity` so large strokes
-    /// never permanently leak multi-hundred-MB VRAM arrays.
-    fn shrink_if_oversized(&mut self, device: &wgpu::Device, target_capacity: u32) -> bool {
-        if self.next_slot != 0 {
+    /// Drops every page past the first `keep_pages` while no stroke is using the pool.
+    fn release_pages(&mut self, keep_pages: usize) -> bool {
+        if self.next_slot != 0 || self.pages.len() <= keep_pages {
             return false;
         }
-        let clamped_target =
-            target_capacity.clamp(4, device.limits().max_texture_array_layers.max(4));
-        if self.capacity <= clamped_target {
-            return false;
+        for page in self.pages.drain(keep_pages..) {
+            page.texture.destroy();
         }
-        let (new_tex, new_array_view, new_slices) =
-            Self::alloc_texture(device, self.label, clamped_target);
-        let old_tex = std::mem::replace(&mut self.texture, new_tex);
-        old_tex.destroy();
-        drop(old_tex);
-        self.array_view = new_array_view;
-        self.slice_views = new_slices;
-        self.capacity = clamped_target;
-        self.coord_to_slot = HashMap::with_capacity(clamped_target as usize);
+        self.coord_to_slot = HashMap::new();
         self.gen = self.gen.saturating_add(1);
         true
     }
 
     #[inline]
+    fn idle_for(&self) -> std::time::Duration {
+        self.last_used.elapsed()
+    }
+
+    #[inline]
     fn allocated_vram_bytes(&self) -> u64 {
-        self.capacity as u64 * (TILE_SIZE * TILE_SIZE * 8) as u64
+        self.capacity() as u64 * stroke_pages::STROKE_SLOT_BYTES
     }
 }
 
@@ -474,6 +474,9 @@ pub struct GpuBrushEngine {
     secondary_pool: SparseStrokePool,
     mid_pool: SparseStrokePool,
     resolved_pool: SparseStrokePool,
+    /// 1-layer array bound in place of stroke pool pages that are not allocated.
+    _pool_dummy_page_tex: wgpu::Texture,
+    pool_dummy_page_view: wgpu::TextureView,
 
     // Phase 5: Continuous UV-mapped Ribbon Mesh Pipeline + Full Physical Media Compute Engine
     pub ribbon_pipeline: GpuRibbonPipeline,
@@ -571,7 +574,7 @@ impl GpuBrushEngine {
         });
         let dab_compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-brush-dab-compute-bgl"),
-            entries: &[
+            entries: &stroke_pages::with_extra_page_layouts(vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -644,11 +647,11 @@ impl GpuBrushEngine {
                     },
                     count: None,
                 },
-            ],
+            ], &[(2, 16)]),
         });
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-brush-post-bgl"),
-            entries: &[
+            entries: &stroke_pages::with_extra_page_layouts(vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -705,11 +708,11 @@ impl GpuBrushEngine {
                     },
                     count: None,
                 },
-            ],
+            ], &[(1, 16), (2, 32)]),
         });
         let wet_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-brush-wet-bgl"),
-            entries: &[
+            entries: &stroke_pages::with_extra_page_layouts(vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -750,11 +753,11 @@ impl GpuBrushEngine {
                     },
                     count: None,
                 },
-            ],
+            ], &[(1, 16)]),
         });
         let commit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-tile-commit-bgl"),
-            entries: &[
+            entries: &stroke_pages::with_extra_page_layouts(vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -805,7 +808,7 @@ impl GpuBrushEngine {
                     },
                     count: None,
                 },
-            ],
+            ], &[(2, 16)]),
         });
         let ribbon_pipeline = GpuRibbonPipeline::new(device);
         let natural_paint = GpuNaturalPaintEngine::new(device);
@@ -952,10 +955,11 @@ impl GpuBrushEngine {
         ];
 
         // Lean sparse pools (only allocate tiles touched by active stroke; grow dynamically)
-        let primary_pool = SparseStrokePool::new(device, "ink-stroke-primary-pool", 16);
-        let secondary_pool = SparseStrokePool::new(device, "ink-stroke-secondary-pool", 4);
-        let mid_pool = SparseStrokePool::new(device, "ink-stroke-mid-pool", 4);
-        let resolved_pool = SparseStrokePool::new(device, "ink-stroke-resolved-pool", 4);
+        let primary_pool = SparseStrokePool::new(device, "ink-stroke-primary-pool");
+        let secondary_pool = SparseStrokePool::new(device, "ink-stroke-secondary-pool");
+        let mid_pool = SparseStrokePool::new(device, "ink-stroke-mid-pool");
+        let resolved_pool = SparseStrokePool::new(device, "ink-stroke-resolved-pool");
+        let (pool_dummy_page_tex, pool_dummy_page_view) = stroke_pages::create_dummy_page(device);
 
         Self {
             tip_cache,
@@ -1015,6 +1019,8 @@ impl GpuBrushEngine {
             secondary_pool,
             mid_pool,
             resolved_pool,
+            _pool_dummy_page_tex: pool_dummy_page_tex,
+            pool_dummy_page_view,
             ribbon_pipeline,
             natural_paint,
             active: false,
@@ -1532,31 +1538,45 @@ impl GpuBrushEngine {
         }
     }
 
-    /// Exposes the active sparse stroke tile atlas & `(TileCoord -> slot)` map for
+    /// Exposes the active sparse stroke tile pages & `(TileCoord -> encoded slot)` map for
     /// `WgpuCompositor` in-stack WYSIWYG preview!
-    pub fn active_stroke_atlas(&self) -> (&wgpu::TextureView, &HashMap<TileCoord, u32>) {
-        let (_, view, map) = self.active_stroke_atlas_with_id();
-        (view, map)
+    pub fn active_stroke_atlas(
+        &self,
+    ) -> (
+        [&wgpu::TextureView; stroke_pages::STROKE_POOL_PAGES],
+        &HashMap<TileCoord, u32>,
+    ) {
+        let (_, views, map) = self.active_stroke_atlas_with_id();
+        (views, map)
     }
 
-    /// Exposes `((pool_kind, pool_gen), atlas_view, coord_to_slot)` so `WgpuCompositor` can
-    /// safely cache its `sparse_stroke_bg` bind group with zero per-frame allocation!
+    /// Exposes `((pool_kind, pool_gen), page_views, coord_to_slot)` so `WgpuCompositor` can
+    /// safely cache its `sparse_stroke_bg` bind group with zero per-frame allocation! Slots are
+    /// encoded `page << STROKE_PAGE_SHIFT | layer`; Natural Paint's single atlas is page 0.
     pub fn active_stroke_atlas_with_id(
         &self,
-    ) -> ((u8, u64), &wgpu::TextureView, &HashMap<TileCoord, u32>) {
+    ) -> (
+        (u8, u64),
+        [&wgpu::TextureView; stroke_pages::STROKE_POOL_PAGES],
+        &HashMap<TileCoord, u32>,
+    ) {
         if self.natural_paint.is_active() {
             let (v, m) = self.natural_paint.active_color_atlas();
-            ((3, self.natural_paint.pools.atlas_gen), v, m)
+            (
+                (3, self.natural_paint.pools.atlas_gen),
+                stroke_pages::single_page_views(v, &self.pool_dummy_page_view),
+                m,
+            )
         } else if self.use_resolved_output {
             (
                 (2, self.resolved_pool.gen),
-                &self.resolved_pool.array_view,
+                self.resolved_pool.page_views(&self.pool_dummy_page_view),
                 &self.resolved_pool.coord_to_slot,
             )
         } else {
             (
                 (1, self.primary_pool.gen),
-                &self.primary_pool.array_view,
+                self.primary_pool.page_views(&self.pool_dummy_page_view),
                 &self.primary_pool.coord_to_slot,
             )
         }
@@ -1874,7 +1894,7 @@ impl GpuBrushEngine {
                 .map(|d| d.combine_mode)
                 .unwrap_or(DualBrushCompositeMode::Multiply);
             Some((
-                &self.secondary_pool.array_view,
+                self.secondary_pool.page_views(&self.pool_dummy_page_view),
                 self.secondary_pool.gen,
                 &self.secondary_pool.coord_to_slot,
                 mode,
@@ -1998,7 +2018,7 @@ impl GpuBrushEngine {
 
             let mut allocs: Vec<(TileCoord, u32, bool)> = Vec::with_capacity(touched.len());
             for coord in touched {
-                if let Some((slot, is_new)) = self.primary_pool.get_or_alloc(device, queue, coord) {
+                if let Some((slot, is_new)) = self.primary_pool.get_or_alloc(device, coord) {
                     if is_new {
                         newly_touched.push(coord);
                     }
@@ -2012,7 +2032,7 @@ impl GpuBrushEngine {
                 let targets: Vec<(TileCoord, &wgpu::TextureView, bool)> = allocs
                     .iter()
                     .map(|&(coord, slot, clear_first)| {
-                        (coord, &self.primary_pool.slice_views[slot as usize], clear_first)
+                        (coord, self.primary_pool.slice_view(slot), clear_first)
                     })
                     .collect();
                 self.ribbon_pipeline.render_into_tiles_batch(
@@ -2050,7 +2070,7 @@ impl GpuBrushEngine {
                 let mut allocs: Vec<(TileCoord, u32, bool)> = Vec::with_capacity(touched.len());
                 for coord in touched {
                     if let Some((slot, is_new)) =
-                        self.secondary_pool.get_or_alloc(device, queue, coord)
+                        self.secondary_pool.get_or_alloc(device, coord)
                     {
                         if self.use_resolved_output {
                             self.dirty_post_tiles.insert(coord);
@@ -2064,7 +2084,7 @@ impl GpuBrushEngine {
                         .map(|&(coord, slot, clear_first)| {
                             (
                                 coord,
-                                &self.secondary_pool.slice_views[slot as usize],
+                                self.secondary_pool.slice_view(slot),
                                 clear_first,
                             )
                         })
@@ -2322,7 +2342,6 @@ impl GpuBrushEngine {
         let primary_jobs = if !primary_dabs.is_empty() {
             let (jobs, touched) = self.bin_and_alloc_stream(
                 device,
-                queue,
                 true,
                 primary_dabs,
                 &mut flat_instances,
@@ -2336,7 +2355,6 @@ impl GpuBrushEngine {
         let secondary_jobs = if !secondary_dabs.is_empty() && secondary_brush.is_some() {
             let (jobs, touched) = self.bin_and_alloc_stream(
                 device,
-                queue,
                 false,
                 secondary_dabs,
                 &mut flat_instances,
@@ -2522,7 +2540,7 @@ impl GpuBrushEngine {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-brush-tile-stamp"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.primary_pool.slice_views[slot as usize],
+                        view: self.primary_pool.slice_view(slot),
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -2575,7 +2593,7 @@ impl GpuBrushEngine {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-brush-secondary-tile-stamp"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.secondary_pool.slice_views[slot as usize],
+                        view: self.secondary_pool.slice_view(slot),
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -2625,7 +2643,6 @@ impl GpuBrushEngine {
     fn bin_and_alloc_stream(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         is_primary: bool,
         dabs: &[GpuBrushDab],
         flat_instances: &mut Vec<GpuBrushDab>,
@@ -2677,9 +2694,9 @@ impl GpuBrushEngine {
                 }
             }
             if is_primary {
-                self.primary_pool.reserve_new_tiles(device, queue, new_coords);
+                self.primary_pool.reserve_new_tiles(device, new_coords);
             } else {
-                self.secondary_pool.reserve_new_tiles(device, queue, new_coords);
+                self.secondary_pool.reserve_new_tiles(device, new_coords);
             }
         }
 
@@ -2694,9 +2711,9 @@ impl GpuBrushEngine {
             }
             let coord = TileCoord::new((key & 0xFFFF_FFFF) as u32 as i32, (key >> 32) as u32 as i32);
             let alloc = if is_primary {
-                self.primary_pool.get_or_alloc(device, queue, coord)
+                self.primary_pool.get_or_alloc(device, coord)
             } else {
-                self.secondary_pool.get_or_alloc(device, queue, coord)
+                self.secondary_pool.get_or_alloc(device, coord)
             };
             if let Some((slot, is_new)) = alloc {
                 if is_new {
@@ -2764,15 +2781,15 @@ impl GpuBrushEngine {
         if matches!(&self.cached_dab_compute_bgs[idx], Some((k, _)) if *k == key) {
             return (tip_mode, tip_layers, paper_size);
         }
-        let acc_view = if is_primary {
-            &self.primary_pool.array_view
+        let acc_views = if is_primary {
+            self.primary_pool.page_views(&self.pool_dummy_page_view)
         } else {
-            &self.secondary_pool.array_view
+            self.secondary_pool.page_views(&self.pool_dummy_page_view)
         };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ink-brush-dab-compute-bg"),
             layout: &self.dab_compute_bgl,
-            entries: &[
+            entries: &stroke_pages::with_extra_page_views(vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -2787,7 +2804,7 @@ impl GpuBrushEngine {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(acc_view),
+                    resource: wgpu::BindingResource::TextureView(acc_views[0]),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -2809,7 +2826,7 @@ impl GpuBrushEngine {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
                 },
-            ],
+            ], 2, 16, &acc_views),
         });
         self.cached_dab_compute_bgs[idx] = Some((key, bg));
         (tip_mode, tip_layers, paper_size)
@@ -3015,10 +3032,10 @@ impl GpuBrushEngine {
                 .as_ref()
                 .expect("cached dab compute bind group")
                 .1;
-            let dst_tex = if st.is_primary {
-                &self.primary_pool.texture
+            let dst_pool = if st.is_primary {
+                &self.primary_pool
             } else {
-                &self.secondary_pool.texture
+                &self.secondary_pool
             };
             for chunk in st.jobs.chunks(BATCH_TILES_16) {
                 let dyn_off = (b_idx as u32) * (DAB_COMPUTE_BATCH_BYTES as u32);
@@ -3047,12 +3064,7 @@ impl GpuBrushEngine {
                             origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
                             aspect: wgpu::TextureAspect::All,
                         },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: dst_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x: 0, y: 0, z: slot },
-                            aspect: wgpu::TextureAspect::All,
-                        },
+                        dst_pool.copy_slot(slot),
                         wgpu::Extent3d {
                             width: TILE_SIZE as u32,
                             height: TILE_SIZE as u32,
@@ -3313,7 +3325,7 @@ impl GpuBrushEngine {
         // 1-2. Bin dabs into overlapping 256×256 tiles, allocate slots, flatten instances
         let mut flat_instances: Vec<GpuBrushDab> = Vec::with_capacity(dabs.len() * 2);
         let (tile_jobs, newly_touched) =
-            self.bin_and_alloc_stream(device, queue, is_primary, dabs, &mut flat_instances);
+            self.bin_and_alloc_stream(device, is_primary, dabs, &mut flat_instances);
         if tile_jobs.is_empty() {
             return newly_touched;
         }
@@ -3399,9 +3411,9 @@ impl GpuBrushEngine {
                 }
                 let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                 let target_view = if is_primary {
-                    &self.primary_pool.slice_views[slot as usize]
+                    self.primary_pool.slice_view(slot)
                 } else {
-                    &self.secondary_pool.slice_views[slot as usize]
+                    self.secondary_pool.slice_view(slot)
                 };
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-brush-tile-stamp"),
@@ -3505,10 +3517,10 @@ impl GpuBrushEngine {
             };
             if new_dst_count > 0 {
                 if wet_active {
-                    self.mid_pool.reserve_new_tiles(device, queue, new_dst_count);
+                    self.mid_pool.reserve_new_tiles(device, new_dst_count);
                 } else {
                     self.resolved_pool
-                        .reserve_new_tiles(device, queue, new_dst_count);
+                        .reserve_new_tiles(device, new_dst_count);
                 }
             }
 
@@ -3518,9 +3530,9 @@ impl GpuBrushEngine {
                 let p_slot = self.primary_pool.get_slot(&coord).map(|s| s as i32).unwrap_or(-1);
                 let s_slot = self.secondary_pool.get_slot(&coord).map(|s| s as i32).unwrap_or(-1);
                 let dst = if wet_active {
-                    self.mid_pool.get_or_alloc(device, queue, coord)
+                    self.mid_pool.get_or_alloc(device, coord)
                 } else {
-                    self.resolved_pool.get_or_alloc(device, queue, coord)
+                    self.resolved_pool.get_or_alloc(device, coord)
                 };
                 if let Some((dst_slot, _)) = dst {
                     post_jobs.push((coord, p_slot, s_slot, dst_slot));
@@ -3614,10 +3626,12 @@ impl GpuBrushEngine {
                     self.active_brush.paper_texture_key.as_deref(),
                     self.active_brush.surface_texture_id.as_deref(),
                 );
+                let primary_views = self.primary_pool.page_views(&self.pool_dummy_page_view);
+                let secondary_views = self.secondary_pool.page_views(&self.pool_dummy_page_view);
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("ink-brush-post-bg"),
                     layout: &self.post_bgl,
-                    entries: &[
+                    entries: &stroke_pages::with_extra_page_views(stroke_pages::with_extra_page_views(vec![
                         wgpu::BindGroupEntry {
                             binding: 0,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -3628,15 +3642,11 @@ impl GpuBrushEngine {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.primary_pool.array_view,
-                            ),
+                            resource: wgpu::BindingResource::TextureView(primary_views[0]),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.secondary_pool.array_view,
-                            ),
+                            resource: wgpu::BindingResource::TextureView(secondary_views[0]),
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
@@ -3650,16 +3660,16 @@ impl GpuBrushEngine {
                             binding: 5,
                             resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
                         },
-                    ],
+                    ], 1, 16, &primary_views), 2, 32, &secondary_views),
                 });
                 self.cached_post_bg = Some((bg_key, bg));
             }
             let post_bg = &self.cached_post_bg.as_ref().expect("cached post_bg").1;
 
-            let dst_tex = if wet_active {
-                &self.mid_pool.texture
+            let dst_pool = if wet_active {
+                &self.mid_pool
             } else {
-                &self.resolved_pool.texture
+                &self.resolved_pool
             };
             let post_pipe = self
                 .post_pipeline
@@ -3687,16 +3697,7 @@ impl GpuBrushEngine {
                             origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
                             aspect: wgpu::TextureAspect::All,
                         },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: dst_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: dst_slot,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
+                        dst_pool.copy_slot(dst_slot),
                         wgpu::Extent3d {
                             width: TILE_SIZE as u32,
                             height: TILE_SIZE as u32,
@@ -3753,13 +3754,13 @@ impl GpuBrushEngine {
                     .count() as u32;
                 if new_wet_count > 0 {
                     self.resolved_pool
-                        .reserve_new_tiles(device, queue, new_wet_count);
+                        .reserve_new_tiles(device, new_wet_count);
                 }
 
                 let mut wet_jobs: Vec<(TileCoord, u32)> = Vec::with_capacity(wet_coords.len());
                 for &coord in &wet_coords {
                     if let Some((dst_slot, _)) =
-                        self.resolved_pool.get_or_alloc(device, queue, coord)
+                        self.resolved_pool.get_or_alloc(device, coord)
                     {
                         wet_jobs.push((coord, dst_slot));
                     }
@@ -3813,10 +3814,10 @@ impl GpuBrushEngine {
                 queue.write_buffer(&self.wet_uniform_buf, 0, &ubytes);
                 self.uniform_bytes_scratch = ubytes;
 
-                let (src_pool_view, src_pool_gen) = if need_mid {
-                    (&self.mid_pool.array_view, self.mid_pool.gen)
+                let (src_pool_views, src_pool_gen) = if need_mid {
+                    (self.mid_pool.page_views(&self.pool_dummy_page_view), self.mid_pool.gen)
                 } else {
-                    (&self.primary_pool.array_view, self.primary_pool.gen)
+                    (self.primary_pool.page_views(&self.pool_dummy_page_view), self.primary_pool.gen)
                 };
 
                 let h_key = (self.wet_uniform_gen, need_mid, src_pool_gen, self.wet_padded_gen);
@@ -3824,7 +3825,7 @@ impl GpuBrushEngine {
                     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("ink-brush-wet-h-bg"),
                         layout: &self.wet_bgl,
-                        entries: &[
+                        entries: &stroke_pages::with_extra_page_views(vec![
                             wgpu::BindGroupEntry {
                                 binding: 0,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -3835,7 +3836,7 @@ impl GpuBrushEngine {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: wgpu::BindingResource::TextureView(src_pool_view),
+                                resource: wgpu::BindingResource::TextureView(src_pool_views[0]),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
@@ -3845,7 +3846,7 @@ impl GpuBrushEngine {
                                 binding: 3,
                                 resource: wgpu::BindingResource::TextureView(&self.wet_padded_view),
                             },
-                        ],
+                        ], 1, 16, &src_pool_views),
                     });
                     self.cached_wet_h_bg = Some((h_key, bg));
                 }
@@ -3861,7 +3862,7 @@ impl GpuBrushEngine {
                     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("ink-brush-wet-v-bg"),
                         layout: &self.wet_bgl,
-                        entries: &[
+                        entries: &stroke_pages::with_extra_page_views(vec![
                             wgpu::BindGroupEntry {
                                 binding: 0,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -3872,7 +3873,7 @@ impl GpuBrushEngine {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: wgpu::BindingResource::TextureView(src_pool_view),
+                                resource: wgpu::BindingResource::TextureView(src_pool_views[0]),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
@@ -3884,7 +3885,7 @@ impl GpuBrushEngine {
                                     &self.post_scratch_view,
                                 ),
                             },
-                        ],
+                        ], 1, 16, &src_pool_views),
                     });
                     self.cached_wet_v_bg = Some((v_key, bg));
                 }
@@ -3928,16 +3929,7 @@ impl GpuBrushEngine {
                                 },
                                 aspect: wgpu::TextureAspect::All,
                             },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &self.resolved_pool.texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d {
-                                    x: 0,
-                                    y: 0,
-                                    z: dst_slot,
-                                },
-                                aspect: wgpu::TextureAspect::All,
-                            },
+                            self.resolved_pool.copy_slot(dst_slot),
                             wgpu::Extent3d {
                                 width: TILE_SIZE as u32,
                                 height: TILE_SIZE as u32,
@@ -4209,10 +4201,10 @@ impl GpuBrushEngine {
             .map(|s| s.atlas_view())
             .unwrap_or(&self.commit_dummy_sel_view);
 
-        let stroke_view = if self.use_resolved_output {
-            &self.resolved_pool.array_view
+        let stroke_views = if self.use_resolved_output {
+            self.resolved_pool.page_views(&self.pool_dummy_page_view)
         } else {
-            &self.primary_pool.array_view
+            self.primary_pool.page_views(&self.pool_dummy_page_view)
         };
 
         let tile_bytes = TILE_SIZE * TILE_SIZE * 4;
@@ -4401,7 +4393,7 @@ impl GpuBrushEngine {
             let commit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ink-tile-commit-bg"),
                 layout: &self.commit_bgl,
-                entries: &[
+                entries: &stroke_pages::with_extra_page_views(vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -4416,7 +4408,7 @@ impl GpuBrushEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(stroke_view),
+                        resource: wgpu::BindingResource::TextureView(stroke_views[0]),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -4426,7 +4418,7 @@ impl GpuBrushEngine {
                         binding: 5,
                         resource: self.commit_rgba8_storage_buf.as_entire_binding(),
                     },
-                ],
+                ], 2, 16, &stroke_views),
             });
 
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4592,20 +4584,21 @@ impl GpuBrushEngine {
         shrunk
     }
 
-    /// Releases oversized idle Stamp/Ribbon stroke pools when switching to a NaturalPaint/ColorMixing
+    /// Releases every Stamp/Ribbon stroke pool page when switching to a NaturalPaint/ColorMixing
     /// brush so peak VRAM never stacks both pool sets simultaneously.
-    pub fn release_inactive_stamp_pools(&mut self, device: &wgpu::Device) -> bool {
+    pub fn release_inactive_stamp_pools(&mut self, _device: &wgpu::Device) -> bool {
         if self.active {
             return false;
         }
+        self.release_stroke_pool_pages(0)
+    }
+
+    /// Drops stroke pool pages past the first `keep_primary_pages` of the primary pool (and all
+    /// pages of the auxiliary pools), invalidating the bind groups that referenced them.
+    fn release_stroke_pool_pages(&mut self, keep_primary_pages: usize) -> bool {
         let mut shrunk = false;
-        let mut shrunk_sparse = false;
-        if self.primary_pool.capacity > 16 {
-            shrunk_sparse |= self.primary_pool.shrink_if_oversized(device, 16);
-        }
-        if self.secondary_pool.capacity > 4 {
-            shrunk_sparse |= self.secondary_pool.shrink_if_oversized(device, 4);
-        }
+        let mut shrunk_sparse = self.primary_pool.release_pages(keep_primary_pages);
+        shrunk_sparse |= self.secondary_pool.release_pages(0);
         if shrunk_sparse {
             self.cached_dab_compute_bgs = [None, None];
             self.cached_post_bg = None;
@@ -4613,54 +4606,55 @@ impl GpuBrushEngine {
             self.cached_wet_v_bg = None;
             shrunk = true;
         }
-        if self.mid_pool.capacity > 4 && self.mid_pool.shrink_if_oversized(device, 4) {
+        if self.mid_pool.release_pages(0) {
             self.cached_wet_h_bg = None;
             self.cached_wet_v_bg = None;
             shrunk = true;
         }
-        if self.resolved_pool.capacity > 4 {
-            shrunk |= self.resolved_pool.shrink_if_oversized(device, 4);
-        }
+        shrunk |= self.resolved_pool.release_pages(0);
         shrunk
     }
 
-    /// Shrinks oversized idle sparse stroke pools and commit staging buffers back to baseline
-    /// capacities so large strokes never permanently leak multi-hundred-MB VRAM allocations.
+    #[cfg(test)]
+    pub(crate) fn age_stroke_pools_for_test(&mut self, by: std::time::Duration) {
+        for pool in [
+            &mut self.primary_pool,
+            &mut self.secondary_pool,
+            &mut self.mid_pool,
+            &mut self.resolved_pool,
+        ] {
+            if let Some(t) = pool.last_used.checked_sub(by) {
+                pool.last_used = t;
+            }
+        }
+    }
+
+    /// True once the stamp/ribbon stroke pools have sat unused for [`STROKE_POOL_IDLE_TTL`].
+    fn stroke_pools_idle_expired(&self) -> bool {
+        self.primary_pool.idle_for() >= STROKE_POOL_IDLE_TTL
+            && self.secondary_pool.idle_for() >= STROKE_POOL_IDLE_TTL
+            && self.mid_pool.idle_for() >= STROKE_POOL_IDLE_TTL
+            && self.resolved_pool.idle_for() >= STROKE_POOL_IDLE_TTL
+    }
+
+    /// Hands stroke working memory back to the driver.
+    ///
+    /// - `force_baseline` (deep idle, flush, document close): every stroke pool page and the
+    ///   commit/dab buffers go back to their baseline at once.
+    /// - otherwise (pen lift, idle tick): nothing happens until the pools have been idle for
+    ///   [`STROKE_POOL_IDLE_TTL`], so back-to-back strokes reuse the pages they already grew
+    ///   instead of reallocating them on every pen lift. After the TTL only the first 32-slot
+    ///   primary page stays allocated.
     ///
     /// Safe no-op while a stroke is actively in progress (`self.active || self.natural_paint.is_active()`).
     pub fn shrink_pools_if_oversized(&mut self, device: &wgpu::Device, force_baseline: bool) -> bool {
         if self.active || self.natural_paint.is_active() {
             return false;
         }
-        let mut shrunk = false;
-        let prim_thresh = if force_baseline { 16 } else { 48 };
-        let aux_thresh = if force_baseline { 4 } else { 16 };
-        let prim_target = if force_baseline { 16 } else { 32 };
-        let aux_target = if force_baseline { 4 } else { 8 };
-        let mut shrunk_sparse = false;
-        if self.primary_pool.capacity > prim_thresh {
-            shrunk_sparse |= self.primary_pool.shrink_if_oversized(device, prim_target);
+        if !force_baseline && !self.stroke_pools_idle_expired() {
+            return false;
         }
-        if self.secondary_pool.capacity > aux_thresh {
-            shrunk_sparse |= self.secondary_pool.shrink_if_oversized(device, aux_target);
-        }
-        if shrunk_sparse {
-            self.cached_dab_compute_bgs = [None, None];
-            self.cached_post_bg = None;
-            self.cached_wet_h_bg = None;
-            self.cached_wet_v_bg = None;
-            shrunk = true;
-        }
-        if self.mid_pool.capacity > aux_thresh {
-            if self.mid_pool.shrink_if_oversized(device, aux_target) {
-                self.cached_wet_h_bg = None;
-                self.cached_wet_v_bg = None;
-                shrunk = true;
-            }
-        }
-        if self.resolved_pool.capacity > aux_thresh {
-            shrunk |= self.resolved_pool.shrink_if_oversized(device, aux_target);
-        }
+        let mut shrunk = self.release_stroke_pool_pages(if force_baseline { 0 } else { 1 });
 
         let commit_thresh = if force_baseline { 16 } else { 48 };
         if self.commit_buf_tile_cap > commit_thresh {

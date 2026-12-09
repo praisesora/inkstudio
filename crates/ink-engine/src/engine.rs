@@ -5730,6 +5730,12 @@ impl EngineThreadState {
         // evicting warm document tiles. Tier 2 (20 s deep idle): ALSO compact an oversized
         // GpuTilePool (> 128 MiB) back to baseline so idle UMA/RAM footprint stays minimal.
         if self.total_frames > 0 && !self.is_any_stroke_active() && !self.navigator.is_active() {
+            // Stroke pool pages survive pen lifts (the next stroke reuses them) and go back to
+            // the driver once nobody has drawn for `STROKE_POOL_IDLE_TTL`.
+            if self.renderer.release_idle_stroke_pools() {
+                *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+                self.needs_idle_gpu_poll = true;
+            }
             if !self.deep_idle_trimmed_since_last_present
                 && idle_elapsed_ms >= IDLE_VRAM_TRIM_HYSTERESIS_MS
             {

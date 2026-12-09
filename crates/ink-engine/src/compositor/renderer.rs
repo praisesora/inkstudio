@@ -24,10 +24,11 @@ use super::shaders::{
     build_layer_tile_shader_wgsl, build_live_stroke_merge_wgsl, FRAME_POLY_SHADER_WGSL,
     IMPASTO_HEIGHT_PROJECT_WGSL, IMPASTO_LIGHTING_WGSL, LAYER_STYLES_COMPOSITE_WGSL,
     LIVE_DAB_VIEWPORT_WGSL, SEPARABLE_ALPHA_BLUR_WGSL, SPARSE_MASK_PROJECT_WGSL,
-    SPARSE_STROKE_PROJECT_WGSL, STROKE_SDF_HORIZ_WGSL, STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
+    sparse_stroke_project_wgsl, STROKE_SDF_HORIZ_WGSL, STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
 };
 use super::stack_cache::{
-    calculate_visible_doc_bounds, doc_bounds_to_scissor, hash_camera_and_viewport,
+    calculate_doc_bounds_of_css_rect, calculate_visible_doc_bounds, doc_bounds_to_scissor,
+    hash_camera_and_viewport,
     hash_compositing_unit, select_lod_for_zoom, tile_intersects_viewport, DocBounds, Fnv1a64,
     LayerStackCacheTracker, ScissorRect, StackCacheStats,
 };
@@ -1013,15 +1014,18 @@ impl CompositorPipelines {
         });
         let sparse_stroke_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-sparse-stroke-bgl"),
-            entries: &[
-                dyn_uniform_entry(
-                    0,
-                    wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    std::mem::size_of::<LiveDabUniforms>(),
-                ),
-                tex_array_entry(1, true),
-                sampler_entry(2),
-            ],
+            entries: &crate::brush::stroke_pages::with_extra_page_layouts(
+                vec![
+                    dyn_uniform_entry(
+                        0,
+                        wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        std::mem::size_of::<LiveDabUniforms>(),
+                    ),
+                    tex_array_entry(1, true),
+                    sampler_entry(2),
+                ],
+                &[(1, 16)],
+            ),
         });
         let sparse_mask_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-sparse-mask-bgl"),
@@ -1740,7 +1744,7 @@ impl CompositorPipelines {
         self.sparse_stroke_project.get_or_init(|| {
             let sparse_stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-sparse-stroke-shader"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SPARSE_STROKE_PROJECT_WGSL)),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(sparse_stroke_project_wgsl())),
             });
             let sparse_stroke_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ink-comp-sparse-stroke-pl"),
@@ -4033,7 +4037,7 @@ impl WgpuCompositor {
 
                         // Project ONLY visible touched sparse GPU stroke tiles into LiveStroke surface
                         let use_nearest_stroke = layer_uses_nearest(active_layer, &view);
-                        let (stroke_atlas_id, stroke_atlas_view, stroke_tile_map) =
+                        let (stroke_atlas_id, stroke_atlas_views, stroke_tile_map) =
                             overlay.brush_engine.active_stroke_atlas_with_id();
                         project_sparse_stroke_tiles_into_surface(
                             device,
@@ -4044,7 +4048,7 @@ impl WgpuCompositor {
                             Some(&mut self.bg_cache),
                             encoder,
                             stroke_atlas_id,
-                            stroke_atlas_view,
+                            &stroke_atlas_views,
                             stroke_tile_map,
                             is_direct_replace,
                             use_nearest_stroke,
@@ -9682,6 +9686,39 @@ fn gpu_dabs_dirty_scissor(
     )
 }
 
+/// Inclusive tile range `(min_tx, min_ty, max_tx, max_ty)` of stroke tiles that can produce
+/// fragments inside `scissor`: the scissor mapped back to document space (2 px margin for
+/// rounding), intersected with the camera frustum (±1 tile, as before).
+fn sparse_stroke_cull_tile_range(view: &FrameRenderView, scissor: ScissorRect) -> (i32, i32, i32, i32) {
+    let ts = TILE_SIZE as i32;
+    let f_min_tx = view.frustum.min_x.div_euclid(ts) - 1;
+    let f_min_ty = view.frustum.min_y.div_euclid(ts) - 1;
+    let f_max_tx = view.frustum.max_x.div_euclid(ts) + 1;
+    let f_max_ty = view.frustum.max_y.div_euclid(ts) + 1;
+    let dpr = view.dpr.max(0.05);
+    let sb = calculate_doc_bounds_of_css_rect(
+        [
+            scissor.x as f32 / dpr,
+            scissor.y as f32 / dpr,
+            (scissor.x + scissor.width) as f32 / dpr,
+            (scissor.y + scissor.height) as f32 / dpr,
+        ],
+        &view.camera,
+        view.dimensions.width,
+        view.dimensions.height,
+    );
+    let s_min_tx = (sb.min_x - 2).div_euclid(ts);
+    let s_min_ty = (sb.min_y - 2).div_euclid(ts);
+    let s_max_tx = (sb.max_x + 2).div_euclid(ts);
+    let s_max_ty = (sb.max_y + 2).div_euclid(ts);
+    (
+        f_min_tx.max(s_min_tx),
+        f_min_ty.max(s_min_ty),
+        f_max_tx.min(s_max_tx),
+        f_max_ty.min(s_max_ty),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_sparse_stroke_tiles_into_surface(
     device: &wgpu::Device,
@@ -9692,7 +9729,7 @@ fn project_sparse_stroke_tiles_into_surface(
     bg_cache: Option<&mut ViewportBindGroupCache>,
     encoder: &mut wgpu::CommandEncoder,
     stroke_atlas_id: (u8, u64),
-    stroke_atlas_view: &wgpu::TextureView,
+    stroke_atlas_views: &[&wgpu::TextureView; crate::brush::stroke_pages::STROKE_POOL_PAGES],
     tile_slots: &HashMap<TileCoord, u32>,
     premultiply_straight: bool,
     use_nearest: bool,
@@ -9702,10 +9739,11 @@ fn project_sparse_stroke_tiles_into_surface(
     if tile_slots.is_empty() || scissor.is_empty() {
         return;
     }
-    let min_tx = view.frustum.min_x.div_euclid(TILE_SIZE as i32) - 1;
-    let min_ty = view.frustum.min_y.div_euclid(TILE_SIZE as i32) - 1;
-    let max_tx = view.frustum.max_x.div_euclid(TILE_SIZE as i32) + 1;
-    let max_ty = view.frustum.max_y.div_euclid(TILE_SIZE as i32) + 1;
+    // Only tiles whose quad can reach the scissored (dirty) part of the viewport are drawn: a
+    // 1000 px brush on a 20K canvas touches hundreds of stroke tiles, but each frame only
+    // updates the few around the newest dabs.
+    let (min_tx, min_ty, max_tx, max_ty) =
+        sparse_stroke_cull_tile_range(view, scissor);
     let max_doc_tx = (view.dimensions.width.max(1) as i32 - 1).div_euclid(TILE_SIZE as i32);
     let max_doc_ty = (view.dimensions.height.max(1) as i32 - 1).div_euclid(TILE_SIZE as i32);
 
@@ -9781,24 +9819,29 @@ fn project_sparse_stroke_tiles_into_surface(
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ink-comp-sparse-stroke-bg"),
             layout: &pipelines.sparse_stroke_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &arenas.uniform_buf,
-                        offset: 0,
-                        size: NonZeroU64::new(std::mem::size_of::<LiveDabUniforms>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(stroke_atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
+            entries: &crate::brush::stroke_pages::with_extra_page_views(
+                vec![
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &arenas.uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(std::mem::size_of::<LiveDabUniforms>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(stroke_atlas_views[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+                1,
+                16,
+                stroke_atlas_views,
+            ),
         })
     };
 

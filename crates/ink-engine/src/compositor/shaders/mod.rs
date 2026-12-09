@@ -24,8 +24,8 @@ pub use layer_styles::{
 };
 pub use layer_tile::{build_layer_tile_normal_shader_wgsl, build_layer_tile_shader_wgsl};
 pub use live_dab::{
-    build_live_stroke_merge_wgsl, LIVE_DAB_VIEWPORT_WGSL, SPARSE_MASK_PROJECT_WGSL,
-    SPARSE_STROKE_PROJECT_WGSL,
+    build_live_stroke_merge_wgsl, sparse_stroke_project_wgsl, LIVE_DAB_VIEWPORT_WGSL,
+    SPARSE_MASK_PROJECT_WGSL, SPARSE_STROKE_PROJECT_WGSL,
 };
 pub use screentone::SCREENTONE_WGSL;
 pub use viewport_present::VIEWPORT_PRESENT_WGSL;

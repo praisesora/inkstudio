@@ -1598,6 +1598,7 @@ fn cs_color_mix_pickup(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }
 
 fn build_color_mix_stamp_wgsl() -> String {
+    let dual_pool_pages = crate::brush::stroke_pages::paged_pool_wgsl("dual_pool", 0, 9, 32);
     format!(
         r#"
 {PIGMENT_WGSL}
@@ -1648,7 +1649,7 @@ struct ColorMixTileBatch {{
 @group(0) @binding(6) var<storage, read> tip_cells: array<SpatialTipCell>;
 @group(0) @binding(7) var dst_color: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var sel_mask_atlas: texture_2d_array<f32>;
-@group(0) @binding(9) var dual_pool: texture_2d_array<f32>;
+{dual_pool_pages}
 @group(0) @binding(10) var cov_pool: texture_2d_array<f32>;
 @group(0) @binding(11) var dst_cov: texture_storage_2d<rgba16float, write>;
 
@@ -1901,7 +1902,7 @@ fn cs_color_mix_stamp(
 
             // Dual Brush secondary mask modulation (all 12 CSP DualBrushCompositeModes)
             if (u.dual_info.x != 0) {{
-                let s_a = select(0.0, textureLoad(dual_pool, lp, u.dual_info.y, 0).a, u.dual_info.y >= 0);
+                let s_a = select(0.0, dual_pool_load(lp, u.dual_info.y).a, u.dual_info.y >= 0);
                 mask_a = combine_dual_alpha(mask_a, s_a, u32(max(0, u.dual_info.z)));
             }}
 
@@ -2627,7 +2628,7 @@ impl GpuNaturalPaintEngine {
 
         let cmix_stamp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-cmix-stamp-bgl"),
-            entries: &[
+            entries: &crate::brush::stroke_pages::with_extra_page_layouts(vec![
                 dyn_uniform_compute_entry(0, CMIX_STAMP_BATCH_BYTES as usize),
                 tex_array_compute_entry(1),
                 tex_array_filterable_compute_entry(2),
@@ -2640,7 +2641,7 @@ impl GpuNaturalPaintEngine {
                 tex_array_compute_entry(9),
                 tex_array_compute_entry(10),
                 storage_tex_compute_entry(11, wgpu::TextureFormat::Rgba16Float),
-            ],
+            ], &[(9, 32)]),
         });
         let cmix_stamp_uniform_cap = 32usize;
         let cmix_stamp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -4213,7 +4214,7 @@ impl GpuNaturalPaintEngine {
         scratch: Option<&dyn ScratchBackend>,
         selection: Option<&crate::selection::GpuSelectionOverlay>,
         dual_secondary: Option<(
-            &wgpu::TextureView,
+            [&wgpu::TextureView; crate::brush::stroke_pages::STROKE_POOL_PAGES],
             u64,
             &HashMap<TileCoord, u32>,
             DualBrushCompositeMode,
@@ -4915,10 +4916,13 @@ impl GpuNaturalPaintEngine {
             .unwrap_or(true);
         if rebuild_stamp {
             let cov_view = self.pools.cmix_cov_array_view();
+            let dual_views = dual_view_opt.unwrap_or(
+                [&self.pools.dummy_rgba16f_array_view; crate::brush::stroke_pages::STROKE_POOL_PAGES],
+            );
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ink-np-cmix-stamp-bg"),
                 layout: &self.cmix_stamp_bgl,
-                entries: &[
+                entries: &crate::brush::stroke_pages::with_extra_page_views(vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -4961,9 +4965,7 @@ impl GpuNaturalPaintEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 9,
-                        resource: wgpu::BindingResource::TextureView(
-                            dual_view_opt.unwrap_or(&self.pools.dummy_rgba16f_array_view),
-                        ),
+                        resource: wgpu::BindingResource::TextureView(dual_views[0]),
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
@@ -4975,7 +4977,7 @@ impl GpuNaturalPaintEngine {
                             &self.pools.cmix_cov_scratch_view,
                         ),
                     },
-                ],
+                ], 9, 32, &dual_views),
             });
             self.cached_cmix_stamp_bg = Some((stamp_key, bg));
             self.cmix_bind_group_rebuilds += 1;

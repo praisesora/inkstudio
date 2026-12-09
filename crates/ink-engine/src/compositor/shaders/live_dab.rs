@@ -224,6 +224,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// Instanced projector drawing active `256×256` `Rgba16Float` (premultiplied or straight) sparse GPU
 /// stroke tiles into the viewport `live_stroke_surface` with exact camera transform, cross-tile
 /// neighbor filtering, nearest parity (`zoom >= 4.0` / Mono / Tone), and 2×2 SSAA at `zoom < 0.5`.
+///
+/// The stroke pool is paged: `//__STROKE_ATLAS_PAGES__` is replaced with the page bindings
+/// (page 0 at binding 1, pages 1.. at 16..) and `stroke_atlas_load` by
+/// [`sparse_stroke_project_wgsl`].
 pub const SPARSE_STROKE_PROJECT_WGSL: &str = r#"
 struct SparseStrokeProjectUniforms {
     viewport_size_phys: vec2<f32>,
@@ -238,7 +242,7 @@ struct SparseStrokeProjectUniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: SparseStrokeProjectUniforms;
-@group(0) @binding(1) var stroke_atlas: texture_2d_array<f32>;
+//__STROKE_ATLAS_PAGES__
 @group(0) @binding(2) var stroke_sampler: sampler;
 
 struct SparseTileInst {
@@ -338,50 +342,19 @@ fn load_stroke_texel_premul(
     if (enc == -1) {
         return vec4<f32>(0.0);
     }
-    var c: vec4<f32>;
-    if (enc < -1) {
-        c = textureLoad(
-            stroke_atlas,
-            clamp(vec2<i32>(lx, ly), vec2<i32>(0), vec2<i32>(255)),
-            slot_c,
-            0,
-        );
-    } else {
-        c = textureLoad(
-            stroke_atlas,
-            clamp(vec2<i32>(px, py), vec2<i32>(0), vec2<i32>(255)),
-            enc,
-            0,
-        );
-    }
+    // `-2`: clamp to this tile's own edge texel.
+    let clamp_self = enc < -1;
+    let slot = select(enc, slot_c, clamp_self);
+    let xy = select(vec2<i32>(px, py), vec2<i32>(lx, ly), clamp_self);
+    // The ONLY paged-pool fetch site of the fragment stage: every texel goes through here from
+    // inside the (dynamic) tap loop below, so the page `switch` is emitted once instead of once
+    // per unrolled bilinear tap (which made FXC spend seconds compiling this pipeline).
+    let c = stroke_atlas_load(clamp(xy, vec2<i32>(0), vec2<i32>(255)), slot);
     if (premul_straight) {
         let a = clamp(c.a, 0.0, 1.0);
         return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
     }
     return c;
-}
-
-fn sample_stroke_bilinear_premul(
-    uv: vec2<f32>,
-    slot_c: i32,
-    card: vec4<i32>,
-    diag: vec4<i32>,
-    premul_straight: bool,
-) -> vec4<f32> {
-    let p = uv * 256.0 - vec2<f32>(0.5);
-    let p_floor = floor(p);
-    let i0 = vec2<i32>(p_floor);
-    let i1 = i0 + vec2<i32>(1, 1);
-    let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
-
-    let p00 = load_stroke_texel_premul(i0.x, i0.y, slot_c, card, diag, premul_straight);
-    let p10 = load_stroke_texel_premul(i1.x, i0.y, slot_c, card, diag, premul_straight);
-    let p01 = load_stroke_texel_premul(i0.x, i1.y, slot_c, card, diag, premul_straight);
-    let p11 = load_stroke_texel_premul(i1.x, i1.y, slot_c, card, diag, premul_straight);
-
-    let top = mix(p00, p10, f.x);
-    let bot = mix(p01, p11, f.x);
-    return mix(top, bot, f.y);
 }
 
 @fragment
@@ -406,45 +379,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var px: vec4<f32>;
     if (use_nearest) {
         let coord = clamp(vec2<i32>(floor(in.uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
-        let c = textureLoad(stroke_atlas, coord, in.slot_i, 0);
-        if (premul_straight) {
-            let a = clamp(c.a, 0.0, 1.0);
-            px = vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
-        } else {
-            px = c;
-        }
+        px = load_stroke_texel_premul(
+            coord.x,
+            coord.y,
+            in.slot_i,
+            in.neighbors_cardinal,
+            in.neighbors_diag,
+            premul_straight,
+        );
     } else {
-        // 2x2 / 4x4 subpixel supersampling when zoomed out (stroke_atlas is always LOD 0!)
-        // matches committed `layer_tile.rs` LOD filtering so pen-up never pops or shimmers!
+        // n×n subpixel supersampling of a cross-tile bilinear filter: 4×4 when zoomed far out,
+        // 2×2 when minifying (stroke_atlas is always LOD 0!), 1×1 otherwise — matches committed
+        // `layer_tile.rs` LOD filtering so pen-up never pops or shimmers! Sample `s` sits at
+        // `(s - (n - 1) / 2) / n` texels-per-pixel along each screen axis.
         let texels_per_px = max(length(d_uv_x), length(d_uv_y)) * 256.0;
+        var n = 1;
         if (texels_per_px > 2.2) {
-            var acc = vec4<f32>(0.0);
-            for (var sy: i32 = 0; sy < 4; sy += 1) {
-                let fy = (f32(sy) - 1.5) * 0.25;
-                for (var sx: i32 = 0; sx < 4; sx += 1) {
-                    let fx = (f32(sx) - 1.5) * 0.25;
-                    acc += sample_stroke_bilinear_premul(
-                        in.uv + d_uv_x * fx + d_uv_y * fy,
-                        in.slot_i,
-                        in.neighbors_cardinal,
-                        in.neighbors_diag,
-                        premul_straight,
-                    );
-                }
-            }
-            px = acc * 0.0625;
+            n = 4;
         } else if (texels_per_px > 1.05 || u.zoom < 0.5) {
-            let ox = d_uv_x * 0.25;
-            let oy = d_uv_y * 0.25;
-            px = (
-                sample_stroke_bilinear_premul(in.uv - ox - oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight) +
-                sample_stroke_bilinear_premul(in.uv + ox - oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight) +
-                sample_stroke_bilinear_premul(in.uv - ox + oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight) +
-                sample_stroke_bilinear_premul(in.uv + ox + oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight)
-            ) * 0.25;
-        } else {
-            px = sample_stroke_bilinear_premul(in.uv, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight);
+            n = 2;
         }
+        let half_span = f32(n - 1) * 0.5;
+        let inv_n = 1.0 / f32(n);
+        var acc = vec4<f32>(0.0);
+        let taps = n * n * 4;
+        for (var i = 0; i < taps; i += 1) {
+            let s = i >> 2u;
+            let tap = i & 3;
+            let sx = s % n;
+            let sy = s / n;
+            let fx = (f32(sx) - half_span) * inv_n;
+            let fy = (f32(sy) - half_span) * inv_n;
+            let uv = in.uv + d_uv_x * fx + d_uv_y * fy;
+            let p = uv * 256.0 - vec2<f32>(0.5);
+            let p_floor = floor(p);
+            let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
+            let dx = tap & 1;
+            let dy = tap >> 1u;
+            let w = select(1.0 - f.x, f.x, dx == 1) * select(1.0 - f.y, f.y, dy == 1);
+            let t = vec2<i32>(p_floor) + vec2<i32>(dx, dy);
+            acc += w * load_stroke_texel_premul(
+                t.x,
+                t.y,
+                in.slot_i,
+                in.neighbors_cardinal,
+                in.neighbors_diag,
+                premul_straight,
+            );
+        }
+        px = acc * (inv_n * inv_n);
     }
 
     if (!premul_straight && px.a <= 0.0005) {
@@ -853,5 +836,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     return vec4<f32>(final_color.rgb * final_color.a, final_color.a);
 }}
 "#
+    )
+}
+
+/// [`SPARSE_STROKE_PROJECT_WGSL`] with the paged stroke pool bindings filled in.
+pub fn sparse_stroke_project_wgsl() -> String {
+    SPARSE_STROKE_PROJECT_WGSL.replace(
+        "//__STROKE_ATLAS_PAGES__",
+        &crate::brush::stroke_pages::paged_pool_wgsl("stroke_atlas", 0, 1, 16),
     )
 }

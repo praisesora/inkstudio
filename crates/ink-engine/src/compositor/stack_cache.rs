@@ -191,6 +191,22 @@ pub fn calculate_visible_doc_bounds(
     doc_w: u32,
     doc_h: u32,
 ) -> DocBounds {
+    calculate_doc_bounds_of_css_rect(
+        [0.0, 0.0, viewport_css_w, viewport_css_h],
+        camera,
+        doc_w,
+        doc_h,
+    )
+}
+
+/// Document-space bounding box (clamped to the canvas) of the CSS-pixel viewport rectangle
+/// `[x0, y0, x1, y1]` under the camera's pan/zoom/rotation/flip.
+pub fn calculate_doc_bounds_of_css_rect(
+    css_rect: [f32; 4],
+    camera: &CameraState,
+    doc_w: u32,
+    doc_h: u32,
+) -> DocBounds {
     let rad = (-camera.rotation).to_radians();
     let cos_r = rad.cos();
     let sin_r = rad.sin();
@@ -199,13 +215,9 @@ pub fn calculate_visible_doc_bounds(
     let safe_zoom = camera.zoom.max(0.001);
     let half_w = doc_w as f32 * 0.5;
     let half_h = doc_h as f32 * 0.5;
+    let [x0, y0, x1, y1] = css_rect;
 
-    let corners = [
-        (0.0f32, 0.0f32),
-        (viewport_css_w, 0.0),
-        (viewport_css_w, viewport_css_h),
-        (0.0, viewport_css_h),
-    ];
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
 
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;

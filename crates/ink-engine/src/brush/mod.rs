@@ -9,6 +9,7 @@ pub mod prng;
 pub mod procedural_tips;
 pub mod shaders;
 pub mod sparse_stroke;
+pub mod stroke_pages;
 pub mod tip_cache;
 
 pub use config::{
