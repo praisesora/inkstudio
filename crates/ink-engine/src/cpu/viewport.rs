@@ -231,6 +231,33 @@ impl ViewMapping {
     }
 }
 
+/// Document rect visible in the viewport (rounded out, clamped to the document).
+pub fn visible_doc_rect(params: &CpuViewParams, doc_w: u32, doc_h: u32) -> crate::tiles::RectI32 {
+    let m = ViewMapping::new(&params.camera, doc_w as f32, doc_h as f32, params.dpr);
+    let (w, h) = (params.width_px as f32, params.height_px as f32);
+    let pts = [
+        m.phys_to_doc(-1.0, -1.0),
+        m.phys_to_doc(w, -1.0),
+        m.phys_to_doc(-1.0, h),
+        m.phys_to_doc(w, h),
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let doc = crate::tiles::RectI32::new(0, 0, doc_w, doc_h);
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return doc;
+    }
+    let (ix0, iy0) = (x0.floor() as i32 - 1, y0.floor() as i32 - 1);
+    let (ix1, iy1) = (x1.ceil() as i32 + 1, y1.ceil() as i32 + 1);
+    crate::tiles::RectI32::new(ix0, iy0, (ix1 - ix0).max(0) as u32, (iy1 - iy0).max(0) as u32)
+        .intersect(doc)
+}
+
 /// One contributing entry of the bottom-to-top layer stack.
 struct StackEntry {
     doc_layer_index: usize,

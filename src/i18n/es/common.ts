@@ -291,6 +291,7 @@ export const ES_COMMON: TranslationDictionary = {
   'Copied selection to new layer': 'Selección copiada a una capa nueva',
   'Select a layer to transform': 'Selecciona una capa para transformar',
   'Nothing to transform on selected layer': 'No hay nada que transformar en la capa seleccionada',
+  'Mesh, Puppet and Cage warps need the graphics card (DirectX 12). In CPU Compatibility Mode use Free Transform or Perspective.': 'Las deformaciones de malla, marioneta y caja necesitan la tarjeta gráfica (DirectX 12). En el Modo de compatibilidad CPU usa Transformación libre o Perspectiva.',
 
   // Layers
   'Delete Layers': 'Eliminar capas',

@@ -10,6 +10,7 @@ pub mod backend;
 pub mod present;
 pub mod preview;
 pub mod stroke;
+pub mod transform;
 pub mod viewport;
 
 /// Adapter name reported in diagnostics / `native_engine_get_status` while the CPU backend runs.

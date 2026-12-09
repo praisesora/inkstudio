@@ -1888,6 +1888,7 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Target Layers': 'Capas objetivo',
   'Select an unlocked, visible raster layer to use Liquify': 'Selecciona una capa ráster visible y desbloqueada para usar Licuar',
   'Select one or more unlocked, visible raster layers to use Liquify': 'Selecciona una o más capas ráster visibles y desbloqueadas para usar Licuar',
+  'Liquify needs the graphics card (DirectX 12). It is not available in CPU Compatibility Mode.': 'Licuar necesita la tarjeta gráfica (DirectX 12). No está disponible en el Modo de compatibilidad CPU.',
   'Splatter': 'Salpicadura',
   'Bristle': 'Cerdas',
   'Dots': 'Puntos',

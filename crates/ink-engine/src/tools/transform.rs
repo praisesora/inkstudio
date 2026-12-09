@@ -392,7 +392,7 @@ pub fn solve_homography_from_unit_square(dst: &[Point2D; 4]) -> Option<[f64; 9]>
 }
 
 #[inline]
-fn invert_3x3(m: &[f64; 9]) -> Option<[f64; 9]> {
+pub(crate) fn invert_3x3(m: &[f64; 9]) -> Option<[f64; 9]> {
     let c00 = m[4] * m[8] - m[5] * m[7];
     let c01 = -(m[3] * m[8] - m[5] * m[6]);
     let c02 = m[3] * m[7] - m[4] * m[6];
@@ -899,6 +899,54 @@ fn rasterize_mesh_lanczos3(
     out
 }
 
+/// Editable raster layers a transform acts on: the explicit ids (or the active layer), with
+/// folders expanded to their unlocked raster descendants. Shared by the GPU and CPU paths.
+pub(crate) fn resolve_transform_target_ids(
+    doc: &Document,
+    explicit_layer_ids: Option<&[String]>,
+) -> Result<Vec<LayerId>, String> {
+    let mut target_ids: Vec<LayerId> = Vec::new();
+    let seed_ids: Vec<String> = match explicit_layer_ids {
+        Some(ids) if !ids.is_empty() => ids.to_vec(),
+        _ => doc.active_layer_id.iter().cloned().collect(),
+    };
+    for sid in seed_ids {
+        if let Some(l) = doc.layer(&sid) {
+            if l.meta.layer_type == crate::document::LayerType::Folder
+                || l.meta.layer_type == crate::document::LayerType::FrameFolder
+            {
+                // Collect all editable descendant raster layers
+                let mut stack = vec![sid.clone()];
+                while let Some(pid) = stack.pop() {
+                    for child in &doc.layers {
+                        if child.meta.parent_id.as_deref() == Some(pid.as_str()) {
+                            if child.meta.layer_type.has_tiles()
+                                && !child.meta.locked
+                                && !target_ids.contains(&child.meta.id)
+                            {
+                                target_ids.push(child.meta.id.clone());
+                            } else if child.meta.layer_type == crate::document::LayerType::Folder
+                                || child.meta.layer_type == crate::document::LayerType::FrameFolder
+                            {
+                                stack.push(child.meta.id.clone());
+                            }
+                        }
+                    }
+                }
+            } else if l.meta.layer_type.has_tiles()
+                && !l.meta.locked
+                && !target_ids.contains(&l.meta.id)
+            {
+                target_ids.push(l.meta.id.clone());
+            }
+        }
+    }
+    if target_ids.is_empty() {
+        return Err("No editable raster layer available to transform".to_string());
+    }
+    Ok(target_ids)
+}
+
 // ============================================================================
 // Active Transform Session & GPU Preview Engine
 // ============================================================================
@@ -1299,46 +1347,7 @@ impl GpuTransformEngine {
         explicit_layer_ids: Option<&[String]>,
         scratch: Option<&dyn ScratchBackend>,
     ) -> Result<TransformSessionSnapshot, String> {
-        // Resolve target editable raster layer IDs (expands folders automatically!)
-        let mut target_ids: Vec<LayerId> = Vec::new();
-        let seed_ids: Vec<String> = match explicit_layer_ids {
-            Some(ids) if !ids.is_empty() => ids.to_vec(),
-            _ => doc.active_layer_id.iter().cloned().collect(),
-        };
-        for sid in seed_ids {
-            if let Some(l) = doc.layer(&sid) {
-                if l.meta.layer_type == crate::document::LayerType::Folder
-                    || l.meta.layer_type == crate::document::LayerType::FrameFolder
-                {
-                    // Collect all editable descendant raster layers
-                    let mut stack = vec![sid.clone()];
-                    while let Some(pid) = stack.pop() {
-                        for child in &doc.layers {
-                            if child.meta.parent_id.as_deref() == Some(pid.as_str()) {
-                                if child.meta.layer_type.has_tiles()
-                                    && !child.meta.locked
-                                    && !target_ids.contains(&child.meta.id)
-                                {
-                                    target_ids.push(child.meta.id.clone());
-                                } else if child.meta.layer_type == crate::document::LayerType::Folder
-                                    || child.meta.layer_type == crate::document::LayerType::FrameFolder
-                                {
-                                    stack.push(child.meta.id.clone());
-                                }
-                            }
-                        }
-                    }
-                } else if l.meta.layer_type.has_tiles()
-                    && !l.meta.locked
-                    && !target_ids.contains(&l.meta.id)
-                {
-                    target_ids.push(l.meta.id.clone());
-                }
-            }
-        }
-        if target_ids.is_empty() {
-            return Err("No editable raster layer available to transform".to_string());
-        }
+        let target_ids = resolve_transform_target_ids(doc, explicit_layer_ids)?;
 
         let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
         let active_sel = doc.selection.as_ref().filter(|s| !s.is_empty()).cloned();

@@ -31,6 +31,7 @@ import {
   nativeLiquifyCancel,
   nativeLiquifyCommit,
   nativeLiquifyStepGpu,
+  isCpuCompatibilityModeError,
   nativePaintUnfilledDoc,
   nativePickColor,
   nativeShapeCommit,
@@ -357,6 +358,8 @@ export function useShapeAndFillTools({
   );
   const liquifyRafIdRef = useRef<number | null>(null);
   const liquifyChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  /** Set when the engine refused Liquify (CPU compatibility mode): drop this gesture's steps. */
+  const liquifyBlockedRef = useRef<boolean>(false);
 
   const pushLiveShapePreview = useCallback(
     (preview: ShapeDragPreview) => {
@@ -800,21 +803,23 @@ export function useShapeAndFillTools({
     (step: { from: { x: number; y: number }; to: { x: number; y: number }; pressure: number }) => {
       const ls = useToolStore.getState().liquifySettings;
       return (liquifyChainRef.current = liquifyChainRef.current.then(() =>
-        nativeLiquifyStepGpu({
-          fromX: step.from.x,
-          fromY: step.from.y,
-          toX: step.to.x,
-          toY: step.to.y,
-          pressure: Math.max(0.05, Math.min(1, step.pressure || 1.0)),
-          settings: {
-            mode: ls.mode,
-            size: ls.size,
-            strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
-            hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
-            usePressure: Boolean(ls.usePressure),
-            multiLayer: resolveLiquifyTarget(ls) !== 'current',
-          },
-        })
+        liquifyBlockedRef.current
+          ? null
+          : nativeLiquifyStepGpu({
+              fromX: step.from.x,
+              fromY: step.from.y,
+              toX: step.to.x,
+              toY: step.to.y,
+              pressure: Math.max(0.05, Math.min(1, step.pressure || 1.0)),
+              settings: {
+                mode: ls.mode,
+                size: ls.size,
+                strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
+                hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
+                usePressure: Boolean(ls.usePressure),
+                multiLayer: resolveLiquifyTarget(ls) !== 'current',
+              },
+            })
       ).catch((err) => console.warn('[Liquify] nativeLiquifyStepGpu failed:', err)));
     },
     []
@@ -994,9 +999,21 @@ export function useShapeAndFillTools({
           // Ignore
         }
 
+        liquifyBlockedRef.current = false;
         liquifyChainRef.current = liquifyChainRef.current
           .then(() => nativeLiquifyBegin(isMulti, targetIds))
-          .catch(() => {});
+          .catch((err) => {
+            if (!isCpuCompatibilityModeError(err)) return;
+            // The canvas runs on the CPU renderer: say so instead of silently doing nothing.
+            liquifyBlockedRef.current = true;
+            isLiquifyingRef.current = false;
+            liquifyPendingStepRef.current = null;
+            if (liquifyRafIdRef.current) {
+              cancelAnimationFrame(liquifyRafIdRef.current);
+              liquifyRafIdRef.current = null;
+            }
+            showToast?.(t('Liquify needs the graphics card (DirectX 12). It is not available in CPU Compatibility Mode.'));
+          });
 
         const mode = liquifySettings.mode;
         if (

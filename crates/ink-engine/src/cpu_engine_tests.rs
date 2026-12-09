@@ -181,6 +181,57 @@ fn cpu_engine_paints_round_brush_and_undoes() {
     handle.shutdown();
 }
 
+/// Free Transform in CPU mode through the real engine thread and its command channel
+/// (what the UI does with `INK_ENGINE_BACKEND=cpu`): begin → update → commit → undo; Liquify
+/// answers with the CPU-mode message the UI turns into a notice.
+#[test]
+fn cpu_engine_free_transform_moves_stroke_and_undoes() {
+    use crate::tools::{TransformMode, TransformUpdatePayload};
+    let (handle, mut producers) = spawn_cpu_engine(512, 512);
+    for _ in handle.events().try_iter() {}
+    push_samples(&mut producers, &horizontal_stroke(200.0, true));
+    assert!(wait_for_commit(&handle, Duration::from_secs(5)), "stroke must commit");
+    assert!(active_pixel(&handle, 140, 200)[3] > 240);
+
+    let snap = handle
+        .transform_begin(TransformMode::Affine, None)
+        .expect("Free Transform must start in CPU mode");
+    assert!(snap.source_bounds.width > 100 && snap.source_bounds.height >= 20);
+    let mut affine = snap.affine;
+    affine.y += 100.0;
+    handle
+        .transform_update(TransformUpdatePayload {
+            mode: TransformMode::Affine,
+            affine: Some(affine),
+            corners: None,
+            mesh: None,
+            puppet_pins: None,
+            cage: None,
+        })
+        .expect("update");
+    // Dragging already shows the result in view (baked within the update's budget).
+    assert!(active_pixel(&handle, 140, 300)[3] > 240, "moved ink is visible while dragging");
+    let res = handle.transform_commit().expect("commit");
+    assert!(res.modified);
+    let moved = active_pixel(&handle, 140, 300);
+    assert!(moved[3] > 240 && moved[0] > 220 && moved[1] < 60, "red ink moved down: {moved:?}");
+    assert_eq!(active_pixel(&handle, 140, 200)[3], 0, "old place is empty");
+
+    {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        mgr.active_document_mut().unwrap().undo();
+    }
+    assert!(active_pixel(&handle, 140, 200)[3] > 240, "undo puts the ink back");
+    assert_eq!(active_pixel(&handle, 140, 300)[3], 0);
+
+    let err = handle.liquify_begin(false, None).unwrap_err();
+    assert!(err.contains("CPU compatibility mode"), "{err}");
+    let err = handle.transform_begin(TransformMode::Mesh, None).unwrap_err();
+    assert!(err.contains("CPU compatibility mode"), "{err}");
+    handle.shutdown();
+}
+
 #[test]
 fn cpu_engine_cancelled_stroke_restores_original_tiles() {
     let (handle, mut producers) = spawn_cpu_engine(512, 512);

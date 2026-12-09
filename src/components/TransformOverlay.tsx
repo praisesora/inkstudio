@@ -21,6 +21,8 @@ import {
   GripVertical,
 } from 'lucide-react';
 import {
+  dispatchActionToast,
+  isCpuCompatibilityModeError,
   nativeTransformSwitchMode,
   nativeTransformUpdate,
   type NativeTransformUpdatePayload,
@@ -483,9 +485,16 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
             nativeTransformSnapshotToSession(snap, prev.layerId, Boolean(prev.isSelection))
           );
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (isCpuCompatibilityModeError(err)) {
+            dispatchActionToast(
+              t('Mesh, Puppet and Cage warps need the graphics card (DirectX 12). In CPU Compatibility Mode use Free Transform or Perspective.'),
+              'tool'
+            );
+          }
+        });
     },
-    [session.mode, onUpdateSession]
+    [session.mode, onUpdateSession, t]
   );
 
   const handleFlip = useCallback(

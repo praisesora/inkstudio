@@ -43,6 +43,7 @@ import {
   nativeSelectionMoveToNewLayer,
   nativeSelectionPaste,
   nativeTransformBegin,
+  isCpuCompatibilityModeError,
   nativeTransformCancel,
   nativeTransformCommit,
   nativeTransformUpdate,
@@ -617,7 +618,11 @@ export function useSelectionTools({
         })
         .catch((err) => {
           console.warn('[NativeTransform] begin failed:', err);
-          showToast(t('Nothing to transform on selected layer'));
+          showToast(
+            isCpuCompatibilityModeError(err)
+              ? t('Mesh, Puppet and Cage warps need the graphics card (DirectX 12). In CPU Compatibility Mode use Free Transform or Perspective.')
+              : t('Nothing to transform on selected layer')
+          );
         });
     },
     [activeLayer, activeLayerId, selectedLayerIds, selection, flushPendingHistoryTasks, showToast]

@@ -9,11 +9,17 @@ use super::*;
 use crate::cpu::backend::{CpuBackend, CursorOverlay};
 use crate::cpu::present::PresentResult;
 use crate::cpu::stroke::{CpuStroke, CpuStrokeTarget};
-use crate::cpu::viewport::{CpuViewParams, SampleQuality};
+use crate::cpu::transform::CpuTransformSession;
+use crate::cpu::viewport::{visible_doc_rect, CpuViewParams, SampleQuality};
 use crate::cpu::{CPU_ADAPTER_NAME, CPU_BACKEND_LABEL};
 use crate::tiles::allocate_tile_version;
 
 const CPU_COMPOSITION_LABEL: &str = "DirectComposition (CPU compatibility renderer)";
+/// Reply for Liquify in CPU mode; the UI matches "CPU compatibility mode" to show a notice.
+pub(crate) const LIQUIFY_NOT_IN_CPU_MODE: &str =
+    "Liquify needs the GPU renderer; it is not available in CPU compatibility mode";
+/// Per-call time budget for re-baking transformed tiles in view (keeps dragging responsive).
+const TRANSFORM_BAKE_BUDGET: std::time::Duration = std::time::Duration::from_millis(30);
 
 impl EngineThreadState {
     #[inline]
@@ -132,8 +138,6 @@ impl EngineThreadState {
     /// Handles every command that touches the DX12 renderer. Returns the command back when it
     /// is backend-independent and the shared handler in `drain_commands` should run it.
     pub(super) fn cpu_intercept_command(&mut self, cmd: EngineCommand) -> Option<EngineCommand> {
-        const NOT_IN_CPU_MODE: &str =
-            "This tool needs the GPU renderer; it is not available in CPU compatibility mode";
         match cmd {
             EngineCommand::SetDocumentSize {
                 width,
@@ -278,28 +282,76 @@ impl EngineThreadState {
                 self.send_reliable_event(EngineEvent::ViewportInvalidated);
             }
             EngineCommand::LiquifyBegin { reply, .. } => {
-                let _ = reply.send(Err(NOT_IN_CPU_MODE.to_string()));
+                let _ = reply.send(Err(LIQUIFY_NOT_IN_CPU_MODE.to_string()));
             }
             EngineCommand::LiquifyStep { reply, .. } => {
-                let _ = reply.send(Err(NOT_IN_CPU_MODE.to_string()));
+                let _ = reply.send(Err(LIQUIFY_NOT_IN_CPU_MODE.to_string()));
             }
             EngineCommand::LiquifyCommit { reply } => {
-                let _ = reply.send(Err(NOT_IN_CPU_MODE.to_string()));
+                let _ = reply.send(Err(LIQUIFY_NOT_IN_CPU_MODE.to_string()));
             }
             EngineCommand::LiquifyCancel => {}
-            EngineCommand::TransformBegin { reply, .. } => {
-                let _ = reply.send(Err(NOT_IN_CPU_MODE.to_string()));
+            EngineCommand::TransformBegin {
+                mode,
+                layer_ids,
+                reply,
+            } => {
+                let res = self.cpu_transform_begin(mode, layer_ids.as_deref());
+                self.dirty = true;
+                let _ = reply.send(res);
             }
-            EngineCommand::TransformUpdate { reply, .. } => {
-                let _ = reply.send(Err(NOT_IN_CPU_MODE.to_string()));
+            EngineCommand::TransformUpdate { payload, reply } => {
+                let res = match self.cpu.as_mut().and_then(|c| c.transform.as_mut()) {
+                    Some(session) => session.update(payload),
+                    None => Err("No active transform session".to_string()),
+                };
+                if res.is_ok() {
+                    let deadline = std::time::Instant::now() + TRANSFORM_BAKE_BUDGET;
+                    self.cpu_bake_visible_transform(deadline);
+                }
+                self.dirty = true;
+                let _ = reply.send(res);
             }
-            EngineCommand::TransformSwitchMode { reply, .. } => {
-                let _ = reply.send(Err(NOT_IN_CPU_MODE.to_string()));
+            EngineCommand::TransformSwitchMode { next_mode, reply } => {
+                let res = {
+                    let mut mgr = self.documents.write();
+                    let scratch = Arc::clone(mgr.scratch_backend());
+                    match (self.cpu.as_mut().and_then(|c| c.transform.as_mut()), mgr.active_document_mut()) {
+                        (Some(session), Some(doc)) => {
+                            session.switch_mode(doc, Some(scratch.as_ref()), next_mode)
+                        }
+                        (None, _) => Err("No active transform session".to_string()),
+                        (_, None) => Err("No active document".to_string()),
+                    }
+                };
+                self.dirty = true;
+                let _ = reply.send(res);
             }
             EngineCommand::TransformCommit { reply } => {
-                let _ = reply.send(Err(NOT_IN_CPU_MODE.to_string()));
+                let res = {
+                    let session = self.cpu.as_mut().and_then(|c| c.transform.take());
+                    let mut mgr = self.documents.write();
+                    let scratch = Arc::clone(mgr.scratch_backend());
+                    match (session, mgr.active_document_mut()) {
+                        (Some(session), Some(doc)) => session.commit(doc, Some(scratch.as_ref())),
+                        (None, _) => Err("No active transform session".to_string()),
+                        (Some(_), None) => Err("No active document".to_string()),
+                    }
+                };
+                if res.is_ok() {
+                    self.pending_doc_sync = true;
+                }
+                self.dirty = true;
+                let _ = reply.send(res);
             }
-            EngineCommand::TransformCancel => {}
+            EngineCommand::TransformCancel => {
+                if let Some(session) = self.cpu.as_mut().and_then(|c| c.transform.take()) {
+                    let mut mgr = self.documents.write();
+                    session.cancel(mgr.active_document_mut());
+                }
+                self.pending_doc_sync = true;
+                self.dirty = true;
+            }
             EngineCommand::SetToolPreviewRgba8 { .. } | EngineCommand::ClearToolPreview => {}
             EngineCommand::RemoteStrokeStart(_)
             | EngineCommand::RemoteStrokeChunk { .. }
@@ -312,6 +364,84 @@ impl EngineThreadState {
             other => return Some(other),
         }
         None
+    }
+
+    fn cpu_transform_begin(
+        &mut self,
+        mode: crate::tools::TransformMode,
+        layer_ids: Option<&[String]>,
+    ) -> Result<crate::tools::TransformSessionSnapshot, String> {
+        let Some(cpu) = self.cpu.as_mut() else {
+            return Err("CPU backend is not active".to_string());
+        };
+        // A leftover session is rolled back first, so the new one snapshots original pixels
+        // (the UI cancels before starting again; this only guards against a lost cancel).
+        if let Some(old) = cpu.transform.take() {
+            let mut mgr = self.documents.write();
+            old.cancel(mgr.active_document_mut());
+        }
+        let session = {
+            let mgr = self.documents.read();
+            let scratch = Arc::clone(mgr.scratch_backend());
+            let doc = mgr.active_document().ok_or_else(|| "No active document".to_string())?;
+            CpuTransformSession::begin(doc, mode, layer_ids, Some(scratch.as_ref()))?
+        };
+        let snap = session.snapshot();
+        if let Some(cpu) = self.cpu.as_mut() {
+            cpu.transform = Some(session);
+        }
+        self.pending_doc_sync = true;
+        Ok(snap)
+    }
+
+    /// View parameters of the next CPU frame.
+    fn cpu_view_params(&self) -> CpuViewParams {
+        let is_navigating = self.navigator.is_active();
+        let quality = if is_navigating || self.camera_settle_warmup_deadline_ms.is_some() {
+            SampleQuality::Fast
+        } else {
+            SampleQuality::Smooth
+        };
+        let m = self.matte_color;
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        CpuViewParams {
+            camera: self.camera,
+            width_px: self.viewport.width_px,
+            height_px: self.viewport.height_px,
+            dpr: self.viewport.safe_dpr(),
+            show_checkerboard: self.show_checkerboard,
+            matte_rgb: [to_u8(m[0]), to_u8(m[1]), to_u8(m[2])],
+            quality,
+        }
+    }
+
+    /// Re-bakes transformed tiles in view until `deadline`. Returns `true` while some remain.
+    fn cpu_bake_visible_transform(&mut self, deadline: std::time::Instant) -> bool {
+        let has_stale = self
+            .cpu
+            .as_ref()
+            .and_then(|c| c.transform.as_ref())
+            .is_some_and(|s| s.has_stale());
+        if !has_stale {
+            return false;
+        }
+        let params = self.cpu_view_params();
+        let Some(cpu) = self.cpu.as_mut() else {
+            return false;
+        };
+        let (dw, dh) = cpu.doc_size();
+        let Some(session) = cpu.transform.as_mut().filter(|s| s.has_stale()) else {
+            return false;
+        };
+        let visible = visible_doc_rect(&params, dw, dh);
+        let mut mgr = self.documents.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        match mgr.active_document_mut() {
+            Some(doc) if doc.id == session.doc_id() => {
+                session.bake(doc, Some(scratch.as_ref()), Some(visible), Some(deadline))
+            }
+            _ => false,
+        }
     }
 
     fn cpu_commit_composition_now(&mut self) {
@@ -911,24 +1041,11 @@ impl EngineThreadState {
 
         self.cpu_apply_live_stroke_tiles();
         self.frame_dirty_doc_bounds = None;
+        // Tiles of an active transform that scrolled into view (or did not fit the last budget).
+        let transform_tiles_left =
+            self.cpu_bake_visible_transform(std::time::Instant::now() + TRANSFORM_BAKE_BUDGET);
 
-        let is_navigating = self.navigator.is_active();
-        let quality = if is_navigating || self.camera_settle_warmup_deadline_ms.is_some() {
-            SampleQuality::Fast
-        } else {
-            SampleQuality::Smooth
-        };
-        let m = self.matte_color;
-        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        let params = CpuViewParams {
-            camera: self.camera,
-            width_px: self.viewport.width_px,
-            height_px: self.viewport.height_px,
-            dpr: self.viewport.safe_dpr(),
-            show_checkerboard: self.show_checkerboard,
-            matte_rgb: [to_u8(m[0]), to_u8(m[1]), to_u8(m[2])],
-            quality,
-        };
+        let params = self.cpu_view_params();
         let cursor = self.cpu_cursor_overlay();
         if self.viewport_commit_pending {
             if let Some(cpu) = self.cpu.as_mut() {
@@ -1008,6 +1125,9 @@ impl EngineThreadState {
             }
         }
 
+        if transform_tiles_left {
+            self.dirty = true;
+        }
         if let Some(commit_ts) = self.pending_post_present_commit_ms.take() {
             self.finish_and_commit_gpu_stroke(commit_ts);
         }

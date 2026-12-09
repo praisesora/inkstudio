@@ -24,6 +24,8 @@ pub struct CpuBackend {
     pub presenter: CpuPresenter,
     pub tips: CpuTipStore,
     pub stroke: Option<CpuStroke>,
+    /// Active Free Transform / Perspective session.
+    pub transform: Option<super::transform::CpuTransformSession>,
     doc_w: u32,
     doc_h: u32,
     /// Canvas pixels hidden under the cursor drawn into the last frame.
@@ -43,6 +45,7 @@ impl CpuBackend {
             presenter: CpuPresenter::new(target),
             tips: CpuTipStore::new(),
             stroke: None,
+            transform: None,
             doc_w: doc_w.max(1),
             doc_h: doc_h.max(1),
             cursor_saved: None,

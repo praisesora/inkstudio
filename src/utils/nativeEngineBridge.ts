@@ -775,6 +775,22 @@ export interface ActionToastEventDetail {
   kind: 'history' | 'nav' | 'tool';
 }
 
+/**
+ * True for the engine's reply when a GPU-only tool (Liquify; Mesh / Puppet / Cage warp) is used
+ * while the canvas runs on the CPU compatibility renderer.
+ */
+export function isCpuCompatibilityModeError(err: unknown): boolean {
+  const msg =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? err.message
+        : typeof (err as { message?: unknown } | null)?.message === 'string'
+          ? String((err as { message: string }).message)
+          : '';
+  return /CPU compatibility mode/i.test(msg);
+}
+
 export function dispatchActionToast(
   message: string,
   kind: 'history' | 'nav' | 'tool'
