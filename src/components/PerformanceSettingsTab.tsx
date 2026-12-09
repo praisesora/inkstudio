@@ -522,14 +522,14 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
           <h3 className="text-xs font-medium text-ui-primary">{t('Graphics & Rendering')}</h3>
         </div>
 
-        {/* Canvas engine: hardware DX12 (falls back to WARP by itself) or forced WARP software mode.
+        {/* Canvas engine: hardware DX12 (falls back to the CPU renderer by itself) or forced CPU mode.
             Only the desktop canvas engine reads this; the interface API is set separately below. */}
         {isDesktopTauri && (
         <div className="grid grid-cols-2 gap-1.5">
           {(
             [
               { id: 'auto', label: 'Auto (GPU)' },
-              { id: 'canvas2d', label: 'WARP (Software)' },
+              { id: 'canvas2d', label: 'CPU (Compatibility)' },
             ] as Array<{ id: RenderBackend; label: string }>
           ).map((opt) => {
             // 'webgl2' is a legacy value from the WebGL renderer; it behaves exactly like 'auto'.

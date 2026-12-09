@@ -724,10 +724,17 @@ impl GpuRenderer {
         // drops hardware adapters whose driver lacks Shader Model 6 but still exposes WARP (which
         // has SM 6), so a mixed pass would hand a real GPU's user a software renderer before FXC
         // ever got to try that GPU.
+        // A window target without a usable hardware adapter gets the CPU compatibility renderer
+        // (`crate::cpu`) instead of WARP: WARP is far slower and kept losing the device on the
+        // PCs that ended up there (issue #8). WARP stays available as an explicit debug choice
+        // (`INK_ENGINE_BACKEND=warp`) and as the last resort for headless tests / exports.
+        let allow_warp_fallback = !matches!(target, SurfaceTarget::CompositionVisual { .. });
         let software_passes: &[bool] = if preferences.force_software_adapter {
             &[true]
-        } else {
+        } else if allow_warp_fallback {
             &[false, true]
+        } else {
+            &[false]
         };
         for &software_pass in software_passes {
             if software_pass && !preferences.force_software_adapter {
@@ -5114,6 +5121,7 @@ mod startup_resilience_tests {
             GpuInitPreferences {
                 power_preference: GpuPowerPreference::LowPower,
                 force_software_adapter: true,
+                force_cpu_renderer: false,
             },
         )
         .expect("WARP software DX12 adapter should initialize cleanly");
@@ -5193,6 +5201,7 @@ mod startup_resilience_tests {
         let hp = GpuInitPreferences {
             power_preference: GpuPowerPreference::HighPerformance,
             force_software_adapter: false,
+            force_cpu_renderer: false,
         };
         assert!(
             GpuRenderer::adapter_priority_rank(wgpu::DeviceType::DiscreteGpu, hp)
@@ -5206,6 +5215,7 @@ mod startup_resilience_tests {
         let lp = GpuInitPreferences {
             power_preference: GpuPowerPreference::LowPower,
             force_software_adapter: false,
+            force_cpu_renderer: false,
         };
         assert!(
             GpuRenderer::adapter_priority_rank(wgpu::DeviceType::IntegratedGpu, lp)
@@ -5215,6 +5225,7 @@ mod startup_resilience_tests {
         let sw = GpuInitPreferences {
             power_preference: GpuPowerPreference::HighPerformance,
             force_software_adapter: true,
+            force_cpu_renderer: false,
         };
         assert_eq!(
             GpuRenderer::adapter_priority_rank(wgpu::DeviceType::Cpu, sw),

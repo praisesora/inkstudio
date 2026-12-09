@@ -971,6 +971,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Interface Graphics API (ANGLE)': 'API gráfica de la interfaz (ANGLE)',
   'Auto (OS Default)': 'Automático (predeterminado del sistema)',
   'WARP (Software)': 'WARP (software)',
+  'CPU (Compatibility)': 'CPU (compatibilidad)',
   'Undo & Multi-Document Memory': 'Deshacer y memoria de varios documentos',
   'Undo History Limit': 'Límite del historial de deshacer',
   'In-RAM Undo Steps': 'Pasos de deshacer en RAM',

@@ -369,7 +369,7 @@ export function computeRecommendedSettings(
   const webglIsSoftware =
     !webglAvailable || isSoftwareRendererString(hw.activeWebGl?.renderer || '');
   const noHardwareGpu = webglIsSoftware && hardwareGpus.length === 0;
-  // The engine falls back to WARP when no adapter supports its DX12 requirements (for example
+  // The engine falls back to its CPU renderer when no adapter supports its DX12 requirements (for example
   // Haswell-era Intel iGPUs or pre-DX12 GeForce cards), even though the OS lists a hardware GPU.
   const engineOnSoftware = nativeAdapter?.isSoftware === true;
 
@@ -382,7 +382,7 @@ export function computeRecommendedSettings(
       profileLabel: t('Auto (CPU Safe)'),
       summary: t('{ram} RAM · {gpu} · {pool} Cache', {
         ram: ramLabel,
-        gpu: t('WARP (Software)'),
+        gpu: t('CPU (Compatibility)'),
         pool: td(GPU_TEXTURE_POOL_CONFIGS.low.label),
       }),
       settings: {
@@ -391,7 +391,7 @@ export function computeRecommendedSettings(
         tileMemoryBudgetMb: budgetMb,
         undoRamSteps: totalRamMb <= 4096 ? 8 : 12,
         offloadInactiveTabs: true,
-        // Stay on 'auto': the engine already falls back to WARP by itself, and pinning software
+        // Stay on 'auto': the engine already falls back to the CPU by itself, and pinning software
         // mode would keep the canvas on the CPU even after a driver update fixes DX12.
         renderBackend: 'auto',
         gpuPowerPreference: hasDiscreteGpu ? 'high-performance' : 'default',

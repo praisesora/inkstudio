@@ -174,7 +174,7 @@ pub fn apply_canvas_texture_overlay_rgba8(
 }
 
 #[inline]
-fn blend_channel(mode: BlendMode, cb: f32, cs: f32) -> f32 {
+pub(crate) fn blend_channel(mode: BlendMode, cb: f32, cs: f32) -> f32 {
     match mode {
         BlendMode::Normal | BlendMode::PassThrough => cs,
         BlendMode::Multiply => cb * cs,

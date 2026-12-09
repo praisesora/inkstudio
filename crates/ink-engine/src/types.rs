@@ -24,6 +24,32 @@ pub struct GpuInitPreferences {
     /// When true (Safe / Software Compatibility Mode), try Microsoft Basic Render Driver (WARP)
     /// first, falling back to hardware adapters only if WARP is unavailable.
     pub force_software_adapter: bool,
+    /// Skip DX12 entirely and run the CPU compatibility renderer (`crate::cpu`): Preferences →
+    /// Performance → software mode, or `INK_ENGINE_BACKEND=cpu`. Wins over `force_software_adapter`.
+    pub force_cpu_renderer: bool,
+}
+
+impl GpuInitPreferences {
+    /// Applies the `INK_ENGINE_BACKEND` override (`cpu`, `warp`, `gpu`/`dx12`/`hardware`).
+    pub fn with_env_backend_override(mut self) -> Self {
+        if let Ok(v) = std::env::var("INK_ENGINE_BACKEND") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "cpu" | "software" | "compat" => {
+                    self.force_cpu_renderer = true;
+                }
+                "warp" => {
+                    self.force_cpu_renderer = false;
+                    self.force_software_adapter = true;
+                }
+                "gpu" | "dx12" | "hardware" => {
+                    self.force_cpu_renderer = false;
+                    self.force_software_adapter = false;
+                }
+                _ => {}
+            }
+        }
+        self
+    }
 }
 
 /// Physical client-pixel bounds of the canvas viewport cutout inside the host window.

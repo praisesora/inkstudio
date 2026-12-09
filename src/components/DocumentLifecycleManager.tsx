@@ -2419,7 +2419,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       let cancelled = false;
       const current = useUiStore.getState().appSettings;
       // Auto profile from hardware plus the adapter the canvas engine really runs on (an engine
-      // that fell back to WARP needs the compact software profile even with a GPU listed).
+      // that fell back to its CPU renderer needs the compact software profile even with a GPU listed).
       const applyAutoProfile = (
         hw: SystemHardwareInfo,
         nativeAdapter: NativeAdapterHint | null

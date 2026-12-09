@@ -201,14 +201,18 @@ pub fn gpu_prefs_from_startup_config(
         "default" => GpuPowerPreference::Default,
         _ => GpuPowerPreference::HighPerformance,
     };
-    // `engine_software_adapter` is the software-mode switch; a "warp" interface API (older
-    // builds wrote it for software mode) still forces WARP so those users keep a working canvas.
-    let force_software_adapter =
+    // `engine_software_adapter` is the software-mode switch (Preferences → Performance →
+    // "CPU (compatibility)"); a "warp" interface API (older builds wrote it for software mode)
+    // means the same. Both run the CPU compatibility renderer instead of the slow WARP adapter;
+    // WARP itself is only reachable for debugging via `INK_ENGINE_BACKEND=warp`.
+    let force_cpu_renderer =
         cfg.engine_software_adapter || cfg.desktop_graphics_api == "warp";
     GpuInitPreferences {
         power_preference,
-        force_software_adapter,
+        force_software_adapter: false,
+        force_cpu_renderer,
     }
+    .with_env_backend_override()
 }
 
 /// Returns a non-blocking snapshot of native DX12 engine initialization & adapter status.

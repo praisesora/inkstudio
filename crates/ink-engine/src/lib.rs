@@ -14,6 +14,7 @@ pub mod camera;
 pub mod clock;
 pub mod collab;
 pub mod compositor;
+pub mod cpu;
 pub mod document;
 pub mod engine;
 pub mod gpu;
@@ -56,6 +57,8 @@ mod audit_regression_tests;
 mod brush_feel_tests;
 #[cfg(test)]
 mod wave2b_tests;
+#[cfg(test)]
+mod cpu_engine_tests;
 
 pub use camera::{
     clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css, viewport_css_to_doc,

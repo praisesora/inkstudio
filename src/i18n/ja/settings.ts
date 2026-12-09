@@ -971,6 +971,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Interface Graphics API (ANGLE)': 'インターフェース描画API (ANGLE)',
   'Auto (OS Default)': '自動（OS標準）',
   'WARP (Software)': 'WARP（ソフトウェア）',
+  'CPU (Compatibility)': 'CPU（互換モード）',
   'Undo & Multi-Document Memory': '取り消し履歴・マルチドキュメントメモリ',
   'Undo History Limit': '取り消し回数の上限',
   'In-RAM Undo Steps': 'RAM内保持の履歴数',

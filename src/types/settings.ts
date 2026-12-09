@@ -593,7 +593,7 @@ export function loadAppSettings(): AppSettings {
         'warp',
       ].includes(parsed.desktopGraphicsApi)
         ? // Older builds stored software mode as canvas2d + 'warp', which also forced the whole
-          // interface onto ANGLE WARP. Software mode now only moves the canvas engine to WARP.
+          // interface onto ANGLE WARP. Software mode now only moves the canvas engine to the CPU.
           validRenderBackend === 'canvas2d' && parsed.desktopGraphicsApi === 'warp'
           ? 'auto'
           : parsed.desktopGraphicsApi

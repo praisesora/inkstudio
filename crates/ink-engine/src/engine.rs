@@ -43,6 +43,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod cpu_mode;
+
 /// Initial configuration when spawning an `ink-engine` instance.
 pub struct EngineConfig {
     pub doc_width: u32,
@@ -234,60 +236,91 @@ impl EngineHandle {
 
                 let is_visual_target = matches!(target, SurfaceTarget::CompositionVisual { .. });
                 let spawn_prewarm = is_visual_target || config.prewarm_headless;
-                let gpu_prefs = config.gpu_preferences;
-                let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    GpuRenderer::new_with_options(
-                        target,
-                        config.doc_width,
-                        config.doc_height,
-                        vram_budget,
-                        gpu_prefs,
-                    )
-                }));
-                let mut renderer = match init_result {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(err)) => {
+                let mut gpu_prefs = config.gpu_preferences;
+                // `INK_ENGINE_BACKEND=cpu|warp|gpu` overrides the saved preference (diagnostics).
+                gpu_prefs = gpu_prefs.with_env_backend_override();
+                config.gpu_preferences = gpu_prefs;
+                // Kept for the CPU fallback: `new_with_options` consumes the target.
+                let cpu_target = target.clone();
+                let gpu_result: Result<GpuRenderer, String> = if gpu_prefs.force_cpu_renderer {
+                    Err("CPU renderer requested (software compatibility mode)".to_string())
+                } else {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        GpuRenderer::new_with_options(
+                            target,
+                            config.doc_width,
+                            config.doc_height,
+                            vram_budget,
+                            gpu_prefs,
+                        )
+                    })) {
+                        Ok(res) => res,
+                        Err(panic_payload) => Err(format!(
+                            "DX12 GPU initialization panicked: {}",
+                            panic_payload_message(&*panic_payload)
+                        )),
+                    }
+                };
+                // A window without a usable hardware DX12 adapter gets the CPU renderer instead
+                // of a black canvas. Headless targets (tests, tools) keep reporting the error
+                // unless CPU mode was asked for explicitly.
+                let (renderer, cpu_backend) = match gpu_result {
+                    Ok(r) => (Some(r), None),
+                    Err(err) if is_visual_target || gpu_prefs.force_cpu_renderer => {
+                        if !gpu_prefs.force_cpu_renderer {
+                            eprintln!("[ink-engine] DX12 unavailable ({err}); using the CPU renderer");
+                        }
+                        config.gpu_preferences.force_cpu_renderer = true;
+                        let backend = crate::cpu::backend::CpuBackend::new(
+                            &cpu_target,
+                            config.doc_width,
+                            config.doc_height,
+                            err,
+                        );
+                        (None, Some(Box::new(backend)))
+                    }
+                    Err(err) => {
                         running_thread.store(false, Ordering::SeqCst);
                         let _ = init_tx.send(Err(err));
                         return;
                     }
-                    Err(panic_payload) => {
-                        let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                            (*s).to_string()
-                        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                            s.clone()
-                        } else {
-                            "unknown panic".to_string()
-                        };
-                        running_thread.store(false, Ordering::SeqCst);
-                        let _ = init_tx.send(Err(format!(
-                            "DX12 GPU initialization panicked: {panic_msg}"
-                        )));
-                        return;
-                    }
                 };
+                drop(cpu_target);
 
-                let pool_stats = renderer.gpu_pool_stats();
-                *pool_stats_thread.write() = pool_stats;
-
-                let initial_diag = EngineDiagnostics {
-                    ready: true,
-                    adapter_name: renderer.adapter_name().to_string(),
-                    backend: "DX12".to_string(),
-                    present_mode: renderer.present_mode_label().to_string(),
-                    doc_width: config.doc_width,
-                    doc_height: config.doc_height,
-                    max_frame_latency: 1,
-                    composition_mode: renderer.composition_mode_label().to_string(),
-                    gpu_vram_used_bytes: pool_stats.used_bytes,
-                    gpu_vram_budget_bytes: pool_stats.capacity_bytes,
-                    gpu_tiles_resident: pool_stats.slots_used,
-                    gpu_tiles_capacity: pool_stats.slots_capacity,
-                    color_atlas_grows: renderer.color_atlas_grows(),
-                    color_atlas_evictions: renderer.color_atlas_evictions(),
-                    validation_error_count: renderer.validation_error_count(),
-                    total_allocated_vram_bytes: renderer.total_allocated_vram_bytes(),
-                    ..Default::default()
+                let initial_diag = if let Some(renderer) = renderer.as_ref() {
+                    let pool_stats = renderer.gpu_pool_stats();
+                    *pool_stats_thread.write() = pool_stats;
+                    EngineDiagnostics {
+                        ready: true,
+                        adapter_name: renderer.adapter_name().to_string(),
+                        backend: "DX12".to_string(),
+                        present_mode: renderer.present_mode_label().to_string(),
+                        doc_width: config.doc_width,
+                        doc_height: config.doc_height,
+                        max_frame_latency: 1,
+                        composition_mode: renderer.composition_mode_label().to_string(),
+                        gpu_vram_used_bytes: pool_stats.used_bytes,
+                        gpu_vram_budget_bytes: pool_stats.capacity_bytes,
+                        gpu_tiles_resident: pool_stats.slots_used,
+                        gpu_tiles_capacity: pool_stats.slots_capacity,
+                        color_atlas_grows: renderer.color_atlas_grows(),
+                        color_atlas_evictions: renderer.color_atlas_evictions(),
+                        validation_error_count: renderer.validation_error_count(),
+                        total_allocated_vram_bytes: renderer.total_allocated_vram_bytes(),
+                        ..Default::default()
+                    }
+                } else {
+                    EngineDiagnostics {
+                        ready: true,
+                        adapter_name: crate::cpu::CPU_ADAPTER_NAME.to_string(),
+                        backend: crate::cpu::CPU_BACKEND_LABEL.to_string(),
+                        present_mode: "CPU raster → D3D11".to_string(),
+                        doc_width: config.doc_width,
+                        doc_height: config.doc_height,
+                        max_frame_latency: 1,
+                        composition_mode: "DirectComposition (CPU compatibility renderer)".to_string(),
+                        ..Default::default()
+                    }
                 };
                 if let Ok(mut g) = diag_thread.lock() {
                     *g = initial_diag.clone();
@@ -297,9 +330,16 @@ impl EngineHandle {
 
                 // Pre-compile deferred shaders sequentially on a low-priority 8 MB-stack thread
                 // AFTER splash handoff & initial frame presentation have settled!
-                set_render_thread_priority_for_adapter(renderer.is_software_adapter());
-                if spawn_prewarm && !renderer.is_software_adapter() {
-                    renderer.spawn_background_prewarm(Arc::clone(&running_thread));
+                let mut renderer = renderer;
+                match renderer.as_mut() {
+                    Some(renderer) => {
+                        set_render_thread_priority_for_adapter(renderer.is_software_adapter());
+                        if spawn_prewarm && !renderer.is_software_adapter() {
+                            renderer.spawn_background_prewarm(Arc::clone(&running_thread));
+                        }
+                    }
+                    // The CPU renderer shares its cores with Rayon workers, DWM and input.
+                    None => set_render_thread_priority_for_adapter(true),
                 }
 
                 let stroke_active_panic_guard = Arc::clone(&stroke_active_thread);
@@ -307,6 +347,7 @@ impl EngineHandle {
                 let crash_event_tx = event_tx.clone();
                 let mut state = EngineThreadState::new(
                     renderer,
+                    cpu_backend,
                     is_visual_target,
                     config,
                     consumers,
@@ -1098,6 +1139,9 @@ impl std::ops::DerefMut for RendererSlot {
 
 struct EngineThreadState {
     renderer: RendererSlot,
+    /// CPU compatibility backend (`crate::cpu`). When `Some`, the renderer slot stays empty and
+    /// every frame, stroke and offscreen render runs on the CPU (see `engine/cpu_mode.rs`).
+    cpu: Option<Box<crate::cpu::backend::CpuBackend>>,
     is_visual_target: bool,
     gpu_preferences: GpuInitPreferences,
     pending_recovery: Option<(u32, u32, u64, SurfaceTarget)>,
@@ -1254,7 +1298,8 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 impl EngineThreadState {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        renderer: GpuRenderer,
+        renderer: Option<GpuRenderer>,
+        cpu: Option<Box<crate::cpu::backend::CpuBackend>>,
         is_visual_target: bool,
         config: EngineConfig,
         consumers: InputConsumers,
@@ -1283,7 +1328,8 @@ impl EngineThreadState {
         let (memory_pager_tx, memory_pager_worker) =
             spawn_memory_pager_worker(Arc::clone(&documents), Arc::clone(&stroke_active));
         Self {
-            renderer: RendererSlot(Some(renderer)),
+            renderer: RendererSlot(renderer),
+            cpu,
             is_visual_target,
             gpu_preferences: config.gpu_preferences,
             pending_recovery: None,
@@ -1440,6 +1486,8 @@ impl EngineThreadState {
     }
 
     fn cancel_active_stroke(&mut self) {
+        // CPU strokes are written into the layer live: put the original tiles back.
+        self.cpu_revert_live_stroke();
         self.active_gpu_stroke = None;
         self.active_stroke_backend = 0;
         self.active_mouse_stroke_start = None;
@@ -1681,7 +1729,7 @@ impl EngineThreadState {
     }
 
     fn sanitize_and_clamp_camera(&self, cam: CameraState) -> CameraState {
-        let (doc_w, doc_h) = self.renderer.doc_size();
+        let (doc_w, doc_h) = self.backend_doc_size();
         sanitize_camera_state(
             cam,
             doc_w as f32,
@@ -1701,6 +1749,10 @@ impl EngineThreadState {
             return;
         }
         self.pending_doc_sync = false;
+        if self.is_cpu_mode() {
+            self.cpu_sync_active_document();
+            return;
+        }
         // Read-only lock + O(resident_slots) stale-key invalidation: NEVER hold documents.write()
         // or upload offscreen tiles across all layers; frustum-culled prepare_document_gpu_resources
         // uploads visible tiles lazily on demand!
@@ -1961,7 +2013,9 @@ impl EngineThreadState {
                         return;
                     };
                     let meta = doc_mut.add_layer(new_meta, Some(0), true, true);
-                    self.renderer.sync_document_lazy(doc_mut);
+                    if let Some(renderer) = self.renderer.0.as_mut() {
+                        renderer.sync_document_lazy(doc_mut);
+                    }
                     meta
                 };
                 self.display_config
@@ -2063,6 +2117,11 @@ impl EngineThreadState {
                 stroke_brush.adopt_layer_impasto_light(light);
             }
         }
+        let cpu_mode = self.is_cpu_mode();
+        if cpu_mode {
+            // Natural paint, colour mixing, ribbons and impasto paint as plain stamps on the CPU.
+            crate::cpu::preview::simplify_brush_for_cpu(&mut stroke_brush);
+        }
 
         self.stroke_id_counter = self.stroke_id_counter.wrapping_add(1);
         let stroke_seed = self
@@ -2070,7 +2129,7 @@ impl EngineThreadState {
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (sample.timestamp_ms.to_bits());
 
-        let primary_metrics = self.renderer.resolve_brush_tip_metrics(&stroke_brush);
+        let primary_metrics = self.brush_tip_metrics(&stroke_brush);
         let mut primary_emitter = StrokeDabEmitter::new(
             stroke_brush.clone(),
             stroke_seed,
@@ -2079,8 +2138,14 @@ impl EngineThreadState {
         );
         primary_emitter.set_viewport_zoom(self.camera.zoom);
 
+        // Dual brush (the secondary tip masks the primary on the GPU) is not painted on the CPU.
+        let secondary_cfg = if cpu_mode {
+            None
+        } else {
+            stroke_brush.build_secondary_brush_config()
+        };
         let (secondary_metrics, secondary_emitter) =
-            if let Some(sec_cfg) = stroke_brush.build_secondary_brush_config() {
+            if let Some(sec_cfg) = secondary_cfg {
                 let sm = self.renderer.resolve_brush_tip_metrics(&sec_cfg);
                 let mut se = StrokeDabEmitter::new(
                     sec_cfg,
@@ -2095,7 +2160,19 @@ impl EngineThreadState {
             };
 
         let grain_offset = primary_emitter.stroke_grain_offset;
-        let kind = if !is_mask_stroke && stroke_brush.is_natural_paint_brush() {
+        let kind = if cpu_mode {
+            self.cpu_begin_stroke(
+                &doc_id,
+                &layer_id,
+                doc_w,
+                doc_h,
+                mono_layer,
+                is_mask_stroke,
+                is_selection_stroke,
+                &stroke_brush,
+            );
+            ActiveStrokeKind::Stamp
+        } else if !is_mask_stroke && stroke_brush.is_natural_paint_brush() {
             self.renderer.begin_natural_paint_stroke(
                 &doc_id,
                 &layer_id,
@@ -2394,16 +2471,24 @@ impl EngineThreadState {
                         None => b,
                     });
                 }
-                let newly_touched = self.renderer.stamp_gpu_stroke_dabs(
-                    &self.pending_stamp_primary_dabs,
-                    &self.pending_stamp_secondary_dabs,
-                );
+                let newly_touched = if self.is_cpu_mode() {
+                    let dabs = std::mem::take(&mut self.pending_stamp_primary_dabs);
+                    let newly = self.cpu_stamp_dabs(&dabs);
+                    self.pending_stamp_primary_dabs = dabs;
+                    newly
+                } else {
+                    self.renderer.stamp_gpu_stroke_dabs(
+                        &self.pending_stamp_primary_dabs,
+                        &self.pending_stamp_secondary_dabs,
+                    )
+                };
                 self.perf_counters
                     .stamp_dispatches
                     .fetch_add(1, Ordering::Relaxed);
                 self.pending_stamp_primary_dabs.clear();
                 self.pending_stamp_secondary_dabs.clear();
                 self.capture_cow_before_tiles(active, &newly_touched);
+                self.cpu_set_stroke_bases(active, &newly_touched);
                 if let Some(b) = union_bounds {
                     self.expand_frame_dirty_doc_aabb(b);
                 }
@@ -2694,6 +2779,10 @@ impl EngineThreadState {
     }
 
     fn finish_and_commit_gpu_stroke_inner(&mut self, lift_timestamp_ms: f64) {
+        if self.is_cpu_mode() {
+            self.cpu_finish_and_commit_stroke(lift_timestamp_ms);
+            return;
+        }
         self.active_stroke_backend = 0;
         self.active_mouse_stroke_start = None;
         self.renderer.set_cursor_tether(None);
@@ -3657,14 +3746,16 @@ impl EngineThreadState {
                 2 => panic!("simulated wgpu-core panic on lost device"),
                 _ => {}
             }
-            if !self.renderer.is_present() {
+            let cpu_mode = self.is_cpu_mode();
+            if !cpu_mode && !self.renderer.is_present() {
                 self.recover_from_device_lost();
                 return true;
             }
             // A device error flagged OUTSIDE frame acquisition (e.g. the host reporting its
             // DirectComposition device lost from an idle viewport commit) must not wait for the
             // next dirty frame: recover right away.
-            if !self.inside_acquired_frame
+            if !cpu_mode
+                && !self.inside_acquired_frame
                 && self.pending_post_present_commit_ms.is_none()
                 && self.renderer.has_device_error()
             {
@@ -3674,7 +3765,15 @@ impl EngineThreadState {
             // The host asked for its last composition commit to be retried (transient failure
             // or a throttled loss report): retry without waiting for the next presented frame.
             if !self.inside_acquired_frame && self.pending_post_present_commit_ms.is_none() {
-                self.renderer.retry_pending_composition_commit();
+                if let Some(cpu) = self.cpu.as_mut() {
+                    if !cpu.presenter.retry_pending_commit() {
+                        cpu.presenter.recover_visual();
+                        self.viewport_commit_pending = true;
+                        self.dirty = true;
+                    }
+                } else {
+                    self.renderer.retry_pending_composition_commit();
+                }
             }
             if !self.drain_commands() {
                 return false;
@@ -3706,7 +3805,7 @@ impl EngineThreadState {
             // selection presence (ZERO `documents.read()` per wake solely to poll selection!).
             let has_active_sel =
                 self.visible && self.has_selection_cache.load(Ordering::Relaxed);
-            if has_active_sel && self.renderer.should_redraw_marching_ants_idle(now) {
+            if has_active_sel && !self.is_cpu_mode() && self.renderer.should_redraw_marching_ants_idle(now) {
                 self.dirty = true;
             }
 
@@ -3765,6 +3864,10 @@ impl EngineThreadState {
     }
 
     fn execute_readback_command(&mut self, cmd: EngineCommand) {
+        if self.is_cpu_mode() {
+            self.cpu_execute_readback_command(cmd);
+            return;
+        }
         match cmd {
             EngineCommand::RenderDocumentFlattened {
                 doc_id,
@@ -3858,6 +3961,15 @@ impl EngineThreadState {
 
     fn drain_commands(&mut self) -> bool {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
+            // CPU mode handles every renderer-bound command itself; the rest falls through.
+            let cmd = if self.is_cpu_mode() {
+                match self.cpu_intercept_command(cmd) {
+                    Some(cmd) => cmd,
+                    None => continue,
+                }
+            } else {
+                cmd
+            };
             match cmd {
                 EngineCommand::SetViewport(vp) => {
                     if self.viewport != vp {
@@ -4642,7 +4754,7 @@ impl EngineThreadState {
 
         let (local_css_x, local_css_y) =
             self.viewport.phys_to_local_css(sample.phys_x, sample.phys_y);
-        let (doc_w, doc_h) = self.renderer.doc_size();
+        let (doc_w, doc_h) = self.backend_doc_size();
         let (doc_x, doc_y) = viewport_css_to_doc(
             local_css_x,
             local_css_y,
@@ -4925,7 +5037,7 @@ impl EngineThreadState {
                         self.cursor_over_occluded = !in_unoccluded;
                         self.update_cursor_rotation(local_phys, None);
                         let (lx, ly) = self.viewport.phys_to_local_css(phys_x, phys_y);
-                        let (doc_w, doc_h) = self.renderer.doc_size();
+                        let (doc_w, doc_h) = self.backend_doc_size();
                         let (dx, dy) =
                             viewport_css_to_doc(lx, ly, doc_w as f32, doc_h as f32, &self.camera);
                         self.latest_pointer_doc = Some((dx.round() as i32, dy.round() as i32));
@@ -5107,6 +5219,10 @@ impl EngineThreadState {
     }
 
     fn render_and_present(&mut self, _frame_start_ms: f64) {
+        if self.is_cpu_mode() {
+            self.cpu_render_and_present();
+            return;
+        }
         let t_acquire = std::time::Instant::now();
         // Phase 7 Input-to-Photon optimization: acquire the DXGI swapchain surface texture
         // (waiting on the waitable frame latency object / VSync) BEFORE performing the final
@@ -5456,6 +5572,22 @@ impl EngineThreadState {
     }
 
     fn recover_from_device_lost(&mut self) {
+        if self.is_cpu_mode() {
+            // No GPU device to rebuild: restart the CPU frame from scratch.
+            if let Some(panic_msg) = self.pending_loss_panic.as_ref() {
+                self.last_device_lost_reason = format!("render loop panic: {panic_msg} (CPU renderer)");
+                if let Ok(mut g) = self.shared_diag.lock() {
+                    g.last_device_lost_reason = self.last_device_lost_reason.clone();
+                }
+            }
+            self.cpu_recover_after_fault();
+            self.device_lost_recoveries = self.device_lost_recoveries.saturating_add(1);
+            if let Ok(mut g) = self.shared_diag.lock() {
+                g.device_lost_recoveries = self.device_lost_recoveries;
+            }
+            self.send_reliable_event(EngineEvent::DeviceRecovered);
+            return;
+        }
         // Extract recovery parameters and DROP the old GpuRenderer FIRST so DX12 joins its
         // prewarm thread and frees the old device, swapchain, tile pool, and compositor targets
         // BEFORE validating DirectComposition and constructing the replacement (eliminating 2×
@@ -5533,42 +5665,38 @@ impl EngineThreadState {
             );
         }
 
-        // If hardware DX12 fails repeatedly before presenting even a single frame, OR loses the
-        // device >= 3 times within 60s mid-session, fall back automatically to WARP software
-        // rendering so the user never gets stuck in an infinite recovery storm!
-        if composition_only_loss {
+        // Circuit breakers: a DX12 device that fails before its first frame twice, is lost twice
+        // within 60 s, or cannot be rebuilt (see `note_failed_rebuild`) is not coming back this
+        // session. Move to the CPU compatibility renderer instead of WARP — WARP is far slower
+        // and kept losing the device on the PCs that ended up there (issue #8 looped 4 times
+        // and then died inside wgpu-core).
+        let mut cpu_switch_reason: Option<String> = None;
+        if self.gpu_preferences.force_cpu_renderer {
+            cpu_switch_reason = Some(format!(
+                "DX12 device could not be recreated after {} attempts",
+                self.consecutive_failed_rebuilds
+            ));
+        } else if composition_only_loss {
             // DWM / DirectComposition resets say nothing about the DX12 adapter's health.
         } else if self.total_frames == 0 {
             self.consecutive_zero_frame_recoveries =
                 self.consecutive_zero_frame_recoveries.saturating_add(1);
-            if self.consecutive_zero_frame_recoveries >= 2
-                && !self.gpu_preferences.force_software_adapter
-            {
-                eprintln!(
-                    "[ink-engine] Hardware DX12 swapchain failed {} times before first frame — switching automatically to WARP software adapter",
+            if self.consecutive_zero_frame_recoveries >= 2 {
+                cpu_switch_reason = Some(format!(
+                    "hardware DX12 failed {} times before the first frame",
                     self.consecutive_zero_frame_recoveries
-                );
-                self.gpu_preferences.force_software_adapter = true;
+                ));
             }
-        } else if self.recent_device_lost_ms.len() >= 3
-            && !self.gpu_preferences.force_software_adapter
-        {
-            eprintln!(
-                "[ink-engine] Hardware DX12 device lost {} times within 60 s — switching automatically to WARP software adapter",
+        } else if self.recent_device_lost_ms.len() >= 2 {
+            cpu_switch_reason = Some(format!(
+                "{} DX12 device lost {} times within 60 s",
+                if lost_on_software { "WARP" } else { "hardware" },
                 self.recent_device_lost_ms.len()
-            );
-            self.gpu_preferences.force_software_adapter = true;
-        }
-
-        // Already on WARP and still losing the device: there is no slower adapter left to fall
-        // back to, so another rebuild only repeats the same loss (issue #8 looped 4 times and then
-        // died inside wgpu-core). Stop and let the UI show the recovery banner.
-        if lost_on_software && !composition_only_loss && self.recent_device_lost_ms.len() >= 3 {
-            self.fatal_stop_reason = Some(format!(
-                "software renderer (WARP) lost the device {} times within 60 s: {}",
-                self.recent_device_lost_ms.len(),
-                self.last_device_lost_reason
             ));
+        }
+        if let Some(reason) = cpu_switch_reason {
+            let reason = format!("{reason}; last loss: {}", self.last_device_lost_reason);
+            self.switch_to_cpu_backend(target, doc_w, doc_h, reason);
             return;
         }
 
@@ -5645,10 +5773,11 @@ impl EngineThreadState {
         }
     }
 
-    /// After repeated failed device rebuilds, move to WARP; if WARP cannot be built either, stop
-    /// with a reported crash instead of retrying every 100 ms forever behind a black canvas.
+    /// After repeated failed device rebuilds, the next recovery pass moves to the CPU renderer
+    /// (`recover_from_device_lost` checks `force_cpu_renderer`). The stop is a last guard that
+    /// is only reachable if that switch itself keeps failing.
     fn note_failed_rebuild(&mut self, err: &str) {
-        const REBUILDS_BEFORE_WARP: u32 = 5;
+        const REBUILDS_BEFORE_CPU: u32 = 5;
         const REBUILDS_BEFORE_STOP: u32 = 10;
         self.consecutive_failed_rebuilds = self.consecutive_failed_rebuilds.saturating_add(1);
         if self.consecutive_failed_rebuilds >= REBUILDS_BEFORE_STOP {
@@ -5656,14 +5785,14 @@ impl EngineThreadState {
                 "could not recreate the DX12 device after {} attempts: {err}",
                 self.consecutive_failed_rebuilds
             ));
-        } else if self.consecutive_failed_rebuilds >= REBUILDS_BEFORE_WARP
-            && !self.gpu_preferences.force_software_adapter
+        } else if self.consecutive_failed_rebuilds >= REBUILDS_BEFORE_CPU
+            && !self.gpu_preferences.force_cpu_renderer
         {
             eprintln!(
-                "[ink-engine] DX12 rebuild failed {} times — switching to WARP software adapter",
+                "[ink-engine] DX12 rebuild failed {} times — switching to the CPU renderer",
                 self.consecutive_failed_rebuilds
             );
-            self.gpu_preferences.force_software_adapter = true;
+            self.gpu_preferences.force_cpu_renderer = true;
         }
     }
 
@@ -5723,7 +5852,11 @@ impl EngineThreadState {
         // Tier 1 (350 ms idle + >= 90% VRAM): trim transient brush/compositor caches without
         // evicting warm document tiles. Tier 2 (20 s deep idle): ALSO compact an oversized
         // GpuTilePool (> 128 MiB) back to baseline so idle UMA/RAM footprint stays minimal.
-        if self.total_frames > 0 && !self.is_any_stroke_active() && !self.navigator.is_active() {
+        if !self.is_cpu_mode()
+            && self.total_frames > 0
+            && !self.is_any_stroke_active()
+            && !self.navigator.is_active()
+        {
             // Stroke pool pages survive pen lifts (the next stroke reuses them) and go back to
             // the driver once nobody has drawn for `STROKE_POOL_IDLE_TTL`.
             if self.renderer.release_idle_stroke_pools() {
@@ -5762,7 +5895,8 @@ impl EngineThreadState {
 
         // Reclaim completed GPU submissions & dropped textures while idle so OS private bytes
         // drop promptly after strokes/renders without stalling active drawing frames!
-        if self.needs_idle_gpu_poll
+        if !self.is_cpu_mode()
+            && self.needs_idle_gpu_poll
             && !self.dirty
             && !self.is_any_stroke_active()
             && !self.navigator.is_active()
@@ -5776,7 +5910,15 @@ impl EngineThreadState {
         let should_emit_diag = now_ms - self.last_diag_emit_ms >= 250.0
             || (idle_changed && now_ms - self.last_diag_emit_ms >= 50.0);
 
-        if should_emit_diag {
+        if should_emit_diag && self.is_cpu_mode() {
+            self.last_diag_emit_ms = now_ms;
+            self.was_idle_diag = is_idle;
+            let diag = self.cpu_diagnostics(is_idle);
+            if let Ok(mut g) = self.shared_diag.lock() {
+                *g = diag.clone();
+            }
+            self.send_throttled_event(EngineEvent::Diagnostics(diag));
+        } else if should_emit_diag {
             self.last_diag_emit_ms = now_ms;
             self.was_idle_diag = is_idle;
             let fps = if self.total_frames == 0 {

@@ -19,7 +19,7 @@ interface NativeEngineRecoveryBannerProps {
 /**
  * Non-canvas HTML recovery overlay shown ONLY on Tauri desktop when the native Windows DX12
  * graphics engine is still initializing (after splash watchdog) or failed to initialize,
- * preventing a silent blank gray viewport and offering one-click WARP Software Safe Mode.
+ * preventing a silent blank gray viewport and offering one-click CPU Compatibility Mode.
  */
 export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProps> = ({
   nativeActive,
@@ -75,7 +75,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
   }
 
   const isCrash = crashMessage !== null;
-  // Already on WARP: "switch to WARP and restart" would only replay the same failure.
+  // Already on the CPU renderer (or legacy WARP): switching again would only replay the failure.
   const alreadySoftware = /basic render|warp|software/i.test(status.adapterName || '');
 
   if (status.initializing && !isCrash) {
@@ -93,7 +93,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
     );
   }
 
-  const handleSwitchToWarpAndRestart = async () => {
+  const handleSwitchToCpuAndRestart = async () => {
     setIsRestarting(true);
     setRestartError(null);
     try {
@@ -101,7 +101,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
       const updated = {
         ...current,
         autoOptimizePerformance: false,
-        // Moves only the canvas engine to WARP; the interface keeps its graphics API.
+        // Moves only the canvas engine to its CPU renderer; the interface keeps its graphics API.
         renderBackend: 'canvas2d' as const,
       };
       saveAppSettings(updated);
@@ -116,7 +116,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
       setRestartError(
         err instanceof Error
           ? err.message
-          : t('Please restart Ink Studio manually to apply Software Compatibility Mode.')
+          : t('Please restart Ink Studio manually to apply CPU Compatibility Mode.')
       );
     }
   };
@@ -178,10 +178,10 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
             <p className="text-xs text-ui-secondary leading-relaxed">
               {isCrash
                 ? t(
-                    'The DirectX 12 canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio. If it keeps happening, Software Compatibility Mode (WARP) avoids GPU driver problems.'
+                    'The DirectX 12 canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio. If it keeps happening, CPU Compatibility Mode draws the canvas without the graphics card and avoids GPU driver problems.'
                   )
                 : t(
-                    'Ink Studio could not start its DirectX 12 canvas renderer on your graphics driver. Switching to Software Compatibility Mode (WARP) usually resolves GPU driver or overlay conflicts.'
+                    'Ink Studio could not start its DirectX 12 canvas renderer on your graphics driver. Switching to CPU Compatibility Mode draws the canvas on the processor instead and avoids GPU driver or overlay conflicts.'
                   )}
             </p>
           </div>
@@ -230,7 +230,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
           <button
             type="button"
             disabled={isRestarting}
-            onClick={() => void handleSwitchToWarpAndRestart()}
+            onClick={() => void handleSwitchToCpuAndRestart()}
             className={
               isCrash
                 ? 'flex items-center gap-1.5 px-3 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-xs text-ui-primary cursor-pointer disabled:opacity-50 transition-colors'
@@ -241,7 +241,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
             <span>
               {isRestarting
                 ? t('Restarting...')
-                : t('Switch to Software Mode (WARP) & Restart')}
+                : t('Switch to CPU Compatibility Mode & Restart')}
             </span>
           </button>
           )}
