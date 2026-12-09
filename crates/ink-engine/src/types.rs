@@ -30,18 +30,20 @@ pub struct GpuInitPreferences {
 }
 
 impl GpuInitPreferences {
-    /// Applies the `INK_ENGINE_BACKEND` override (`cpu`, `warp`, `gpu`/`dx12`/`hardware`).
+    /// Applies the `INK_ENGINE_BACKEND` override (`cpu`, `warp`/`lavapipe`/`llvmpipe`,
+    /// `gpu`/`dx12`/`vulkan`/`hardware`).
     pub fn with_env_backend_override(mut self) -> Self {
         if let Ok(v) = std::env::var("INK_ENGINE_BACKEND") {
             match v.trim().to_ascii_lowercase().as_str() {
                 "cpu" | "software" | "compat" => {
                     self.force_cpu_renderer = true;
                 }
-                "warp" => {
+                // The OS software rasterizer: WARP on Windows, Mesa lavapipe (llvmpipe) on Linux.
+                "warp" | "lavapipe" | "llvmpipe" => {
                     self.force_cpu_renderer = false;
                     self.force_software_adapter = true;
                 }
-                "gpu" | "dx12" | "hardware" => {
+                "gpu" | "dx12" | "vulkan" | "hardware" => {
                     self.force_cpu_renderer = false;
                     self.force_software_adapter = false;
                 }
@@ -1015,6 +1017,17 @@ pub enum SurfaceTarget {
 }
 
 impl SurfaceTarget {
+    /// True for targets that present into an on-screen window (as opposed to headless tests
+    /// and tools). Window targets never fall back to the OS software rasterizer: they get the
+    /// CPU compatibility renderer instead.
+    #[inline]
+    pub fn is_visual(&self) -> bool {
+        match self {
+            Self::CompositionVisual { .. } => true,
+            Self::Headless { .. } => false,
+        }
+    }
+
     /// Helper to construct a `CompositionVisual` target from a raw `*mut c_void`.
     ///
     /// # Safety

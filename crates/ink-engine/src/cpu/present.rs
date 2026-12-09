@@ -8,6 +8,7 @@
 
 use super::viewport::PxRect;
 use crate::types::SurfaceTarget;
+#[cfg(windows)]
 use std::sync::Arc;
 
 /// What happened to a frame handed to [`CpuPresenter::present`].
@@ -56,6 +57,9 @@ impl CpuPresenter {
     /// Uploads `dirty` (or the whole frame when the presenter needs it) and presents.
     /// `pixels` is `width × height` opaque `0xAARRGGBB` (= BGRA8 bytes in memory).
     pub fn present(&mut self, pixels: &[u32], width: u32, height: u32, dirty: Option<PxRect>) -> PresentResult {
+        // Only the Windows presenter reads the pixels for now.
+        #[cfg(not(windows))]
+        let _ = (pixels, dirty);
         match self {
             #[cfg(windows)]
             Self::Composition(p) => p.present(pixels, width, height, dirty),
@@ -537,6 +541,7 @@ mod dcomp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::types::CompositionCommitStatus;
 
     #[test]
