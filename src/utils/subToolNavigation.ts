@@ -11,6 +11,7 @@ import {
   NEUTRAL_BRUSH_DEFAULTS,
   getEffectiveBrushSettings,
   getSavedBrushSettings,
+  mergeDualBrushConfigPreservingAssets,
   migrateLegacyPresetId,
   saveActiveDecorationPresetId,
   saveActivePresetId,
@@ -169,10 +170,15 @@ export function activateSubToolPreset(
       // Only apply if user hasn't already switched away to another preset
       if (useToolStore.getState().activePresetId !== targetId) return;
       const saved = getSavedBrushSettings(targetId);
+      const mergedDual = mergeDualBrushConfigPreservingAssets(
+        prepared.dualBrushConfig,
+        saved?.dualBrushConfig
+      );
       toolStoreActions.updateBrushSettings({
         ...NEUTRAL_BRUSH_DEFAULTS,
         ...prepared,
         ...saved,
+        ...(mergedDual !== undefined ? { dualBrushConfig: mergedDual } : {}),
         preset: targetId,
       });
     });

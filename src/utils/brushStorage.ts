@@ -275,6 +275,8 @@ const PREVIEW_TIP_INLINE_MAX_CHARS = 6_000;
 
 let _hydratedBrushIds: string[] = [];
 const _inFlightHydrations = new Map<string, Promise<CspBrush | null>>();
+let _inFlightLoadCustomBrushes: Promise<CspBrush[]> | null = null;
+let _storageResetGeneration = 0;
 const _previewJobs = new Set<string>();
 
 /** True when this list entry holds only metadata and its tips/textures are still in IndexedDB. */
@@ -326,6 +328,8 @@ function mergeDeferredAssets(brush: CspBrush, record: CspBrush): CspBrush {
     }
     if (dual.subTips === undefined && recDual.subTips !== undefined) dual.subTips = recDual.subTips;
     out.dualBrushConfig = dual;
+  } else if (!out.dualBrushConfig && recDual) {
+    out.dualBrushConfig = { ...recDual };
   }
   return out;
 }
@@ -416,7 +420,14 @@ export function hydrateCustomBrush(brushId: string): Promise<CspBrush | null> {
 
   const promise = (async () => {
     const sourceId = entry?.deferredAssetsId ?? brushId;
-    const record = await readBrushRecord(sourceId).catch(() => null);
+    let record = await readBrushRecord(sourceId).catch(() => null);
+    if (
+      !record &&
+      loadRawFromLocalStorage().some((b) => b.id === sourceId && hasHeavyBrushAssets(b))
+    ) {
+      await loadCustomBrushes().catch(() => []);
+      record = await readBrushRecord(sourceId).catch(() => null);
+    }
     const current = _cachedCustomBrushes.find((b) => b.id === brushId);
     if (!record) return current ?? null;
     if (current && !current.deferredAssetsId) return current; // a full save landed meanwhile
@@ -502,26 +513,37 @@ function scheduleBrushPreviews(brushIds: string[]): void {
   const todo = brushIds.filter((id) => !_previewJobs.has(id));
   if (todo.length === 0) return;
   for (const id of todo) _previewJobs.add(id);
+  const startGen = _storageResetGeneration;
   void (async () => {
-    let changed = false;
+    let pendingEmitCount = 0;
     for (const id of todo) {
       try {
+        if (_storageResetGeneration !== startGen) return;
         const record = await readBrushRecord(id).catch(() => null);
         const src = record ? firstTipUrl(record) : undefined;
         if (!record || !src || record.previewTipDataUrl) continue;
         const preview = await buildTipPreviewDataUrl(src);
-        if (!preview) continue;
+        if (!preview || _storageResetGeneration !== startGen) continue;
+        // Skip persisting if the brush was deleted while decoding its preview.
+        if (!_cachedCustomBrushes.some((b) => b.id === id)) continue;
         await putBrushRecord({ ...record, previewTipDataUrl: preview }).catch(() => {});
         const current = _cachedCustomBrushes.find((b) => b.id === id);
         if (current && !current.previewTipDataUrl) {
           replaceCachedBrush(id, { ...current, previewTipDataUrl: preview });
-          changed = true;
+          pendingEmitCount += 1;
+          // Flush on the first preview and in small batches so visible list thumbnails appear promptly.
+          if (pendingEmitCount === 1 || pendingEmitCount >= 4) {
+            pendingEmitCount = 0;
+            emitCustomBrushesChanged();
+          }
         }
       } finally {
         _previewJobs.delete(id);
       }
     }
-    if (changed) emitCustomBrushesChanged();
+    if (pendingEmitCount > 0 && _storageResetGeneration === startGen) {
+      emitCustomBrushesChanged();
+    }
   })();
 }
 
@@ -543,6 +565,7 @@ export function getCachedCustomBrushes(): CspBrush[] {
  * Resets in-memory brush cache (intended for unit tests).
  */
 export function resetBrushStorageCache(): void {
+  _storageResetGeneration += 1;
   for (const timer of _debouncedBrushSaves.values()) {
     clearTimeout(timer);
   }
@@ -551,6 +574,7 @@ export function resetBrushStorageCache(): void {
   inFlightTipLoads.clear();
   _hydratedBrushIds = [];
   _inFlightHydrations.clear();
+  _inFlightLoadCustomBrushes = null;
   _previewJobs.clear();
   _cachedCustomBrushes = [];
   _hasLoadedCustomBrushes = false;
@@ -657,99 +681,148 @@ function openDB(): Promise<IDBDatabase> {
  * Loads all imported Clip Studio Paint brushes from persistent IndexedDB storage.
  * Automatically migrates any legacy heavy brush payloads out of localStorage into IndexedDB.
  */
-export async function loadCustomBrushes(): Promise<CspBrush[]> {
-  const rawLegacy = loadRawFromLocalStorage();
-  const hasLegacyHeavy = rawLegacy.some(hasHeavyBrushAssets);
+export function loadCustomBrushes(): Promise<CspBrush[]> {
+  if (_inFlightLoadCustomBrushes) return _inFlightLoadCustomBrushes;
 
-  try {
-    const db = await openDB();
-    // Brushes that are fully loaded in memory stay that way (they may hold unsaved edits).
-    const loadedInMemory = new Map<string, CspBrush>();
-    for (const id of _hydratedBrushIds) {
-      const b = _cachedCustomBrushes.find((c) => c.id === id);
-      if (b && !b.deferredAssetsId) loadedInMemory.set(id, b);
-    }
-    const needPreview: string[] = [];
-    // Cursor scan: one stored brush is materialized at a time and reduced to its lightweight
-    // entry right away, so tips of all brushes never sit in memory together.
-    const idbBrushes = await new Promise<CspBrush[]>((resolve, reject) => {
-      const out: CspBrush[] = [];
-      const transaction = db.transaction([STORE_NAME], 'readonly');
-      const request = transaction.objectStore(STORE_NAME).openCursor();
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) {
-          resolve(out);
-          return;
-        }
-        const rec = normalizePersistedBrushCategory(cursor.value as CspBrush);
-        const kept = loadedInMemory.get(rec.id);
-        if (kept) {
-          out.push(kept);
-        } else {
-          if (!rec.previewTipDataUrl && firstTipUrl(rec)) needPreview.push(rec.id);
-          out.push(toDeferredBrush(rec));
-        }
-        cursor.continue();
-      };
-      request.onerror = () => reject(request.error);
-    });
+  const startGen = _storageResetGeneration;
+  const loadPromise = (async (): Promise<CspBrush[]> => {
+    const rawLegacy = loadRawFromLocalStorage();
+    const hasLegacyHeavy = rawLegacy.some(hasHeavyBrushAssets);
 
-    const byId = new Map<string, CspBrush>();
-    for (const b of idbBrushes) {
-      byId.set(b.id, b);
-    }
-
-    // Migrate any legacy brushes that still exist only in localStorage into IndexedDB
-    const toMigrate: CspBrush[] = [];
-    for (const legacy of rawLegacy) {
-      const normalizedLegacy = normalizePersistedBrushCategory(legacy);
-      if (!byId.has(normalizedLegacy.id)) {
-        byId.set(normalizedLegacy.id, toDeferredBrush(normalizedLegacy));
-        toMigrate.push(normalizedLegacy);
-        if (firstTipUrl(normalizedLegacy)) needPreview.push(normalizedLegacy.id);
+    try {
+      const db = await openDB();
+      // Brushes that are fully loaded in memory stay that way (they may hold unsaved edits).
+      const loadedInMemory = new Map<string, CspBrush>();
+      for (const id of _hydratedBrushIds) {
+        const b = _cachedCustomBrushes.find((c) => c.id === id);
+        if (b && !b.deferredAssetsId) loadedInMemory.set(id, b);
       }
-    }
-
-    if (toMigrate.length > 0) {
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction([STORE_NAME], 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          for (const b of toMigrate) {
-            store.put(b);
+      const needPreview: string[] = [];
+      // Cursor scan: one stored brush is materialized at a time and reduced to its lightweight
+      // entry right away, so tips of all brushes never sit in memory together.
+      const idbBrushes = await new Promise<CspBrush[]>((resolve, reject) => {
+        const out: CspBrush[] = [];
+        const transaction = db.transaction([STORE_NAME], 'readonly');
+        const request = transaction.objectStore(STORE_NAME).openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            resolve(out);
+            return;
           }
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-        });
-      } catch (err) {
-        handleIndexedDbError(err, 'custom brush migration');
+          const rec = normalizePersistedBrushCategory(cursor.value as CspBrush);
+          const kept = loadedInMemory.get(rec.id);
+          if (kept) {
+            out.push(
+              !kept.previewTipDataUrl && rec.previewTipDataUrl
+                ? { ...kept, previewTipDataUrl: rec.previewTipDataUrl }
+                : kept
+            );
+          } else {
+            if (!rec.previewTipDataUrl && firstTipUrl(rec)) needPreview.push(rec.id);
+            out.push(toDeferredBrush(rec));
+          }
+          cursor.continue();
+        };
+        request.onerror = () => reject(request.error);
+      });
+
+      const byId = new Map<string, CspBrush>();
+      for (const b of idbBrushes) {
+        byId.set(b.id, b);
       }
-    }
 
-    const brushes = Array.from(byId.values());
-    if (hasLegacyHeavy || toMigrate.length > 0) {
-      writeLightweightIndexToLocalStorage(brushes);
-    }
+      // Migrate any legacy brushes that still exist only in localStorage into IndexedDB
+      const toMigrate: CspBrush[] = [];
+      for (const legacy of rawLegacy) {
+        const normalizedLegacy = normalizePersistedBrushCategory(legacy);
+        if (!byId.has(normalizedLegacy.id)) {
+          byId.set(normalizedLegacy.id, toDeferredBrush(normalizedLegacy));
+          toMigrate.push(normalizedLegacy);
+          if (firstTipUrl(normalizedLegacy)) needPreview.push(normalizedLegacy.id);
+        }
+      }
 
-    _cachedCustomBrushes = brushes;
-    _hasLoadedCustomBrushes = true;
-    scheduleBrushPreviews(needPreview);
-    return brushes;
-  } catch {
-    // Strip heavy data URLs from localStorage even if IDB is unavailable
-    if (hasLegacyHeavy) {
-      writeLightweightIndexToLocalStorage(rawLegacy);
-    }
-    if (_cachedCustomBrushes.length > 0) {
+      if (toMigrate.length > 0) {
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction([STORE_NAME], 'readwrite');
+            const store = tx.objectStore(STORE_NAME);
+            for (const b of toMigrate) {
+              store.put(b);
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          });
+        } catch (err) {
+          handleIndexedDbError(err, 'custom brush migration');
+        }
+      }
+
+      // Re-check live in-memory state after async IDB reads so a brush hydrated or edited
+      // concurrently (e.g. active brush hydration at startup) is never clobbered back to deferred.
+      if (_storageResetGeneration !== startGen) {
+        return Array.from(byId.values());
+      }
+      const hydratedSet = new Set(_hydratedBrushIds);
+      const liveById = new Map<string, CspBrush>(_cachedCustomBrushes.map((b) => [b.id, b]));
+      for (const [id, scanned] of byId) {
+        const live = liveById.get(id);
+        if (!live) continue;
+        if ((!live.deferredAssetsId && hydratedSet.has(id)) || _debouncedBrushSaves.has(id)) {
+          byId.set(
+            id,
+            !live.previewTipDataUrl && scanned.previewTipDataUrl
+              ? { ...live, previewTipDataUrl: scanned.previewTipDataUrl }
+              : live
+          );
+        } else if (live.previewTipDataUrl && !scanned.previewTipDataUrl) {
+          byId.set(id, { ...scanned, previewTipDataUrl: live.previewTipDataUrl });
+        }
+      }
+      for (const [id, live] of liveById) {
+        if (
+          !byId.has(id) &&
+          ((!live.deferredAssetsId && hydratedSet.has(id)) || _debouncedBrushSaves.has(id))
+        ) {
+          byId.set(id, live);
+        }
+      }
+
+      const brushes = Array.from(byId.values());
+      if (hasLegacyHeavy || toMigrate.length > 0) {
+        writeLightweightIndexToLocalStorage(brushes);
+      }
+
+      _cachedCustomBrushes = brushes;
       _hasLoadedCustomBrushes = true;
-      return _cachedCustomBrushes;
+      scheduleBrushPreviews(needPreview);
+      return brushes;
+    } catch {
+      // Strip heavy data URLs from localStorage even if IDB is unavailable
+      if (hasLegacyHeavy) {
+        writeLightweightIndexToLocalStorage(rawLegacy);
+      }
+      if (_storageResetGeneration !== startGen) {
+        return _cachedCustomBrushes;
+      }
+      if (_cachedCustomBrushes.length > 0) {
+        _hasLoadedCustomBrushes = true;
+        return _cachedCustomBrushes;
+      }
+      const fallback = rawLegacy.map(stripHeavyBrushAssets);
+      _cachedCustomBrushes = fallback;
+      _hasLoadedCustomBrushes = true;
+      return fallback;
     }
-    const fallback = rawLegacy.map(stripHeavyBrushAssets);
-    _cachedCustomBrushes = fallback;
-    _hasLoadedCustomBrushes = true;
-    return fallback;
-  }
+  })().finally(() => {
+    if (_inFlightLoadCustomBrushes === loadPromise) {
+      _inFlightLoadCustomBrushes = null;
+    }
+  });
+
+  _inFlightLoadCustomBrushes = loadPromise;
+  return loadPromise;
 }
 
 /**

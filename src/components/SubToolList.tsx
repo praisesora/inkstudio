@@ -380,7 +380,7 @@ function renderBuiltinIcon(icon: BuiltinBrushDefinition['icon']) {
 }
 
 function buildCustomBrushPreviewSettings(custom: CspBrush): Partial<BrushSettings> {
-  const tipDataUrl = getCustomBrushPreviewUrl(custom);
+  const tipDataUrl = custom.tipDataUrl || getCustomBrushPreviewUrl(custom);
   return {
     ...NEUTRAL_BRUSH_DEFAULTS,
     preset: custom.id,
@@ -408,6 +408,7 @@ function buildCustomBrushPreviewSettings(custom: CspBrush): Partial<BrushSetting
     isColorTip: custom.isColorTip,
     isDualToneTip: custom.isDualToneTip,
     isRibbon: custom.isRibbon,
+    ribbonRepeatMode: custom.ribbonRepeatMode,
     subTips: custom.subTips,
     subTipOrder: custom.subTipOrder,
     dynamics: custom.dynamics,
@@ -421,7 +422,10 @@ function buildCustomBrushPreviewSettings(custom: CspBrush): Partial<BrushSetting
     wetEdge: custom.wetEdge,
     dualBrush: custom.dualBrush,
     dualBrushConfig: custom.dualBrushConfig,
+    dualBrushCompositeMode:
+      (custom.dualBrushCompositeMode as BrushSettings['dualBrushCompositeMode']) || undefined,
     dualTipDataUrl: custom.secondaryTipDataUrl,
+    dualSubTips: custom.dualSubTips,
     renderMode: custom.renderMode,
     bristle: custom.bristle,
     naturalPaint: custom.naturalPaint,

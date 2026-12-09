@@ -11,6 +11,7 @@ import {
   NEUTRAL_BRUSH_DEFAULTS,
   getEffectiveBrushSettings,
   getSavedBrushSettings,
+  mergeDualBrushConfigPreservingAssets,
   migrateLegacyPresetId,
   saveActiveDecorationPresetId,
   saveActivePresetId,
@@ -200,17 +201,32 @@ export function resolveQuickBrush(
         hardness: custom.hardness,
         thickness: custom.thickness,
         thicknessVertical: custom.thicknessVertical,
-        customTipDataUrl: tipDataUrl,
+        customTipDataUrl: custom.tipDataUrl || tipDataUrl,
         customTipAngle: custom.angle,
         customTipAngleDynamics: custom.angleDynamics,
         isColorTip: custom.isColorTip,
+        isDualToneTip: custom.isDualToneTip,
         isRibbon: custom.isRibbon,
+        ribbonRepeatMode: custom.ribbonRepeatMode,
         subTips: custom.subTips,
+        subTipOrder: custom.subTipOrder,
         dynamics: custom.dynamics,
+        spray: custom.spray,
+        taper: custom.taper,
+        paperTexture: custom.paperTexture,
+        surfaceTextureId: custom.surfaceTextureId,
+        grainMappingMode: custom.grainMappingMode,
+        textureDensity: custom.textureDensity,
         colorMixing: custom.colorMixing,
+        wetEdge: custom.wetEdge,
+        dualBrush: custom.dualBrush,
+        dualBrushConfig: custom.dualBrushConfig,
+        dualTipDataUrl: custom.secondaryTipDataUrl,
+        dualSubTips: custom.dualSubTips,
         renderMode: custom.renderMode,
         bristle: custom.bristle,
         naturalPaint: custom.naturalPaint,
+        impasto: custom.impasto,
       },
     };
   }
@@ -239,10 +255,15 @@ export async function activateQuickBrush(
     }
     const prepared = await prepareBrushSettingsForCsp(resolved.customBrush);
     const saved = getSavedBrushSettings(resolved.customBrush.id);
+    const mergedDual = mergeDualBrushConfigPreservingAssets(
+      prepared.dualBrushConfig,
+      saved?.dualBrushConfig
+    );
     toolStoreActions.updateBrushSettings({
       ...NEUTRAL_BRUSH_DEFAULTS,
       ...prepared,
       ...saved,
+      ...(mergedDual !== undefined ? { dualBrushConfig: mergedDual } : {}),
       preset: resolved.customBrush.id,
     });
     return;

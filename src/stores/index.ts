@@ -5,6 +5,7 @@ export {
   useToolStore,
   toolStoreActions,
   hydrateMissingBrushImages,
+  hydrateStartupActiveBrush,
   interactiveToolBridge,
   COLOR_HISTORY_STORAGE_KEY,
   MAX_COLOR_HISTORY,

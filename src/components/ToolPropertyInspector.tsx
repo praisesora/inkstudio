@@ -77,7 +77,8 @@ import {
   ERASER_PRESET_ID,
   DEFAULT_BRUSH_PRESET_ID,
 } from '../utils/brushPresetManager';
-import { renderBrushStrokePreview } from '../utils/brushPreview';
+import { cancelBrushPreviewForCanvas, renderBrushStrokePreview } from '../utils/brushPreview';
+import { isNativeCanvasActive, subscribeNativeCanvasActive } from '../utils/nativeEngineBridge';
 import {
   detectMatchingPressurePreset,
   hasCustomPenPressure,
@@ -285,7 +286,12 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
     const [openAccordion, setOpenAccordion] = useState<InspectorAccordionId | null>(null);
     const [warningsExpanded, setWarningsExpanded] = useState<boolean>(false);
+    const [nativeCanvasActive, setNativeCanvasActive] = useState<boolean>(() =>
+      isNativeCanvasActive()
+    );
     const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+
+    useEffect(() => subscribeNativeCanvasActive(setNativeCanvasActive), []);
 
     const isBrushOrEraser = isBrushLikeTool(currentTool);
 
@@ -432,6 +438,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       return () => {
         cancelAnimationFrame(rafId);
         loadListenerCleanup?.();
+        cancelBrushPreviewForCanvas(canvas);
       };
     }, [
       isHidden,
@@ -442,6 +449,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       secondaryColor,
       previewStrokeColor,
       previewBgColor,
+      nativeCanvasActive,
     ]);
 
     const activePreset: BrushPresetId = brushSettings.preset || DEFAULT_BRUSH_PRESET_ID;

@@ -329,6 +329,7 @@ export interface BrushPersistentSettings {
   flipV?: CspTipFlipMode;
   subTipOrder?: CspSubTipOrder;
   isRibbon?: boolean;
+  ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
   isDualToneTip?: boolean;
   customTipAngle?: number;
   customTipAngleDynamics?: CspAngleDynamicsMode;
@@ -463,6 +464,7 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
   spray: undefined,
   taper: undefined,
   isRibbon: false,
+  ribbonRepeatMode: undefined,
   colorMixing: false,
   perceptualMixing: true,
   amountOfPaint: 0.7,
@@ -771,6 +773,7 @@ const PERSISTENT_KEYS: (keyof BrushPersistentSettings)[] = [
   'flipV',
   'subTipOrder',
   'isRibbon',
+  'ribbonRepeatMode',
   'isDualToneTip',
   'customTipAngle',
   'customTipAngleDynamics',
@@ -864,6 +867,27 @@ function sanitizeDualBrushConfigForPresetStorage(
     ...lightweight
   } = cfg;
   return lightweight;
+}
+
+/**
+ * Merges a lightweight/saved `dualBrushConfig` override onto a base config that carries
+ * tip/sub-tip data URLs and decoded images, without wiping out those tip assets.
+ */
+export function mergeDualBrushConfigPreservingAssets(
+  base?: CspDualBrushConfig,
+  override?: CspDualBrushConfig
+): CspDualBrushConfig | undefined {
+  if (!base && !override) return undefined;
+  if (!override) return base;
+  if (!base) return override;
+  return {
+    ...base,
+    ...override,
+    tipDataUrl: override.tipDataUrl ?? base.tipDataUrl,
+    tipImage: override.tipImage ?? base.tipImage,
+    subTips: override.subTips ?? base.subTips,
+    subTipImages: override.subTipImages ?? base.subTipImages,
+  };
 }
 
 function mergeIntoMemoryCache(presetId: string, settings: Partial<BrushSettings>): Record<string, BrushPersistentSettings> {
@@ -1127,16 +1151,10 @@ export function getEffectiveBrushSettings(
             subTipImages: dualSubTipImages ?? cspMatch.dualBrushConfig.subTipImages,
           }
         : undefined;
-      const mergedDualBrushConfig = saved?.dualBrushConfig
-        ? {
-            ...baseDualBrushConfig,
-            ...saved.dualBrushConfig,
-            tipDataUrl: saved.dualBrushConfig.tipDataUrl ?? baseDualBrushConfig?.tipDataUrl,
-            tipImage: baseDualBrushConfig?.tipImage,
-            subTips: saved.dualBrushConfig.subTips ?? baseDualBrushConfig?.subTips,
-            subTipImages: baseDualBrushConfig?.subTipImages,
-          }
-        : baseDualBrushConfig;
+      const mergedDualBrushConfig = mergeDualBrushConfigPreservingAssets(
+        baseDualBrushConfig,
+        saved?.dualBrushConfig
+      );
 
       return {
         ...NEUTRAL_BRUSH_DEFAULTS,
@@ -1199,6 +1217,7 @@ export function getEffectiveBrushSettings(
         spray: cspMatch.spray,
         taper: cspMatch.taper,
         isRibbon: cspMatch.isRibbon,
+        ribbonRepeatMode: cspMatch.ribbonRepeatMode,
         colorMixing: cspMatch.colorMixing,
         perceptualMixing: cspMatch.perceptualMixing ?? true,
         amountOfPaint: cspMatch.amountOfPaint ?? 0.7,
@@ -1273,16 +1292,10 @@ export function getEffectiveBrushSettings(
   // 3. Builtin brush
   const builtinCfg = getBuiltinBrushConfig(resolvedPresetId as BrushPresetId);
   if (builtinCfg) {
-    const mergedDualBrushConfig = saved?.dualBrushConfig
-      ? {
-          ...builtinCfg.dualBrushConfig,
-          ...saved.dualBrushConfig,
-          tipDataUrl: saved.dualBrushConfig.tipDataUrl ?? builtinCfg.dualBrushConfig?.tipDataUrl,
-          tipImage: builtinCfg.dualBrushConfig?.tipImage,
-          subTips: saved.dualBrushConfig.subTips ?? builtinCfg.dualBrushConfig?.subTips,
-          subTipImages: builtinCfg.dualBrushConfig?.subTipImages,
-        }
-      : builtinCfg.dualBrushConfig;
+    const mergedDualBrushConfig = mergeDualBrushConfigPreservingAssets(
+      builtinCfg.dualBrushConfig,
+      saved?.dualBrushConfig
+    );
     return {
       ...NEUTRAL_BRUSH_DEFAULTS,
       preset: resolvedPresetId,

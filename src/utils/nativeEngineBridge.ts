@@ -2151,6 +2151,8 @@ export async function buildNativeBrushConfigPayload(
   };
 }
 
+let nativeBrushSyncSeq = 0;
+
 /**
  * Uploads any uncached custom tips / sub-tips / dual-tips / paper texture once by content hash,
  * then syncs the full CSP-compatible `NativeBrushConfig` to `ink-engine`.
@@ -2163,6 +2165,7 @@ export async function syncNativeFullBrushConfig(
   isBgEraser = false
 ): Promise<void> {
   if (!cachedNativeActive || !isTauriDesktopRuntime() || !bs) return;
+  const seq = ++nativeBrushSyncSeq;
   try {
     const payload = await buildNativeBrushConfigPayload(
       tool,
@@ -2171,6 +2174,7 @@ export async function syncNativeFullBrushConfig(
       secondaryColor,
       isBgEraser
     );
+    if (seq !== nativeBrushSyncSeq) return;
     await setNativeFullBrush(payload);
   } catch {
     // Ignore transient IPC / malformed brush config errors during sync

@@ -549,6 +549,9 @@ export function computeNativeBrushSyncSignature(
       dualCfg?.ribbonRepeatMode,
       brushSettings.dualScale,
       cachedFnv1aHashHex(brushSettings.dualTipDataUrl),
+      brushSettings.dualSubTips?.map(
+        (t) => `${t.width}x${t.height}:${cachedFnv1aHashHex(t.dataUrl)}`
+      ),
       bsExt.dualFlipH,
       bsExt.dualFlipV,
       bsExt.dualThicknessVertical,

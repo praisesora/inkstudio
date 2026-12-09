@@ -8,6 +8,7 @@ import {
 import { getBuiltinBrushConfig } from '../utils/presetBrushes';
 import { getPreloadedTipImage, preloadTipImage } from '../utils/brushStorage';
 import { DEFAULT_BRUSH_PRESET_ID } from '../utils/brushPresetManager';
+import { isNativeCanvasActive, subscribeNativeCanvasActive } from '../utils/nativeEngineBridge';
 
 interface BrushPreviewProps {
   preset?: BrushPresetId;
@@ -147,9 +148,12 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
   const [measuredWidth, setMeasuredWidth] = useState<number>(fixedWidth || 140);
   const rafIdRef = useRef<number | null>(null);
   const [assetLoadRevision, setAssetLoadRevision] = useState<number>(0);
+  const [nativeCanvasActive, setNativeCanvasActive] = useState<boolean>(() => isNativeCanvasActive());
   const [isVisible, setIsVisible] = useState<boolean>(
     () => !lazy || typeof IntersectionObserver === 'undefined'
   );
+
+  useEffect(() => subscribeNativeCanvasActive(setNativeCanvasActive), []);
 
   const tipUrl =
     customTipImage?.src ||
@@ -518,6 +522,7 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
     dualTipUrl,
     customTipAngle,
     assetLoadRevision,
+    nativeCanvasActive,
     tool,
     strokeColor,
     secondaryColor,

@@ -69,6 +69,7 @@ import { useExternalFileDrop } from './hooks/useExternalFileDrop';
 import {
   autoActionStoreActions,
   documentStoreActions,
+  hydrateStartupActiveBrush,
   scene3DBridge,
   selectHasOpenDocument,
   toolStoreActions,
@@ -145,8 +146,11 @@ export function App() {
 
   // Probe native DX12 engine readiness immediately on App mount so startup documents
   // and cold-launch files never race ahead of `initNativeEngineBridge()`.
+  // Also hydrate any imported custom brush restored synchronously from the lightweight
+  // localStorage index so its IndexedDB tips/textures are loaded for drawing and previews.
   useEffect(() => {
     void initNativeEngineBridge();
+    void hydrateStartupActiveBrush();
   }, []);
 
   // Delayed silent startup check for desktop Tauri updates (never blocks startup or crash recovery)

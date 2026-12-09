@@ -3,6 +3,7 @@ import {
   BrushSettings,
   BrushPresetId,
   CanvasColorMode,
+  CspBrush,
   WandSettings,
   FillSettings,
   TextSettings,
@@ -37,17 +38,20 @@ import {
 import {
   saveBrushSettingsDebounced,
   getEffectiveBrushSettings,
+  getSavedBrushSettings,
   getActivePresetId,
   saveActivePresetId,
   getActiveDecorationPresetId,
   saveActiveDecorationPresetId,
+  mergeDualBrushConfigPreservingAssets,
   ERASER_PRESET_ID,
   DEFAULT_BRUSH_PRESET_ID,
+  NEUTRAL_BRUSH_DEFAULTS,
 } from '../utils/brushPresetManager';
 import { DEFAULT_DECORATION_PRESET_ID } from '../utils/presetBrushes';
 import {
   getCachedCustomBrushes,
-  pickBrushAssetSettings,
+  loadCustomBrushes,
   preloadTipImage,
   prepareBrushSettingsForCsp,
 } from '../utils/brushStorage';
@@ -454,6 +458,182 @@ function buildRestoredBrushSettings(
   };
 }
 
+function isMissingCustomBrushAssetUrls(settings: BrushSettings, custom: CspBrush): boolean {
+  if (custom.tipDataUrl && !settings.customTipDataUrl) return true;
+  if (
+    custom.subTips &&
+    custom.subTips.length > 0 &&
+    (!settings.subTips || settings.subTips.length === 0)
+  ) {
+    return true;
+  }
+  if (custom.paperTexture && !settings.paperTexture) return true;
+  const customDualTipUrl = custom.secondaryTipDataUrl || custom.dualBrushConfig?.tipDataUrl;
+  if (customDualTipUrl && !settings.dualTipDataUrl && !settings.dualBrushConfig?.tipDataUrl) {
+    return true;
+  }
+  const customDualSubTips = custom.dualSubTips || custom.dualBrushConfig?.subTips;
+  if (
+    customDualSubTips &&
+    customDualSubTips.length > 0 &&
+    (!settings.dualSubTips || settings.dualSubTips.length === 0) &&
+    (!settings.dualBrushConfig?.subTips || settings.dualBrushConfig.subTips.length === 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function applyHydratedCustomBrushAssets(
+  presetId: string,
+  custom: CspBrush
+): Promise<boolean> {
+  const prepared = await prepareBrushSettingsForCsp(custom).catch(() => null);
+  if (!prepared) return false;
+  const cur = useToolStore.getState();
+  if (cur.brushSettings.preset !== presetId) return false;
+
+  const patch: Partial<BrushSettings> = {};
+  if (!cur.brushSettings.customTipDataUrl && prepared.customTipDataUrl) {
+    patch.customTipDataUrl = prepared.customTipDataUrl;
+  }
+  if (!cur.brushSettings.customTipImage && prepared.customTipImage) {
+    patch.customTipImage = prepared.customTipImage;
+  }
+  if (
+    (!cur.brushSettings.subTips || cur.brushSettings.subTips.length === 0) &&
+    prepared.subTips &&
+    prepared.subTips.length > 0
+  ) {
+    patch.subTips = prepared.subTips;
+  }
+  if (
+    (!cur.brushSettings.subTipImages || cur.brushSettings.subTipImages.length === 0) &&
+    prepared.subTipImages &&
+    prepared.subTipImages.length > 0
+  ) {
+    patch.subTipImages = prepared.subTipImages;
+  }
+  if (!cur.brushSettings.dualTipDataUrl && prepared.dualTipDataUrl) {
+    patch.dualTipDataUrl = prepared.dualTipDataUrl;
+  }
+  if (!cur.brushSettings.dualTipImage && prepared.dualTipImage) {
+    patch.dualTipImage = prepared.dualTipImage;
+  }
+  if (
+    (!cur.brushSettings.dualSubTips || cur.brushSettings.dualSubTips.length === 0) &&
+    prepared.dualSubTips &&
+    prepared.dualSubTips.length > 0
+  ) {
+    patch.dualSubTips = prepared.dualSubTips;
+  }
+  if (
+    (!cur.brushSettings.dualSubTipImages || cur.brushSettings.dualSubTipImages.length === 0) &&
+    prepared.dualSubTipImages &&
+    prepared.dualSubTipImages.length > 0
+  ) {
+    patch.dualSubTipImages = prepared.dualSubTipImages;
+  }
+  if (!cur.brushSettings.paperTexture && prepared.paperTexture) {
+    patch.paperTexture = prepared.paperTexture;
+  }
+  if (!cur.brushSettings.paperTextureImage && prepared.paperTextureImage) {
+    patch.paperTextureImage = prepared.paperTextureImage;
+  }
+  const mergedDual = mergeDualBrushConfigPreservingAssets(
+    prepared.dualBrushConfig,
+    cur.brushSettings.dualBrushConfig
+  );
+  if (mergedDual !== undefined && mergedDual !== cur.brushSettings.dualBrushConfig) {
+    patch.dualBrushConfig = mergedDual;
+  }
+  if (
+    cur.brushSettings.ribbonRepeatMode === undefined &&
+    prepared.ribbonRepeatMode !== undefined
+  ) {
+    patch.ribbonRepeatMode = prepared.ribbonRepeatMode;
+  }
+  if (Object.keys(patch).length > 0) {
+    toolStoreActions.updateBrushSettings(patch);
+  }
+  return true;
+}
+
+/**
+ * Hydrates the active brush restored synchronously at startup.
+ * Because the synchronous localStorage brush index strips heavy tip/sub-tip/dual-tip/paper
+ * data URLs (kept in IndexedDB), an imported brush that was selected on previous exit starts
+ * without its tip/texture assets until hydrated here. Also restores an active imported brush
+ * from IndexedDB if it was missing from the localStorage lightweight index.
+ */
+export async function hydrateStartupActiveBrush(): Promise<void> {
+  const initialState = useToolStore.getState();
+  const initialTool = initialState.tool;
+  const initialPresetId = initialState.brushSettings.preset;
+
+  // Fast path: active preset is already a known custom brush in cache/localStorage index.
+  if (initialPresetId && initialPresetId !== ERASER_PRESET_ID) {
+    const cachedMatch = getCachedCustomBrushes().find((b) => b.id === initialPresetId);
+    if (cachedMatch) {
+      if (
+        cachedMatch.deferredAssetsId ||
+        isMissingCustomBrushAssetUrls(initialState.brushSettings, cachedMatch)
+      ) {
+        await applyHydratedCustomBrushAssets(initialPresetId, cachedMatch);
+      } else {
+        hydrateMissingBrushImages(initialState.brushSettings);
+      }
+      return;
+    }
+  }
+
+  // Fallback path: saved active preset is an imported brush not yet in the synchronous
+  // localStorage index (so startup fell back to the default preset). Load from IndexedDB
+  // and restore it if the user has not switched brushes in the meantime.
+  const savedActivePreset =
+    initialTool === 'decoration' ? getActiveDecorationPresetId() : getActivePresetId();
+  const isCustomId =
+    Boolean(savedActivePreset) &&
+    (savedActivePreset.startsWith('csp-') || savedActivePreset.startsWith('inkb-'));
+  if (!isCustomId) {
+    hydrateMissingBrushImages(initialState.brushSettings);
+    return;
+  }
+
+  const loaded = await loadCustomBrushes().catch(() => []);
+  const match = loaded.find((b) => b.id === savedActivePreset);
+  if (!match) return;
+
+  const currentState = useToolStore.getState();
+  if (currentState.tool !== initialTool || currentState.brushSettings.preset !== initialPresetId) {
+    return;
+  }
+
+  if (currentState.brushSettings.preset === savedActivePreset) {
+    await applyHydratedCustomBrushAssets(savedActivePreset, match);
+    return;
+  }
+
+  const prepared = await prepareBrushSettingsForCsp(match).catch(() => null);
+  if (!prepared) return;
+  const latestState = useToolStore.getState();
+  if (latestState.tool !== initialTool || latestState.brushSettings.preset !== initialPresetId) {
+    return;
+  }
+  const saved = getSavedBrushSettings(savedActivePreset);
+  const mergedDual = mergeDualBrushConfigPreservingAssets(
+    prepared.dualBrushConfig,
+    saved?.dualBrushConfig
+  );
+  toolStoreActions.updateBrushSettings({
+    ...NEUTRAL_BRUSH_DEFAULTS,
+    ...prepared,
+    ...saved,
+    ...(mergedDual !== undefined ? { dualBrushConfig: mergedDual } : {}),
+    preset: savedActivePreset,
+  });
+}
+
 /**
  * Lazily hydrates any missing `HTMLImageElement` fields on a synchronously restored brush
  * (e.g. after switching tools or resetting a custom brush whose tip image was evicted from
@@ -463,17 +643,14 @@ export function hydrateMissingBrushImages(settings: BrushSettings): void {
   const presetId = settings.preset;
   if (!presetId) return;
 
-  // Lazily stored custom brush: its tips/textures are still in IndexedDB, load them first.
-  const deferredCustom = getCachedCustomBrushes().find(
-    (b) => b.id === presetId && b.deferredAssetsId
-  );
-  if (deferredCustom) {
-    void prepareBrushSettingsForCsp(deferredCustom)
-      .then((prepared) => {
-        if (useToolStore.getState().brushSettings.preset !== presetId) return;
-        toolStoreActions.updateBrushSettings(pickBrushAssetSettings(prepared));
-      })
-      .catch(() => {});
+  // Lazily stored custom brush (or hydrated brush whose asset URLs are not yet on `settings`):
+  // load its tips/textures from IndexedDB first and patch them into the active tool state.
+  const customMatch = getCachedCustomBrushes().find((b) => b.id === presetId);
+  if (
+    customMatch &&
+    (customMatch.deferredAssetsId || isMissingCustomBrushAssetUrls(settings, customMatch))
+  ) {
+    void applyHydratedCustomBrushAssets(presetId, customMatch);
     return;
   }
 
