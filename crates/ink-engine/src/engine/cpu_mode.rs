@@ -961,12 +961,14 @@ impl EngineThreadState {
             self.perf_counters.frames_over_16ms.fetch_add(1, Ordering::Relaxed);
         }
 
+        const MAX_CPU_PRESENT_FAILURES: u32 = 20;
         match result {
             PresentResult::Presented | PresentResult::Skipped => {
                 self.viewport_commit_pending = false;
                 self.legacy_pending_dabs.clear();
                 self.dirty = false;
                 self.skipped_retry_after_ms = 0.0;
+                self.consecutive_failed_rebuilds = 0;
                 if matches!(result, PresentResult::Presented) {
                     self.note_cpu_frame_presented(frame_start_ms);
                 } else {
@@ -975,17 +977,34 @@ impl EngineThreadState {
             }
             PresentResult::DeviceLost(why) => {
                 // The D3D11 presenter rebuilds itself (and moves to D3D11 WARP after repeated
-                // hardware losses) on the next frame; retry shortly with a full upload.
+                // hardware losses) on the next frame; retry shortly with a full upload, but stop
+                // after sustained failures so the recovery banner appears instead of looping forever.
                 eprintln!("[ink-engine] CPU presenter lost its D3D11 device: {why}");
                 self.last_device_lost_reason = format!("CPU presenter: {why}");
-                self.skipped_retry_after_ms = clock::now_ms() + 50.0;
+                self.consecutive_failed_rebuilds = self.consecutive_failed_rebuilds.saturating_add(1);
+                if self.consecutive_failed_rebuilds >= MAX_CPU_PRESENT_FAILURES {
+                    self.fatal_stop_reason = Some(format!(
+                        "CPU compatibility presenter failed {} times in a row: {why}",
+                        self.consecutive_failed_rebuilds
+                    ));
+                } else {
+                    self.skipped_retry_after_ms = clock::now_ms() + 50.0;
+                }
             }
             PresentResult::CompositionLost => {
                 if let Some(cpu) = self.cpu.as_mut() {
                     cpu.presenter.recover_visual();
                 }
                 self.viewport_commit_pending = true;
-                self.skipped_retry_after_ms = clock::now_ms() + 50.0;
+                self.consecutive_failed_rebuilds = self.consecutive_failed_rebuilds.saturating_add(1);
+                if self.consecutive_failed_rebuilds >= MAX_CPU_PRESENT_FAILURES {
+                    self.fatal_stop_reason = Some(format!(
+                        "CPU compatibility presenter lost DirectComposition {} times in a row",
+                        self.consecutive_failed_rebuilds
+                    ));
+                } else {
+                    self.skipped_retry_after_ms = clock::now_ms() + 50.0;
+                }
             }
         }
 

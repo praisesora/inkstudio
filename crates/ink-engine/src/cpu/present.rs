@@ -496,7 +496,10 @@ mod dcomp {
                     Ok(back) => {
                         state.ctx.CopyResource(&back, &state.frame_tex);
                         drop(back);
-                        state.swapchain.Present(0, DXGI_PRESENT(0))
+                        // Sync interval 1 paces continuous hover/pen frames to DWM VBlank
+                        // (matching DX12's PresentMode::Fifo) so high-rate mice/tablets don't
+                        // spin Rayon at 240–1000 FPS on a 60 Hz laptop.
+                        state.swapchain.Present(1, DXGI_PRESENT(0))
                     }
                     Err(e) => e.code(),
                 }

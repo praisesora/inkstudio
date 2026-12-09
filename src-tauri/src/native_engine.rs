@@ -219,18 +219,18 @@ pub fn gpu_prefs_from_startup_config(
 pub fn get_status() -> NativeEngineStatusPayload {
     let active = is_active();
     let init_done = INIT_COMPLETED_FLAG.load(Ordering::Acquire);
-    let diag = if active { Some(get_diagnostics()) } else { None };
+    // Keep reading the last known diagnostics even after a mid-session crash (when `active`
+    // flips false) so the recovery banner and copied diagnostics still report the real adapter
+    // and backend (and know when the engine was already in CPU compatibility mode).
+    let diag = get_diagnostics();
     let init_error = LAST_INIT_ERROR.read().clone();
     NativeEngineStatusPayload {
         active,
         initializing: !init_done,
         init_error,
-        adapter_name: diag.as_ref().map(|d| d.adapter_name.clone()).unwrap_or_default(),
-        backend: diag.as_ref().map(|d| d.backend.clone()).unwrap_or_default(),
-        composition_mode: diag
-            .as_ref()
-            .map(|d| d.composition_mode.clone())
-            .unwrap_or_default(),
+        adapter_name: diag.adapter_name,
+        backend: diag.backend,
+        composition_mode: diag.composition_mode,
         log_path: engine_log_path().to_string_lossy().into_owned(),
     }
 }
