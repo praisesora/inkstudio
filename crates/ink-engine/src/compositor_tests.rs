@@ -553,6 +553,8 @@ fn test_frame_geometry_and_frustum_scissor_math() {
     assert_eq!(bounds.min_x, 2);
     assert_eq!(bounds.max_x, 118);
 
+    assert_eq!(select_lod_for_zoom(0.02), 5);
+    assert_eq!(select_lod_for_zoom(0.05), 4);
     assert_eq!(select_lod_for_zoom(0.08), 3);
     assert_eq!(select_lod_for_zoom(0.20), 2);
     assert_eq!(select_lod_for_zoom(0.45), 1);
@@ -4459,5 +4461,105 @@ fn test_dx12_zoomed_out_monochrome_smooth_rendering_and_1bit_invariance() {
 
         renderer.clear_live_stroke();
         renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+}
+
+/// Heavy zoom-out of a 20 000 px canvas draws from LOD 4 / LOD 5 tiles (4096 / 8192 doc px per
+/// tile) and still shows the right colours where solid and textured tiles meet.
+#[test]
+fn test_20k_canvas_heavy_zoom_out_renders_from_lod4_and_lod5() {
+    use crate::tiles::{TileKind, BYTES_32BIT, MAX_TILE_LOD};
+    use crate::{TileCoord, TileData, TILE_SIZE};
+    use std::sync::Arc;
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(640, 640) else {
+        return;
+    };
+    assert_eq!(MAX_TILE_LOD, 5);
+
+    // Tiles x 0..5120 are solid red, x 5120..10240 textured blue (never compacts to solid),
+    // all in rows y 0..2048 of a 20 000 × 20 000 canvas.
+    let mut doc = make_empty_doc("doc-20k-lod45", 20_000, 20_000);
+    let lid = "layer-20k".to_string();
+    let mut meta = LayerNodeMeta::new_raster(&lid, "20K");
+    meta.visible = true;
+    let mut grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+    let red = [220u8, 30, 30, 255];
+    let blue = [30u8, 60, 220, 255];
+    for ty in 0..8i32 {
+        for tx in 0..40i32 {
+            let tile = if tx < 20 {
+                TileData::new_solid(TileFormat::Color32Bit, TileKind::Raster, red)
+            } else {
+                let mut rgba = vec![0u8; BYTES_32BIT];
+                for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+                    px.copy_from_slice(&blue);
+                    if i % TILE_SIZE == 0 {
+                        px[1] = 64; // one faintly different column keeps the tile non-solid
+                    }
+                }
+                TileData::from_raw(TileFormat::Color32Bit, TileKind::Raster, rgba)
+            };
+            grid.set_tile(TileCoord::new(tx, ty), Arc::new(tile));
+        }
+    }
+    doc.layers.push(LayerNode { meta, grid });
+    renderer.sync_document_lazy(&doc);
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 640,
+        height_px: 640,
+        dpr: 1.0,
+    };
+    for (zoom, lod) in [(0.03f32, 5u8), (0.05, 4)] {
+        assert_eq!(select_lod_for_zoom(zoom), lod);
+        // `pan` is where the doc centre lands: put doc (0, 0) at screen (20, 20).
+        let origin = 20.0f32;
+        let cam = CameraState {
+            pan_x: origin + 10_000.0 * zoom,
+            pan_y: origin + 10_000.0 * zoom,
+            zoom,
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (w, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+        let at = |doc_x: f32, doc_y: f32| {
+            pixel_at(
+                &rgba,
+                w,
+                (origin + doc_x * zoom) as u32,
+                (origin + doc_y * zoom) as u32,
+            )
+        };
+        let close = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 8);
+        let red_px = at(2560.0, 1024.0);
+        let blue_px = at(7680.0, 1024.0);
+        assert!(close(red_px, red), "zoom {zoom}: red region drew {red_px:?}");
+        assert!(close(blue_px, blue), "zoom {zoom}: blue region drew {blue_px:?}");
+
+        // The mixed tile at the canvas origin is a real (non-solid) mip tile at this LOD.
+        let key = renderer
+            .tile_pool_mut()
+            .try_make_key(&doc.id, &lid, lod, TileCoord::new(0, 0))
+            .expect("layer key interned");
+        assert!(
+            renderer.tile_pool_mut().get_slot(&key).is_some(),
+            "zoom {zoom}: LOD {lod} tile (0,0) was not built"
+        );
     }
 }

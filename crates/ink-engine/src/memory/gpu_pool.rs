@@ -1583,13 +1583,13 @@ impl GpuTilePool {
             .is_some_and(|&slot| self.slots[slot as usize].version == expected_version)
     }
 
-    /// Evicts stale LOD 1..=3 tiles in `dirty_lods` for `(doc_id, layer_id)` without regenerating
-    /// them (used on pen-up when non-visible LODs can be rebuilt lazily on demand).
+    /// Evicts stale LOD 1..=MAX_TILE_LOD tiles in `dirty_lods` for `(doc_id, layer_id)` without
+    /// regenerating them (used on pen-up when non-visible LODs can be rebuilt lazily on demand).
     pub fn evict_dirty_lods(
         &mut self,
         doc_id: &str,
         layer_id: &str,
-        dirty_lods: &[Vec<TileCoord>; 3],
+        dirty_lods: &[Vec<TileCoord>; crate::tiles::LOD_LEVELS],
         skip_lod: Option<u8>,
     ) {
         let Some(&doc_key) = self.doc_intern.get(doc_id) else {
@@ -2848,7 +2848,7 @@ impl GpuTilePool {
         self.mipmap_submits = self.mipmap_submits.saturating_add(submits);
     }
 
-    /// Generates a batch of parent mipmap tiles (LOD `1..=3`) on the GPU using the
+    /// Generates a batch of parent mipmap tiles (LOD `1..=MAX_TILE_LOD`) on the GPU using the
     /// dynamic-offset `cs_downsample` compute shader in **ONE `CommandEncoder` + ONE `queue.submit`**
     /// (automatically chunking only when VRAM pool unpinned capacity is tight).
     ///
@@ -2906,7 +2906,7 @@ impl GpuTilePool {
         dst_slots
     }
 
-    /// Generates a parent mipmap tile (LOD `target_lod` in `1..=3`) on the GPU using the
+    /// Generates a parent mipmap tile (LOD `target_lod` in `1..=MAX_TILE_LOD`) on the GPU using the
     /// `cs_downsample` compute shader from up to 4 child atlas slots `(TL, TR, BL, BR)`.
     ///
     /// Pass `None` for any unallocated/empty child quadrant. Returns the destination atlas slot.
@@ -3442,13 +3442,13 @@ pub fn uniform_solid_color_for_lod_tile_with_mono(
 ///
 /// Returns `0` when all descendant LOD-0 tiles are absent/empty.
 /// Unmodified sibling subtrees retain the exact same version across localized strokes, so
-/// untouched LOD 1..3 tiles stay resident in VRAM with zero invalidation or recompute!
+/// untouched LOD 1..=MAX_TILE_LOD tiles stay resident in VRAM with zero invalidation or recompute!
 pub fn compute_lod_tile_version(grid: &SparseLayerGrid, lod: u8, coord: TileCoord) -> u64 {
     compute_lod_tile_version_with_mono(grid, lod, coord, None)
 }
 
 /// Monochrome-aware variant of [`compute_lod_tile_version`] that mixes `mono_thresh` into
-/// LOD `1..=3` versions so changing expression color or monochrome threshold automatically
+/// LOD `1..=MAX_TILE_LOD` versions so changing expression color or monochrome threshold automatically
 /// invalidates stale mipmap tiles without changing non-monochrome (`None`) version hashes.
 pub fn compute_lod_tile_version_with_mono(
     grid: &SparseLayerGrid,
@@ -3687,7 +3687,7 @@ fn grid_has_any_tile_in_lod(grid: &SparseLayerGrid, lod: u8, coord: TileCoord) -
     false
 }
 
-/// Regenerates all dirty/requested mipmap tiles across LOD 1 -> 2 -> 3 in a **SINGLE batched
+/// Regenerates all dirty/requested mipmap tiles across LOD 1 -> ... -> MAX_TILE_LOD in a **SINGLE batched
 /// `CommandEncoder` + `queue.submit`** (gracefully chunking only when tight VRAM limits require it).
 ///
 /// Preserves evicted-sibling safety identically to [`ensure_grid_lod_tile_recursive`] and skips
@@ -3702,7 +3702,7 @@ pub fn regenerate_grid_lods_batched(
     grid: &SparseLayerGrid,
     doc_w: u32,
     doc_h: u32,
-    dirty_lods: &[Vec<TileCoord>; 3],
+    dirty_lods: &[Vec<TileCoord>; crate::tiles::LOD_LEVELS],
     evict_dirty_first: bool,
     scratch: Option<&dyn ScratchBackend>,
 ) {
@@ -3755,96 +3755,121 @@ fn build_lod_tile_cpu_rgba8(
 ) -> Vec<u8> {
     let scale = 1usize << lod; // 2 .. 32
     let sub = TILE_SIZE / scale; // 128 .. 8
-    let area = (scale * scale) as u32;
-    let half_area = area / 2;
     let mut out = vec![0u8; ATLAS_SLOT_BYTES];
-    let mut tmp_rgba8: Vec<u8> = Vec::new();
-
-    for qy in 0..scale {
-        for qx in 0..scale {
-            let src_coord = TileCoord::new(
-                coord.tx * scale as i32 + qx as i32,
-                coord.ty * scale as i32 + qy as i32,
-            );
-            let Some(tile) = grid.tiles.get(&src_coord) else {
-                continue;
-            };
-            let dx0 = qx * sub;
-            let dy0 = qy * sub;
-
-            if let Some(solid_16f) = tile.solid_rgba16f() {
-                let px16 = match mono_thresh {
-                    Some(t) => binarize_mono_rgba16f(solid_16f, t),
-                    None => solid_16f,
-                };
-                if px16 != [0, 0, 0, 0] {
-                    let px = crate::tiles::format::f16_pixel_to_rgba8(px16);
-                    for by in 0..sub {
-                        let row_off = ((dy0 + by) * TILE_SIZE + dx0) * 4;
-                        for dst in out[row_off..row_off + sub * 4].chunks_exact_mut(4) {
-                            dst.copy_from_slice(&px);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let Ok(src_rgba8) = tile.rgba8_for_upload(scratch, &mut tmp_rgba8) else {
-                continue;
-            };
-            if src_rgba8.len() < ATLAS_SLOT_BYTES {
-                continue;
-            }
-
-            for by in 0..sub {
-                let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
-                for bx in 0..sub {
-                    let mut sum_r = 0u32;
-                    let mut sum_g = 0u32;
-                    let mut sum_b = 0u32;
-                    let mut sum_a = 0u32;
-                    for oy in 0..scale {
-                        let s_off = ((by * scale + oy) * TILE_SIZE + bx * scale) * 4;
-                        for ox in 0..scale {
-                            let p = s_off + ox * 4;
-                            let a = u32::from(src_rgba8[p + 3]);
-                            if let Some(thresh) = mono_thresh {
-                                // Binarize before averaging (matches `maybe_binarize_mono`).
-                                if a >= 128 {
-                                    sum_a += 255;
-                                    let lum = 0.299 * f32::from(src_rgba8[p])
-                                        + 0.587 * f32::from(src_rgba8[p + 1])
-                                        + 0.114 * f32::from(src_rgba8[p + 2]);
-                                    if lum >= f32::from(thresh) {
-                                        sum_r += 255 * 255;
-                                    }
-                                }
-                            } else if a > 0 {
-                                sum_r += u32::from(src_rgba8[p]) * a;
-                                sum_g += u32::from(src_rgba8[p + 1]) * a;
-                                sum_b += u32::from(src_rgba8[p + 2]) * a;
-                                sum_a += a;
-                            }
-                        }
-                    }
-                    if sum_a == 0 {
-                        continue;
-                    }
-                    if mono_thresh.is_some() {
-                        sum_g = sum_r;
-                        sum_b = sum_r;
-                    }
-                    let half_a = sum_a / 2;
-                    let d = out_row_base + bx * 4;
-                    out[d] = ((sum_r + half_a) / sum_a).min(255) as u8;
-                    out[d + 1] = ((sum_g + half_a) / sum_a).min(255) as u8;
-                    out[d + 2] = ((sum_b + half_a) / sum_a).min(255) as u8;
-                    out[d + 3] = ((sum_a + half_area) / area).min(255) as u8;
-                }
-            }
+    // Each row of source quadrants fills its own `sub` output rows, so rows build in parallel:
+    // a LOD 5 tile averages up to 1024 LOD-0 tiles and would take ~60 ms on one core.
+    let band_bytes = sub * TILE_SIZE * 4;
+    if lod >= 3 {
+        out.par_chunks_mut(band_bytes).enumerate().for_each(|(qy, band)| {
+            build_lod_quadrant_row(grid, lod, coord, qy, mono_thresh, scratch, band);
+        });
+    } else {
+        for (qy, band) in out.chunks_mut(band_bytes).enumerate() {
+            build_lod_quadrant_row(grid, lod, coord, qy, mono_thresh, scratch, band);
         }
     }
     out
+}
+
+/// Fills output rows `qy*sub .. (qy+1)*sub` (`band`, row-relative) of LOD tile `(lod, coord)`
+/// from the `scale` LOD-0 source tiles in quadrant row `qy`.
+#[allow(clippy::too_many_arguments)]
+fn build_lod_quadrant_row(
+    grid: &SparseLayerGrid,
+    lod: u8,
+    coord: TileCoord,
+    qy: usize,
+    mono_thresh: Option<u8>,
+    scratch: Option<&dyn ScratchBackend>,
+    out: &mut [u8],
+) {
+    let scale = 1usize << lod;
+    let sub = TILE_SIZE / scale;
+    let area = (scale * scale) as u32;
+    let half_area = area / 2;
+    let mut tmp_rgba8: Vec<u8> = Vec::new();
+    for qx in 0..scale {
+        let src_coord = TileCoord::new(
+            coord.tx * scale as i32 + qx as i32,
+            coord.ty * scale as i32 + qy as i32,
+        );
+        let Some(tile) = grid.tiles.get(&src_coord) else {
+            continue;
+        };
+        let dx0 = qx * sub;
+        let dy0 = 0; // `out` is this quadrant row's band
+
+        if let Some(solid_16f) = tile.solid_rgba16f() {
+            let px16 = match mono_thresh {
+                Some(t) => binarize_mono_rgba16f(solid_16f, t),
+                None => solid_16f,
+            };
+            if px16 != [0, 0, 0, 0] {
+                let px = crate::tiles::format::f16_pixel_to_rgba8(px16);
+                for by in 0..sub {
+                    let row_off = ((dy0 + by) * TILE_SIZE + dx0) * 4;
+                    for dst in out[row_off..row_off + sub * 4].chunks_exact_mut(4) {
+                        dst.copy_from_slice(&px);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Ok(src_rgba8) = tile.rgba8_for_upload(scratch, &mut tmp_rgba8) else {
+            continue;
+        };
+        if src_rgba8.len() < ATLAS_SLOT_BYTES {
+            continue;
+        }
+
+        for by in 0..sub {
+            let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
+            for bx in 0..sub {
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let mut sum_a = 0u32;
+                for oy in 0..scale {
+                    let s_off = ((by * scale + oy) * TILE_SIZE + bx * scale) * 4;
+                    for ox in 0..scale {
+                        let p = s_off + ox * 4;
+                        let a = u32::from(src_rgba8[p + 3]);
+                        if let Some(thresh) = mono_thresh {
+                            // Binarize before averaging (matches `maybe_binarize_mono`).
+                            if a >= 128 {
+                                sum_a += 255;
+                                let lum = 0.299 * f32::from(src_rgba8[p])
+                                    + 0.587 * f32::from(src_rgba8[p + 1])
+                                    + 0.114 * f32::from(src_rgba8[p + 2]);
+                                if lum >= f32::from(thresh) {
+                                    sum_r += 255 * 255;
+                                }
+                            }
+                        } else if a > 0 {
+                            sum_r += u32::from(src_rgba8[p]) * a;
+                            sum_g += u32::from(src_rgba8[p + 1]) * a;
+                            sum_b += u32::from(src_rgba8[p + 2]) * a;
+                            sum_a += a;
+                        }
+                    }
+                }
+                if sum_a == 0 {
+                    continue;
+                }
+                if mono_thresh.is_some() {
+                    sum_g = sum_r;
+                    sum_b = sum_r;
+                }
+                let half_a = sum_a / 2;
+                let d = out_row_base + bx * 4;
+                out[d] = ((sum_r + half_a) / sum_a).min(255) as u8;
+                out[d + 1] = ((sum_g + half_a) / sum_a).min(255) as u8;
+                out[d + 2] = ((sum_b + half_a) / sum_a).min(255) as u8;
+                out[d + 3] = ((sum_a + half_area) / area).min(255) as u8;
+            }
+        }
+    }
 }
 
 /// Monochrome-aware variant of [`regenerate_grid_lods_batched`] that binarizes LOD-0 texels
@@ -3861,12 +3886,12 @@ pub fn regenerate_grid_lods_batched_with_mono(
     grid: &SparseLayerGrid,
     doc_w: u32,
     doc_h: u32,
-    dirty_lods: &[Vec<TileCoord>; 3],
+    dirty_lods: &[Vec<TileCoord>; crate::tiles::LOD_LEVELS],
     evict_dirty_first: bool,
     mono_thresh: Option<u8>,
     scratch: Option<&dyn ScratchBackend>,
 ) {
-    if dirty_lods[0].is_empty() && dirty_lods[1].is_empty() && dirty_lods[2].is_empty() {
+    if dirty_lods.iter().all(Vec::is_empty) {
         return;
     }
 
@@ -3888,7 +3913,7 @@ pub fn regenerate_grid_lods_batched_with_mono(
         }
     }
 
-    // 1b. Direct parallel CPU LOD fast-path whenever requested LOD 1..=3 tiles do NOT already
+    // 1b. Direct parallel CPU LOD fast-path whenever requested LOD 1..=MAX_TILE_LOD tiles do NOT already
     //     have their source LOD-0 children resident in VRAM (e.g. opening/zooming out an 8K–16K
     //     multi-layer canvas). Builds ONLY the requested LOD tiles in parallel via Rayon and
     //     uploads them through the reusable staging ring — ZERO throwaway LOD-0 GPU uploads and
@@ -4015,19 +4040,13 @@ pub fn regenerate_grid_lods_batched_with_mono(
         }
     }
 
-    // 2. Build dependency DAG top-down (LOD 3 -> 2 -> 1), skipping solid-color & up-to-date tiles
-    let mut levels: [HashSet<TileCoord>; 3] = [
-        dirty_lods[0].iter().copied().collect(),
-        dirty_lods[1].iter().copied().collect(),
-        dirty_lods[2].iter().copied().collect(),
-    ];
-    let mut expected_versions: [HashMap<TileCoord, u64>; 3] = [
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-    ];
+    // 2. Build dependency DAG top-down (LOD MAX_TILE_LOD -> ... -> 1), skipping solid-color & up-to-date tiles
+    let mut levels: [HashSet<TileCoord>; crate::tiles::LOD_LEVELS] =
+        dirty_lods.each_ref().map(|coords| coords.iter().copied().collect());
+    let mut expected_versions: [HashMap<TileCoord, u64>; crate::tiles::LOD_LEVELS] =
+        crate::tiles::per_lod();
 
-    for lod_idx in (0..3usize).rev() {
+    for lod_idx in (0..crate::tiles::LOD_LEVELS).rev() {
         let lod = (lod_idx + 1) as u8;
         let current: Vec<TileCoord> = levels[lod_idx].iter().copied().collect();
         for coord in current {
@@ -4077,11 +4096,11 @@ pub fn regenerate_grid_lods_batched_with_mono(
         }
     }
 
-    // 3. Emit LOD 1 -> 2 -> 3 bottom-up into ONE dynamic-uniform CommandEncoder + queue.submit
+    // 3. Emit LOD 1 -> ... -> MAX_TILE_LOD bottom-up into ONE dynamic-uniform CommandEncoder + queue.submit
     //    (chunking early whenever unpinned slots get tight so throwaway LOD 0..2 children reuse
     //     existing atlas slots instead of growing VRAM to 1 GB or evicting other layers' pinned LODs).
     let mut dispatches: Vec<(MipmapUniforms, u32)> = Vec::with_capacity(
-        levels[0].len() + levels[1].len() + levels[2].len(),
+        levels.iter().map(HashSet::len).sum(),
     );
     let mut pending_submit_pins: Vec<u32> = Vec::with_capacity(dispatches.capacity() * 4);
     let mut prev_level_pins: Vec<u32> = Vec::new();
@@ -4263,5 +4282,69 @@ pub fn regenerate_grid_lods_batched_with_mono(
     }
     for s in cur_level_pins {
         tile_pool.unpin_slot(s);
+    }
+}
+
+#[cfg(test)]
+mod cpu_lod_tests {
+    use super::*;
+    use crate::tiles::{TileData, TileFormat, TileKind, BYTES_32BIT};
+
+    /// LOD tiles built on CPU (row-parallel from LOD 3 up) equal a serial build and the exact
+    /// alpha-weighted area average of their source block, up to LOD 5 (32×32 LOD-0 tiles).
+    #[test]
+    fn cpu_lod5_tile_is_the_area_average_of_its_lod0_block() {
+        let mut grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        for ty in 0..32i32 {
+            for tx in 0..32i32 {
+                if (tx + ty) % 3 == 0 {
+                    continue; // holes average in as transparent
+                }
+                let tile = if tx % 4 == 0 {
+                    TileData::new_solid(TileFormat::Color32Bit, TileKind::Raster, [200, 100, 50, 255])
+                } else {
+                    let mut rgba = vec![0u8; BYTES_32BIT];
+                    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+                        let (x, y) = (i % TILE_SIZE, i / TILE_SIZE);
+                        px.copy_from_slice(&[(x ^ y) as u8, tx as u8 * 7, ty as u8 * 7, 128 + (x % 128) as u8]);
+                    }
+                    TileData::from_raw(TileFormat::Color32Bit, TileKind::Raster, rgba)
+                };
+                grid.set_tile(TileCoord::new(tx, ty), Arc::new(tile));
+            }
+        }
+        let lod = 5u8;
+        let coord = TileCoord::new(0, 0);
+        let built = build_lod_tile_cpu_rgba8(&grid, lod, coord, None, None);
+
+        let sub = TILE_SIZE >> lod;
+        let mut serial = vec![0u8; ATLAS_SLOT_BYTES];
+        for (qy, band) in serial.chunks_mut(sub * TILE_SIZE * 4).enumerate() {
+            build_lod_quadrant_row(&grid, lod, coord, qy, None, None, band);
+        }
+        assert!(built == serial);
+
+        // Output texel (ox, oy) averages doc pixels [ox*32, ox*32+32) × [oy*32, oy*32+32).
+        for (ox, oy) in [(0usize, 0usize), (37, 5), (100, 200), (255, 255)] {
+            let (mut r, mut a, mut n) = (0u64, 0u64, 0u64);
+            for dy in 0..32 {
+                for dx in 0..32 {
+                    let (gx, gy) = (ox * 32 + dx, oy * 32 + dy);
+                    let c = TileCoord::new((gx / TILE_SIZE) as i32, (gy / TILE_SIZE) as i32);
+                    n += 1;
+                    let Some(t) = grid.tiles.get(&c) else { continue };
+                    let px = t.to_rgba8(None, false).unwrap();
+                    let o = ((gy % TILE_SIZE) * TILE_SIZE + gx % TILE_SIZE) * 4;
+                    r += u64::from(px[o]) * u64::from(px[o + 3]);
+                    a += u64::from(px[o + 3]);
+                }
+            }
+            let d = (oy * TILE_SIZE + ox) * 4;
+            let want_a = ((a + n / 2) / n) as u8;
+            assert_eq!(built[d + 3], want_a, "alpha at ({ox},{oy})");
+            if a > 0 {
+                assert_eq!(built[d], ((r + a / 2) / a) as u8, "red at ({ox},{oy})");
+            }
+        }
     }
 }

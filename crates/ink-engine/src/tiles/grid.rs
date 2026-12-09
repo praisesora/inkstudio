@@ -7,7 +7,8 @@ use super::format::{
 };
 use super::tile_data::{TileData, TileStorage};
 use super::{
-    allocate_tile_version, pixel_to_tile_coord, TileCoord, TileFormat, TileKind, BYTES_16F,
+    allocate_tile_version, per_lod, pixel_to_tile_coord, TileCoord, TileFormat, TileKind,
+    LOD_LEVELS, BYTES_16F,
     BYTES_1BIT, BYTES_32BIT, BYTES_8BIT, TILE_SIZE, TILE_SIZE_I32,
 };
 use crate::memory::ScratchBackend;
@@ -143,7 +144,7 @@ pub struct SparseLayerGrid {
     /// (`TileFormat::Height16Float`, `TileKind::ImpastoHeight`). Zero memory on non-impasto layers!
     pub impasto_tiles: HashMap<TileCoord, Arc<TileData>>,
     /// Dirty mipmap tiles awaiting GPU compute downsample regeneration for LOD 1, 2, 3.
-    pub dirty_lods: [HashSet<TileCoord>; 3],
+    pub dirty_lods: [HashSet<TileCoord>; LOD_LEVELS],
     /// Monotonic version counter bumped on any raster, mask, or impasto mutation.
     pub layer_version: u64,
     /// Monotonic version counter bumped ONLY when mask tiles, `has_mask`, or `mask_default_value` mutate
@@ -168,7 +169,7 @@ impl SparseLayerGrid {
             mask_default_value: 255,
             mask_tiles: HashMap::new(),
             impasto_tiles: HashMap::new(),
-            dirty_lods: [HashSet::new(), HashSet::new(), HashSet::new()],
+            dirty_lods: per_lod(),
             layer_version: allocate_tile_version(),
             mask_version: allocate_tile_version(),
             remote_epochs: HashMap::new(),
@@ -204,13 +205,13 @@ impl SparseLayerGrid {
     #[inline]
     pub fn mark_lod_ancestors_dirty(&mut self, coord: TileCoord) {
         let mut c = coord;
-        for lod_idx in 0..3 {
+        for lod_idx in 0..LOD_LEVELS {
             c = c.parent();
             self.dirty_lods[lod_idx].insert(c);
         }
     }
 
-    /// Marks all populated tiles' LOD 1..3 ancestors dirty (e.g. after bulk hydration).
+    /// Marks all populated tiles' LOD 1..=MAX_TILE_LOD ancestors dirty (e.g. after bulk hydration).
     pub fn mark_all_lods_dirty(&mut self) {
         let coords: Vec<TileCoord> = self.tiles.keys().copied().collect();
         for c in coords {

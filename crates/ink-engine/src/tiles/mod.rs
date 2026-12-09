@@ -128,7 +128,18 @@ impl TileCoord {
     }
 }
 
-/// Maps a document pixel coordinate to its enclosing tile index at `lod` (`0..=3`).
+/// Coarsest mip level of the tile pyramid. LOD `n` tiles cover `256 << n` document pixels, so
+/// LOD 5 (8192 px per tile) keeps a whole 20 000 px canvas at ~3×3 tiles per layer.
+pub const MAX_TILE_LOD: u8 = 5;
+/// Number of mip levels above LOD 0 (`dirty_lods[lod - 1]` for `lod in 1..=MAX_TILE_LOD`).
+pub const LOD_LEVELS: usize = MAX_TILE_LOD as usize;
+
+/// One empty value per mip level `1..=MAX_TILE_LOD`.
+pub fn per_lod<T: Default>() -> [T; LOD_LEVELS] {
+    std::array::from_fn(|_| T::default())
+}
+
+/// Maps a document pixel coordinate to its enclosing tile index at `lod` (`0..=MAX_TILE_LOD`).
 #[inline]
 pub const fn pixel_to_tile_coord(pixel: i32, lod: u8) -> i32 {
     let span = TILE_SIZE_I32 << lod;

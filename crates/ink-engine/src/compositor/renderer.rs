@@ -401,8 +401,8 @@ pub(crate) struct FrameArenas {
     lod_summary_cache: HashMap<(u32, u32, u8), CachedLodLayerSummary>,
 }
 
-/// Memoized per-layer LOD 1..=3 parent occupancy & uniform solid-color map, computed in a
-/// single O(N_tiles) pass and reused across all frames while `layer_version` is unchanged.
+/// Memoized per-layer LOD 1..=MAX_TILE_LOD parent occupancy & uniform solid-color map, computed
+/// in a single O(N_tiles) pass and reused across all frames while `layer_version` is unchanged.
 struct CachedLodLayerSummary {
     layer_version: u64,
     doc_w: u32,
@@ -5828,8 +5828,9 @@ fn prepare_layer_gpu_resources(
             tile_pool.pin_slot(slot);
         }
         // Pre-generate all missing LOD tiles for this layer in ONE batched compute submit
-        if (1..=3).contains(&view.lod) && !visible_non_solid.is_empty() {
-            let mut batch_lods: [Vec<TileCoord>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        if (1..=crate::tiles::MAX_TILE_LOD).contains(&view.lod) && !visible_non_solid.is_empty() {
+            let mut batch_lods: [Vec<TileCoord>; crate::tiles::LOD_LEVELS] =
+                crate::tiles::per_lod();
             batch_lods[(view.lod - 1) as usize] = visible_non_solid.clone();
             regenerate_grid_lods_batched_with_mono(
                 device,

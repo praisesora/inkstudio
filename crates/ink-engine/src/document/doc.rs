@@ -2254,7 +2254,7 @@ impl Document {
                     mask_default_value: l.grid.mask_default_value,
                     mask_tiles: l.grid.mask_tiles.clone(),
                     impasto_tiles: l.grid.impasto_tiles.clone(),
-                    dirty_lods: [HashSet::new(), HashSet::new(), HashSet::new()],
+                    dirty_lods: crate::tiles::per_lod(),
                     layer_version: l.grid.layer_version,
                     mask_version: l.grid.mask_version,
                     remote_epochs: HashMap::new(),

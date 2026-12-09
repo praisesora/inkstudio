@@ -430,6 +430,8 @@ pub fn render_layer_thumbnail_rgba_from_tiles(
     let mut acc_b = vec![0.0f32; pixel_count];
     let mut acc_a = vec![0.0f32; pixel_count];
     let mut acc_w = vec![0.0f32; pixel_count];
+    // One reused decode buffer for tiles that are not plain RGBA8 in RAM.
+    let mut decode_tmp: Vec<u8> = Vec::new();
 
     for (&coord, tile) in tiles {
         let tile_x0 = coord.tx * TILE_SIZE_I32;
@@ -483,7 +485,12 @@ pub fn render_layer_thumbnail_rgba_from_tiles(
             continue;
         }
 
-        let tile_rgba = tile.to_rgba8(scratch, false)?;
+        // Raw RGBA8 tiles are read in place: the old full `to_rgba8` copy cost 2×256 KB of
+        // allocation + memcpy per tile (≈3 GB of churn for one 20K-layer thumbnail) to read a
+        // handful of stride samples. A tile that fails to page in is skipped, not fatal.
+        let Ok(tile_rgba) = tile.rgba8_for_upload(scratch, &mut decode_tmp) else {
+            continue;
+        };
         let mut ly = start_ly;
         while ly < end_ly {
             let doc_y = (tile_y0 + ly as i32) as f64;
@@ -567,14 +574,10 @@ pub fn render_mask_thumbnail_rgba_from_tiles(
         return Ok((tw, th, out));
     }
 
-    // Materialize populated mask tiles once so pixel lookups are O(1)
-    let mut materialized: HashMap<TileCoord, Vec<u8>> = HashMap::with_capacity(mask_tiles.len());
-    for (&coord, tile) in mask_tiles {
-        if let Ok(raw) = tile.materialize_raw(scratch) {
-            materialized.insert(coord, raw);
-        }
-    }
-
+    // Group the sample points by populated tile, then decode each sampled tile once and drop it
+    // right away. Materializing every mask tile up front held the whole decoded mask in RAM
+    // (~400 MB for a full 20K mask) and decoded tiles no sample ever touched.
+    let mut samples: HashMap<TileCoord, Vec<(usize, usize)>> = HashMap::new();
     for py in 0..th {
         let doc_y = ((py as f64 + 0.5) * (doc_h as f64 / th as f64))
             .floor()
@@ -587,15 +590,34 @@ pub fn render_mask_thumbnail_rgba_from_tiles(
                 .clamp(0.0, (doc_w.saturating_sub(1)) as f64) as i32;
             let tx = doc_x.div_euclid(TILE_SIZE_I32);
             let lx = doc_x.rem_euclid(TILE_SIZE_I32) as usize;
-            let v = materialized
-                .get(&TileCoord::new(tx, ty))
-                .and_then(|raw| raw.get(ly * TILE_SIZE + lx).copied())
-                .unwrap_or(mask_default_value);
-            let off = ((py * tw + px) as usize) * 4;
-            out[off] = v;
-            out[off + 1] = v;
-            out[off + 2] = v;
-            out[off + 3] = 255;
+            let out_idx = (py * tw + px) as usize;
+            let coord = TileCoord::new(tx, ty);
+            if mask_tiles.contains_key(&coord) {
+                samples
+                    .entry(coord)
+                    .or_default()
+                    .push((out_idx, ly * TILE_SIZE + lx));
+            }
+            let off = out_idx * 4;
+            out[off..off + 4].copy_from_slice(&[
+                mask_default_value,
+                mask_default_value,
+                mask_default_value,
+                255,
+            ]);
+        }
+    }
+    for (coord, points) in samples {
+        let Some(Ok(raw)) = mask_tiles.get(&coord).map(|t| t.materialize_raw(scratch)) else {
+            continue;
+        };
+        for (out_idx, local) in points {
+            if let Some(&v) = raw.get(local) {
+                let off = out_idx * 4;
+                out[off] = v;
+                out[off + 1] = v;
+                out[off + 2] = v;
+            }
         }
     }
     Ok((tw, th, out))
@@ -1003,5 +1025,76 @@ impl CompiledAdjustment {
             px[1] = ((g as f32 * inv + tg * 255.0 * strength) + 0.5).clamp(0.0, 255.0) as u8;
             px[2] = ((b as f32 * inv + tb * 255.0 * strength) + 0.5).clamp(0.0, 255.0) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+    use crate::tiles::TileKind;
+
+    fn gradient_tile() -> Vec<u8> {
+        let mut raw = vec![0u8; BYTES_32BIT];
+        for (i, px) in raw.chunks_exact_mut(4).enumerate() {
+            // 16-px blocks: varied enough to sample, repetitive enough for LZ4 to compress.
+            let (x, y) = ((i % TILE_SIZE) / 16, (i / TILE_SIZE) / 16);
+            px.copy_from_slice(&[(x * 16) as u8, (y * 16) as u8, 200, (x + y) as u8 * 8]);
+        }
+        raw
+    }
+
+    /// The layer thumbnail reads raw RGBA8 tiles in place and decodes compressed ones into a
+    /// reused buffer: both storages must give the same picture.
+    #[test]
+    fn layer_thumbnail_is_identical_for_raw_and_compressed_tiles() {
+        let mk = |compress: bool| {
+            let mut tiles = HashMap::new();
+            for (tx, ty) in [(0, 0), (3, 1), (7, 7)] {
+                let mut t =
+                    TileData::from_raw(TileFormat::Color32Bit, TileKind::Raster, gradient_tile());
+                if compress {
+                    t.demote_to_lz4();
+                    assert!(t.is_compressed_lz4());
+                }
+                tiles.insert(TileCoord::new(tx, ty), Arc::new(t));
+            }
+            tiles.insert(
+                TileCoord::new(5, 2),
+                Arc::new(TileData::new_solid(
+                    TileFormat::Color32Bit,
+                    TileKind::Raster,
+                    [9, 80, 160, 255],
+                )),
+            );
+            render_layer_thumbnail_rgba_from_tiles(&tiles, None, 2048, 2048, 64, 64, None).unwrap()
+        };
+        let (w, h, raw) = mk(false);
+        let (_, _, lz4) = mk(true);
+        assert_eq!((w, h), (64, 64));
+        assert!(raw == lz4);
+        assert!(raw.chunks_exact(4).any(|p| p[3] > 0 && p[2] == 200));
+        assert!(raw.chunks_exact(4).any(|p| p == [9, 80, 160, 255]));
+    }
+
+    #[test]
+    fn mask_thumbnail_samples_only_populated_tiles() {
+        let mut raw = vec![0u8; BYTES_8BIT];
+        for (i, v) in raw.iter_mut().enumerate() {
+            *v = if i % TILE_SIZE < 128 { 30 } else { 220 };
+        }
+        let mut tiles = HashMap::new();
+        tiles.insert(
+            TileCoord::new(1, 0),
+            Arc::new(TileData::from_raw(TileFormat::Grayscale8Bit, TileKind::Mask, raw)),
+        );
+        // 1024×256 doc → 64×16 thumbnail; tile (1,0) covers thumbnail x 16..32.
+        let (w, h, out) =
+            render_mask_thumbnail_rgba_from_tiles(&tiles, 255, 1024, 256, 64, 64, None).unwrap();
+        assert_eq!((w, h), (64, 16));
+        let px = |x: u32, y: u32| &out[((y * w + x) * 4) as usize..((y * w + x) * 4 + 4) as usize];
+        assert_eq!(px(3, 5), [255, 255, 255, 255]);
+        assert_eq!(px(18, 5), [30, 30, 30, 255]);
+        assert_eq!(px(29, 5), [220, 220, 220, 255]);
+        assert_eq!(px(40, 5), [255, 255, 255, 255]);
     }
 }

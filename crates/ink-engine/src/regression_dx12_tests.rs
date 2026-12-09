@@ -1645,10 +1645,10 @@ fn test_hover_and_marching_ants_perform_zero_recompositing_passes() {
     );
 }
 
-/// Regression 2: A 1-tile stroke on a 4Ã—4-tile layer must regenerate strictly <= 3 LOD tiles
-/// (1 per LOD 1..3) in ONE batched `queue.submit`, with ZERO invalidation of untouched siblings.
+/// Regression 2: A 1-tile stroke on a 4Ã—4-tile layer must regenerate at most one
+/// tile per LOD 1..=MAX_TILE_LOD in ONE batched `queue.submit`, with ZERO invalidation of untouched siblings.
 #[test]
-fn test_mipmap_1_tile_stroke_regenerates_at_most_3_lods_in_1_submit() {
+fn test_mipmap_1_tile_stroke_regenerates_at_most_one_tile_per_lod_in_1_submit() {
     let _dx12_guard = lock_dx12();
     let Some(mut renderer) =
         make_headless_renderer_vram(512, 512, 1024, 1024, 128 * 1024 * 1024)
@@ -1736,11 +1736,11 @@ fn test_mipmap_1_tile_stroke_regenerates_at_most_3_lods_in_1_submit() {
             tile_rgba,
         );
         layer.grid.set_tile(TileCoord::new(0, 0), std::sync::Arc::new(td));
-        [
-            layer.grid.dirty_lods[0].drain().collect::<Vec<_>>(),
-            layer.grid.dirty_lods[1].drain().collect::<Vec<_>>(),
-            layer.grid.dirty_lods[2].drain().collect::<Vec<_>>(),
-        ]
+        layer
+            .grid
+            .dirty_lods
+            .each_mut()
+            .map(|set| set.drain().collect::<Vec<_>>())
     };
 
     // Regenerate dirty mipmaps for the 1-tile stroke
@@ -1749,9 +1749,10 @@ fn test_mipmap_1_tile_stroke_regenerates_at_most_3_lods_in_1_submit() {
 
     let mipmaps_delta = renderer.gpu_pool_stats().mipmaps_generated - mipmaps_before;
     let submits_delta = renderer.tile_pool().mipmap_submits() - submits_before;
+    let max_lod = u64::from(crate::tiles::MAX_TILE_LOD);
     assert!(
-        mipmaps_delta <= 3 && mipmaps_delta > 0,
-        "1-tile stroke on 4x4 layer must regenerate strictly <= 3 LOD tiles (1 per LOD 1..3), got {mipmaps_delta}"
+        mipmaps_delta <= max_lod && mipmaps_delta > 0,
+        "1-tile stroke on 4x4 layer must regenerate at most 1 tile per LOD 1..={max_lod}, got {mipmaps_delta}"
     );
     assert_eq!(
         submits_delta, 1,

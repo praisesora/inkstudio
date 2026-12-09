@@ -171,7 +171,13 @@ impl ScissorRect {
 /// Selects mipmap LOD (`0..=3`) automatically from effective zoom.
 #[inline]
 pub fn select_lod_for_zoom(zoom: f32) -> u8 {
-    if zoom <= 0.125 {
+    // LOD 4/5 keep heavy zoom-out of 20K canvases at a handful of tiles per layer (LOD 3 would
+    // need ~100 tiles per layer to show a whole 20 000 px canvas, LOD 5 needs ~9).
+    if zoom <= 0.03125 {
+        5
+    } else if zoom <= 0.0625 {
+        4
+    } else if zoom <= 0.125 {
         3
     } else if zoom <= 0.25 {
         2

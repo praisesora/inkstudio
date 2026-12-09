@@ -3276,7 +3276,7 @@ impl EngineThreadState {
             dirty_rect: RectI32,
             history: crate::history::HistoryStateSnapshot,
             mask_changed: bool,
-            dirty_lods: [Vec<TileCoord>; 3],
+            dirty_lods: [Vec<TileCoord>; crate::tiles::LOD_LEVELS],
             cleared_coords: Vec<TileCoord>,
             scratch: Arc<dyn ScratchBackend>,
             thumb_job: ThumbnailJob,
@@ -3336,11 +3336,8 @@ impl EngineThreadState {
                                 layer.meta.impasto_light = Some(light);
                             }
                         }
-                        let dlods = [
-                            layer.grid.dirty_lods[0].drain().collect(),
-                            layer.grid.dirty_lods[1].drain().collect(),
-                            layer.grid.dirty_lods[2].drain().collect(),
-                        ];
+                        let dlods =
+                            layer.grid.dirty_lods.each_mut().map(|set| set.drain().collect());
                         (
                             all_deltas,
                             drect.intersect(doc_rect),
@@ -3362,7 +3359,7 @@ impl EngineThreadState {
                             batch.dirty_rect,
                             true,
                             Vec::new(),
-                            [Vec::new(), Vec::new(), Vec::new()],
+                            crate::tiles::per_lod(),
                             scratch,
                         )
                     }
@@ -3378,11 +3375,8 @@ impl EngineThreadState {
                             &active.before_tiles,
                             mono_thresh,
                         );
-                        let dlods = [
-                            layer.grid.dirty_lods[0].drain().collect(),
-                            layer.grid.dirty_lods[1].drain().collect(),
-                            layer.grid.dirty_lods[2].drain().collect(),
-                        ];
+                        let dlods =
+                            layer.grid.dirty_lods.each_mut().map(|set| set.drain().collect());
                         (deltas, drect, false, cleared, dlods, scratch)
                     }
                 };

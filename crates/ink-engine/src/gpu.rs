@@ -3317,11 +3317,8 @@ impl GpuRenderer {
         cleared_coords: &[TileCoord],
         scratch: Option<&dyn ScratchBackend>,
     ) {
-        let dirty_lods: [Vec<TileCoord>; 3] = [
-            grid.dirty_lods[0].drain().collect(),
-            grid.dirty_lods[1].drain().collect(),
-            grid.dirty_lods[2].drain().collect(),
-        ];
+        let dirty_lods: [Vec<TileCoord>; crate::tiles::LOD_LEVELS] =
+            grid.dirty_lods.each_mut().map(|set| set.drain().collect());
         self.regenerate_layer_mipmaps_from_dirty(
             doc_id,
             layer_id,
@@ -3339,7 +3336,7 @@ impl GpuRenderer {
         doc_id: &str,
         layer_id: &str,
         grid: &SparseLayerGrid,
-        dirty_lods: &[Vec<TileCoord>; 3],
+        dirty_lods: &[Vec<TileCoord>; crate::tiles::LOD_LEVELS],
         cleared_coords: &[TileCoord],
         scratch: Option<&dyn ScratchBackend>,
     ) {
@@ -3362,7 +3359,7 @@ impl GpuRenderer {
         doc_id: &str,
         layer_id: &str,
         grid: &SparseLayerGrid,
-        dirty_lods: &[Vec<TileCoord>; 3],
+        dirty_lods: &[Vec<TileCoord>; crate::tiles::LOD_LEVELS],
         cleared_coords: &[TileCoord],
         mono_thresh: Option<u8>,
         scratch: Option<&dyn ScratchBackend>,
@@ -3409,7 +3406,7 @@ impl GpuRenderer {
         doc_id: &str,
         layer_id: &str,
         grid: &SparseLayerGrid,
-        dirty_lods: &[Vec<TileCoord>; 3],
+        dirty_lods: &[Vec<TileCoord>; crate::tiles::LOD_LEVELS],
         cleared_coords: &[TileCoord],
         active_lod: u8,
         mono_thresh: Option<u8>,
@@ -3428,7 +3425,7 @@ impl GpuRenderer {
             }
         }
 
-        let target_lod = if (1..=3).contains(&active_lod) {
+        let target_lod = if (1..=crate::tiles::MAX_TILE_LOD).contains(&active_lod) {
             Some(active_lod)
         } else {
             None
@@ -3440,7 +3437,8 @@ impl GpuRenderer {
         if let Some(lod) = target_lod {
             let idx = (lod - 1) as usize;
             if !dirty_lods[idx].is_empty() {
-                let mut only_active: [Vec<TileCoord>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                let mut only_active: [Vec<TileCoord>; crate::tiles::LOD_LEVELS] =
+                    crate::tiles::per_lod();
                 only_active[idx] = dirty_lods[idx].clone();
                 let doc_w = self.doc_width;
                 let doc_h = self.doc_height;
@@ -3679,11 +3677,8 @@ impl GpuRenderer {
             let doc_w = self.doc_width;
             let doc_h = self.doc_height;
             let mono_thresh = layer_mono_mipmap_threshold(layer, doc_color_mode);
-            let dirty_lods: [Vec<TileCoord>; 3] = [
-                layer.grid.dirty_lods[0].drain().collect(),
-                layer.grid.dirty_lods[1].drain().collect(),
-                layer.grid.dirty_lods[2].drain().collect(),
-            ];
+            let dirty_lods: [Vec<TileCoord>; crate::tiles::LOD_LEVELS] =
+                layer.grid.dirty_lods.each_mut().map(|set| set.drain().collect());
             regenerate_grid_lods_batched_with_mono(
                 &self.device,
                 &self.queue,
