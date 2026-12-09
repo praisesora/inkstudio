@@ -62,10 +62,13 @@ jobs:
 
       # Before cargo: `tauri::generate_context!` embeds the built frontend (`dist`).
       - name: Build frontend
+        id: build-frontend
         run: npm run build
 
       - name: Frontend tests
         run: npm test
 
+      # Runs even when a frontend test fails, so one run reports both suites.
       - name: Rust tests
+        if: ${{ !cancelled() && steps.build-frontend.outcome == 'success' }}
         run: cargo test --workspace

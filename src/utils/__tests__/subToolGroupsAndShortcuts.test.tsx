@@ -801,6 +801,9 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
   const customBrush = createSampleCustomBrush('inkb-custom-ink', 'Custom Studio Ink');
 
   beforeEach(async () => {
+    // These tests check the Windows labels ("Win + 1"). Node's navigator.platform follows the
+    // host OS, so pin it to Windows instead of reading the CI runner's OS.
+    vi.spyOn(globalThis.navigator, 'platform', 'get').mockReturnValue('Win32');
     installLocalStorage();
     dom = installMiniDom();
     resetBrushStorageCache();
@@ -822,6 +825,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
       root = null;
     }
     dom.cleanup();
+    vi.restoreAllMocks();
   });
 
   it('creates custom groups, assigns brushes, and binds OS-key subtool shortcuts inline in SubToolList', () => {
