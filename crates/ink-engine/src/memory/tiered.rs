@@ -13,6 +13,7 @@
 
 use super::scratch::{ScratchBackend, ScratchTileWrite};
 use crate::tiles::{pixel_to_tile_coord, TileCoord, TileData, TileKind, TileStorage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -438,27 +439,33 @@ impl TieredMemoryManager {
 
     /// Proactive idle L2 LZ4 pass: compresses unshared `TileStorage::Raw` tiles belonging solely
     /// to undo/redo history, hidden layers, or inactive tabs (up to `max_batch` tiles per pass)
-    /// WITHOUT waiting for RAM to reach 80% of a multi-gigabyte budget, while leaving every
-    /// visible live layer tile in the active document completely untouched for 0 ms stroke latency.
+    /// WITHOUT waiting for RAM to reach 80% of a multi-gigabyte budget. When total raw CPU tile
+    /// RAM still exceeds a 160 MiB soft cap (e.g. multi-layer 8K–16K canvases), also compresses
+    /// non-active layers' raw tiles (already GPU-cached for 0 ms render cost) while always leaving
+    /// the active layer's visible tiles uncompressed for 0 ms stroke latency.
     pub fn plan_idle_lz4_demotions(
         &self,
         slots: Vec<ReadOnlyTileSlot<'_>>,
         ctx: &EvictionContext,
         max_batch: usize,
     ) -> Option<BudgetDemotionPlan> {
+        const IDLE_LIVE_RAW_SOFT_CAP_BYTES: u64 = 160 * 1024 * 1024;
         if max_batch == 0 || slots.is_empty() {
             return None;
         }
         struct IdleGroup {
             lead_idx: usize,
             count: usize,
+            raw_bytes: u64,
             all_cold: bool,
+            all_non_active: bool,
             tier: u8,
             last_access_seq: u64,
         }
 
         let mut ptr_to_group: HashMap<*const TileData, usize> = HashMap::with_capacity(slots.len());
         let mut groups: Vec<IdleGroup> = Vec::with_capacity(slots.len());
+        let mut total_raw_bytes = 0u64;
 
         for (idx, s) in slots.iter().enumerate() {
             if !matches!(s.tile.storage, TileStorage::Raw(_)) {
@@ -468,21 +475,30 @@ impl TieredMemoryManager {
                 && ctx.active_doc_id.as_deref() != Some(s.doc_id);
             let is_cold_slot =
                 s.is_history || is_inactive_doc || ctx.is_layer_hidden(s.doc_id, s.layer_id);
+            let is_active_layer_live = !s.is_history
+                && ctx.active_doc_id.as_deref() == Some(s.doc_id)
+                && ctx.active_layer_id.as_deref() == Some(s.layer_id);
+            let is_non_active_slot = is_cold_slot || !is_active_layer_live;
             let (tier, _) = Self::score_meta(s.doc_id, s.layer_id, s.coord, s.is_history, ctx);
             let ptr = Arc::as_ptr(s.tile);
             if let Some(&g_idx) = ptr_to_group.get(&ptr) {
                 let g = &mut groups[g_idx];
                 g.count += 1;
                 g.all_cold &= is_cold_slot;
+                g.all_non_active &= is_non_active_slot;
                 g.tier = g.tier.max(tier);
                 g.last_access_seq = g.last_access_seq.max(s.tile.last_access_seq);
             } else {
+                let raw_bytes = s.tile.ram_bytes() as u64;
+                total_raw_bytes = total_raw_bytes.saturating_add(raw_bytes);
                 let g_idx = groups.len();
                 ptr_to_group.insert(ptr, g_idx);
                 groups.push(IdleGroup {
                     lead_idx: idx,
                     count: 1,
+                    raw_bytes,
                     all_cold: is_cold_slot,
+                    all_non_active: is_non_active_slot,
                     tier,
                     last_access_seq: s.tile.last_access_seq,
                 });
@@ -491,9 +507,11 @@ impl TieredMemoryManager {
 
         let live_versions: HashSet<u64> = slots.iter().map(|s| s.tile.version).collect();
         let incompressible = self.incompressible_snapshot(&live_versions);
+        let over_soft_cap = total_raw_bytes > IDLE_LIVE_RAW_SOFT_CAP_BYTES;
         groups.retain(|g| {
             let s = &slots[g.lead_idx];
-            g.all_cold
+            let eligible = g.all_cold || (over_soft_cap && g.all_non_active);
+            eligible
                 && Arc::strong_count(s.tile) <= g.count
                 && !incompressible.contains(&s.tile.version)
         });
@@ -501,27 +519,37 @@ impl TieredMemoryManager {
             return None;
         }
 
+        // Prioritize cold tiles (history/hidden/inactive) strictly before non-active live layers.
         groups.sort_by(|a, b| {
-            a.tier
-                .cmp(&b.tier)
+            b.all_cold
+                .cmp(&a.all_cold)
+                .then_with(|| a.tier.cmp(&b.tier))
                 .then_with(|| a.last_access_seq.cmp(&b.last_access_seq))
         });
 
-        let candidates: Vec<PlannedDemotion> = groups
-            .into_iter()
-            .take(max_batch)
-            .map(|g| {
-                let s = &slots[g.lead_idx];
-                PlannedDemotion {
-                    doc_id: s.doc_id.to_string(),
-                    layer_id: s.layer_id.to_string(),
-                    kind: s.kind,
-                    coord: s.coord,
-                    original: Arc::clone(s.tile),
-                    target: DemotionTarget::Lz4,
+        let mut remaining_over_soft_cap =
+            total_raw_bytes.saturating_sub(IDLE_LIVE_RAW_SOFT_CAP_BYTES);
+        let mut candidates: Vec<PlannedDemotion> = Vec::with_capacity(max_batch.min(groups.len()));
+        for g in groups {
+            if candidates.len() >= max_batch {
+                break;
+            }
+            if !g.all_cold {
+                if remaining_over_soft_cap == 0 {
+                    continue;
                 }
-            })
-            .collect();
+                remaining_over_soft_cap = remaining_over_soft_cap.saturating_sub(g.raw_bytes);
+            }
+            let s = &slots[g.lead_idx];
+            candidates.push(PlannedDemotion {
+                doc_id: s.doc_id.to_string(),
+                layer_id: s.layer_id.to_string(),
+                kind: s.kind,
+                coord: s.coord,
+                original: Arc::clone(s.tile),
+                target: DemotionTarget::Lz4,
+            });
+        }
 
         if candidates.is_empty() {
             None
@@ -533,26 +561,20 @@ impl TieredMemoryManager {
         }
     }
 
-    /// Phase 2 (ZERO locks held): compresses planned tiles with LZ4 and writes L3 disk candidates
-    /// in batched per-session arena writes completely off the render/document locks.
+    /// Phase 2 (ZERO locks held): compresses planned tiles with LZ4 (in parallel via Rayon for
+    /// large batches) and writes L3 disk candidates in batched per-session arena writes completely
+    /// off the render/document locks.
     pub fn execute_demotion_plan(plan: BudgetDemotionPlan) -> Result<ExecutedDemotionBatch, String> {
         let mut replacements = Vec::with_capacity(plan.candidates.len());
         let mut disk_batches: HashMap<String, Vec<ScratchTileWrite>> = HashMap::new();
         let mut disk_replacements: Vec<ExecutedDemotionEntry> = Vec::new();
         let mut incompressible_versions: Vec<u64> = Vec::new();
+        let mut lz4_items: Vec<Arc<TileData>> = Vec::new();
 
         for item in plan.candidates {
             match item.target {
                 DemotionTarget::Lz4 => {
-                    if let Some((new_td, _freed)) = item.original.to_demoted_lz4() {
-                        replacements.push(ExecutedDemotionEntry {
-                            original: item.original,
-                            demoted: Arc::new(new_td),
-                            target: DemotionTarget::Lz4,
-                        });
-                    } else if matches!(item.original.storage, TileStorage::Raw(_)) {
-                        incompressible_versions.push(item.original.version);
-                    }
+                    lz4_items.push(item.original);
                 }
                 DemotionTarget::Disk => {
                     if item.original.is_solid() || item.original.is_paged_to_disk() {
@@ -592,6 +614,39 @@ impl TieredMemoryManager {
                         demoted: Arc::new(demoted),
                         target: DemotionTarget::Disk,
                     });
+                }
+            }
+        }
+
+        if lz4_items.len() >= 8 {
+            let results: Vec<(Arc<TileData>, Option<TileData>)> = lz4_items
+                .into_par_iter()
+                .map(|orig| {
+                    let demoted = orig.to_demoted_lz4().map(|(td, _)| td);
+                    (orig, demoted)
+                })
+                .collect();
+            for (original, demoted_opt) in results {
+                if let Some(new_td) = demoted_opt {
+                    replacements.push(ExecutedDemotionEntry {
+                        original,
+                        demoted: Arc::new(new_td),
+                        target: DemotionTarget::Lz4,
+                    });
+                } else if matches!(original.storage, TileStorage::Raw(_)) {
+                    incompressible_versions.push(original.version);
+                }
+            }
+        } else {
+            for original in lz4_items {
+                if let Some((new_td, _freed)) = original.to_demoted_lz4() {
+                    replacements.push(ExecutedDemotionEntry {
+                        original,
+                        demoted: Arc::new(new_td),
+                        target: DemotionTarget::Lz4,
+                    });
+                } else if matches!(original.storage, TileStorage::Raw(_)) {
+                    incompressible_versions.push(original.version);
                 }
             }
         }

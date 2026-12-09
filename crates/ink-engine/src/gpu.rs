@@ -346,6 +346,8 @@ pub struct GpuRenderer {
     surface_format: wgpu::TextureFormat,
 
     adapter_name: String,
+    is_intel_uma_adapter: bool,
+    uma_freed_bytes_since_flush: u64,
     present_mode_label: String,
     composition_mode_label: String,
     gpu_preferences: GpuInitPreferences,
@@ -478,6 +480,9 @@ impl GpuRenderer {
 
     #[cfg(test)]
     fn shared_test_env() -> Option<&'static Result<SharedTestDx12Env, String>> {
+        if std::env::var_os("INK_TEST_UNCACHED_GPU").is_some() {
+            return None;
+        }
         static SHARED_ENV: std::sync::OnceLock<Result<SharedTestDx12Env, String>> =
             std::sync::OnceLock::new();
         Some(SHARED_ENV.get_or_init(|| {
@@ -613,6 +618,11 @@ impl GpuRenderer {
         let remote_drafts =
             RemotePeerDraftManager::new(&device, wgpu::TextureFormat::Rgba16Float);
 
+        let is_intel_uma_adapter = {
+            let info = env.adapter.get_info();
+            info.device_type == wgpu::DeviceType::IntegratedGpu
+                && info.name.to_ascii_lowercase().contains("intel")
+        };
         let validation_error_baseline = env.validation_error_count.load(Ordering::Relaxed);
         Some(Ok(Self {
             instance: env.instance.clone(),
@@ -627,6 +637,8 @@ impl GpuRenderer {
             output,
             surface_format: format,
             adapter_name: env.adapter_name.clone(),
+            is_intel_uma_adapter,
+            uma_freed_bytes_since_flush: 0,
             present_mode_label: "Headless".to_string(),
             composition_mode_label: "Headless DX12".to_string(),
             gpu_preferences: GpuInitPreferences::default(),
@@ -1021,6 +1033,8 @@ impl GpuRenderer {
 
         let adapter_info = adapter.get_info();
         let is_software_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
+        let is_intel_uma_adapter = adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
+            && adapter_info.name.to_ascii_lowercase().contains("intel");
         let adapter_name = if adapter_info.name.is_empty() {
             "DX12 GPU".to_string()
         } else {
@@ -1397,6 +1411,8 @@ impl GpuRenderer {
             output,
             surface_format,
             adapter_name,
+            is_intel_uma_adapter,
+            uma_freed_bytes_since_flush: 0,
             present_mode_label,
             composition_mode_label,
             gpu_preferences,
@@ -1883,6 +1899,7 @@ impl GpuRenderer {
     }
 
     pub fn flush_gpu_pool(&mut self) {
+        let before = self.total_allocated_vram_bytes();
         self.tile_pool.flush_all();
         self.tool_preview.clear();
         self.tool_preview.release_gpu_if_idle();
@@ -1892,10 +1909,19 @@ impl GpuRenderer {
         self.brush_engine
             .shrink_pools_if_oversized(&self.device, true);
         self.selection_overlay.release_gpu_if_inactive();
-        // Clear compositor caches AFTER shrinking brush/selection pools so cached BindGroups
-        // never retain Arcs to superseded textures!
+        // Clear compositor intermediates & caches AFTER shrinking brush/selection pools so cached
+        // BindGroups never retain Arcs to superseded textures!
+        self.compositor.trim_on_idle(&self.device);
         self.compositor.invalidate_all_caches();
+        self.tile_pool.release_transient_upload_buffers();
         self.tile_pool.shrink_if_idle(&self.device, 0);
+        let _ = crate::gpu_sync::wait_idle(&self.device);
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let after = self.total_allocated_vram_bytes();
+        self.uma_freed_bytes_since_flush = self
+            .uma_freed_bytes_since_flush
+            .saturating_add(before.saturating_sub(after));
+        self.flush_intel_uma_driver_cache_if_needed(true);
     }
 
     /// Uploads (or clears) the brush-tip silhouette SDF the GPU cursor draws when
@@ -2050,6 +2076,7 @@ impl GpuRenderer {
     }
 
     pub fn clear_live_stroke(&mut self) {
+        let before = self.total_allocated_vram_bytes();
         self.compositor.clear_live_stroke();
         self.brush_engine.set_selection_brush_stroke(false);
         self.brush_engine.clear_stroke();
@@ -2058,6 +2085,11 @@ impl GpuRenderer {
             .shrink_pools_if_oversized(&self.device, false)
         {
             self.compositor.invalidate_live_stroke_bind_groups();
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let after = self.total_allocated_vram_bytes();
+            self.uma_freed_bytes_since_flush = self
+                .uma_freed_bytes_since_flush
+                .saturating_add(before.saturating_sub(after));
         }
     }
 
@@ -2128,6 +2160,12 @@ impl GpuRenderer {
         brush: NativeBrushConfig,
         stroke_rand_offset: [f32; 2],
     ) {
+        if self
+            .brush_engine
+            .release_inactive_natural_paint_pools(&self.device)
+        {
+            self.compositor.invalidate_live_stroke_bind_groups();
+        }
         self.brush_engine.begin_stroke(
             doc_width,
             doc_height,
@@ -2429,6 +2467,9 @@ impl GpuRenderer {
         doc_height: u32,
         brush: NativeBrushConfig,
     ) {
+        if self.brush_engine.release_inactive_stamp_pools(&self.device) {
+            self.compositor.invalidate_live_stroke_bind_groups();
+        }
         self.brush_engine.begin_natural_paint_stroke(
             &self.device,
             &self.queue,
@@ -2509,6 +2550,7 @@ impl GpuRenderer {
     pub fn commit_natural_paint_to_layer(
         &mut self,
     ) -> Result<CommittedNaturalPaintBatch, String> {
+        let before = self.total_allocated_vram_bytes();
         self.tile_pool.begin_frame();
         let res = self.brush_engine
             .commit_natural_paint_to_layer(&self.device, &self.queue, &mut self.tile_pool);
@@ -2517,6 +2559,11 @@ impl GpuRenderer {
             .shrink_pools_if_oversized(&self.device, false)
         {
             self.compositor.invalidate_live_stroke_bind_groups();
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let after = self.total_allocated_vram_bytes();
+            self.uma_freed_bytes_since_flush = self
+                .uma_freed_bytes_since_flush
+                .saturating_add(before.saturating_sub(after));
         }
         res
     }
@@ -3272,6 +3319,69 @@ impl GpuRenderer {
         );
     }
 
+    /// Viewport-aware pen-up mipmap update: evicts cleared LOD-0 coords and non-visible dirty
+    /// LODs (rebuilt lazily on demand if the user later zooms), and only eagerly regenerates
+    /// `active_lod` when zoomed out (`1..=3`). Avoids multi-hundred-ms pen-up mipmap storms on
+    /// huge brushes while keeping the active viewport 100% up to date.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_layer_mipmaps_for_active_lod(
+        &mut self,
+        doc_id: &str,
+        layer_id: &str,
+        grid: &SparseLayerGrid,
+        dirty_lods: &[Vec<TileCoord>; 3],
+        cleared_coords: &[TileCoord],
+        active_lod: u8,
+        mono_thresh: Option<u8>,
+        scratch: Option<&dyn ScratchBackend>,
+    ) {
+        if !cleared_coords.is_empty() {
+            let doc_key = self.tile_pool.intern_doc(doc_id);
+            let layer_key = self.tile_pool.intern_layer(layer_id);
+            for &coord in cleared_coords {
+                self.tile_pool.evict_key(&GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
+                    lod: 0,
+                    coord,
+                });
+            }
+        }
+
+        let target_lod = if (1..=3).contains(&active_lod) {
+            Some(active_lod)
+        } else {
+            None
+        };
+        // Cheaply evict stale non-visible LODs (O(k) HashMap removes, 0 GPU work)
+        self.tile_pool
+            .evict_dirty_lods(doc_id, layer_id, dirty_lods, target_lod);
+
+        if let Some(lod) = target_lod {
+            let idx = (lod - 1) as usize;
+            if !dirty_lods[idx].is_empty() {
+                let mut only_active: [Vec<TileCoord>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                only_active[idx] = dirty_lods[idx].clone();
+                let doc_w = self.doc_width;
+                let doc_h = self.doc_height;
+                regenerate_grid_lods_batched_with_mono(
+                    &self.device,
+                    &self.queue,
+                    &mut self.tile_pool,
+                    doc_id,
+                    layer_id,
+                    grid,
+                    doc_w,
+                    doc_h,
+                    &only_active,
+                    true,
+                    mono_thresh,
+                    scratch,
+                );
+            }
+        }
+    }
+
     /// Executes headless document-space GPU flattening directly on DX12 using the warm L1 tile pool.
     pub fn render_document_flattened(
         &mut self,
@@ -3781,6 +3891,7 @@ impl GpuRenderer {
     /// Releases GPU resources that are unused while the engine has no active open document
     /// (e.g. Welcome / Home screen after closing the last tab).
     pub fn trim_when_no_active_document(&mut self) {
+        let before = self.total_allocated_vram_bytes();
         self.liquify_engine.cancel_session();
         self.transform_engine.cancel_session(None);
         self.tool_preview.clear();
@@ -3793,13 +3904,25 @@ impl GpuRenderer {
         self.brush_engine.natural_paint.clear_cached_bind_groups();
         self.compositor.release_all_optional_surfaces();
         self.compositor.trim_on_idle(&self.device);
+        self.tile_pool.release_transient_upload_buffers();
         if self.tile_pool.needs_idle_shrink(0) {
             self.compositor.invalidate_all_caches();
             self.tile_pool.shrink_if_idle(&self.device, 0);
         }
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(250)),
+        });
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let after = self.total_allocated_vram_bytes();
+        self.uma_freed_bytes_since_flush = self
+            .uma_freed_bytes_since_flush
+            .saturating_add(before.saturating_sub(after));
+        self.flush_intel_uma_driver_cache_if_needed(true);
     }
 
     pub fn trim_compositor_on_idle(&mut self) {
+        let before = self.total_allocated_vram_bytes();
         // Shrink brush/selection/tool pools BEFORE clearing compositor `bg_cache` so dropped
         // textures are never kept alive by cached BindGroups until the next frame!
         let shrunk_brush = self
@@ -3819,10 +3942,84 @@ impl GpuRenderer {
             self.brush_engine.natural_paint.clear_cached_bind_groups();
         }
         self.compositor.trim_on_idle(&self.device);
+        self.tile_pool.release_transient_upload_buffers();
         if self.tile_pool.needs_idle_shrink(0) {
             self.compositor.invalidate_all_caches();
             self.tile_pool.shrink_if_idle(&self.device, 0);
         }
+        // Flush wgpu-core's completed submissions & deferred resource destructions so dropped
+        // D3D12 textures and staging buffers are returned to Windows OS immediately on idle!
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(250)),
+        });
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let after = self.total_allocated_vram_bytes();
+        self.uma_freed_bytes_since_flush = self
+            .uma_freed_bytes_since_flush
+            .saturating_add(before.saturating_sub(after));
+    }
+
+    /// Deep-idle VRAM reclamation (called after 20 s of complete silence or when the window is
+    /// hidden/minimized): runs full [`Self::trim_compositor_on_idle`], shrinks an oversized
+    /// `GpuTilePool` (`> 256` slots = 128 MiB) back down to its compact initial capacity (32 MiB),
+    /// polls DX12, and flushes Intel UMA's retired committed-resource UMD cache back to Windows OS.
+    pub fn trim_deep_idle(&mut self) {
+        self.trim_compositor_on_idle();
+        let before = self.total_allocated_vram_bytes();
+        if self.tile_pool.shrink_oversized_deep_idle(&self.device) {
+            self.compositor.invalidate_all_caches();
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_millis(250)),
+            });
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let after = self.total_allocated_vram_bytes();
+            self.uma_freed_bytes_since_flush = self
+                .uma_freed_bytes_since_flush
+                .saturating_add(before.saturating_sub(after));
+        }
+        self.flush_intel_uma_driver_cache_if_needed(false);
+    }
+
+    /// On Intel integrated UMA GPUs (e.g. Iris Xe), `wgpu-hal` disables suballocation due to
+    /// driver bugs and allocates every resource via `CreateCommittedResource`. Intel's DX12 UMD
+    /// (`igd12umd64.dll`) caches destroyed committed resources up to ~512 MiB in a private
+    /// per-`ID3D12Device` free-list that appears as permanent process Private Bytes even when
+    /// idle. Empirically, creating and immediately destroying a single 256 MiB committed buffer
+    /// overflows Intel's UMD free-list watermark and flushes the entire retired cache back to
+    /// Windows OS in ~50 ms. Only invoked on deep-idle / window-hide / doc-close / explicit flush.
+    fn flush_intel_uma_driver_cache_if_needed(&mut self, force: bool) {
+        const MIN_FREED_TO_FLUSH: u64 = 48 * 1024 * 1024;
+        const FLUSH_PROBE_BYTES: u64 = 256 * 1024 * 1024;
+        if !self.is_intel_uma_adapter {
+            return;
+        }
+        if !force && self.uma_freed_bytes_since_flush < MIN_FREED_TO_FLUSH {
+            return;
+        }
+        if self.device.limits().max_buffer_size < FLUSH_PROBE_BYTES {
+            return;
+        }
+        let probe = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-uma-driver-cache-flush-probe"),
+            size: FLUSH_PROBE_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        probe.destroy();
+        drop(probe);
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.uma_freed_bytes_since_flush = 0;
+    }
+
+    /// Non-blocking poll that reclaims completed GPU submissions & dropped resources while idle.
+    /// Returns `true` when the GPU queue is completely drained.
+    pub fn poll_reclaim_idle(&self) -> bool {
+        matches!(
+            self.device.poll(wgpu::PollType::Poll),
+            Ok(wgpu::PollStatus::QueueEmpty)
+        )
     }
 
     pub fn force_reconfigure(&mut self) -> bool {

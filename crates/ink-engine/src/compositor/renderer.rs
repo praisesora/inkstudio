@@ -5634,43 +5634,137 @@ fn prepare_layer_gpu_resources(
     let max_ty = (view.frustum.max_y - 1).div_euclid(span);
 
     if view.lod == 0 {
-        let mut visible_count = 0u32;
-        for (&coord, _) in &layer.grid.tiles {
-            if coord.tx >= min_tx
-                && coord.tx <= max_tx
-                && coord.ty >= min_ty
-                && coord.ty <= max_ty
-                && view.is_tile_visible(coord.tx, coord.ty, span, 0)
-            {
-                visible_count = visible_count.saturating_add(1);
+        let frustum_tiles = (max_tx - min_tx + 1).max(0) as u64
+            * (max_ty - min_ty + 1).max(0) as u64;
+        let use_grid_probe = frustum_tiles <= layer.grid.tiles.len() as u64;
+
+        let mut missing_coords: Vec<TileCoord> = Vec::new();
+        let mut missing_non_solid = 0u32;
+
+        if use_grid_probe {
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    if !view.is_tile_visible(tx, ty, span, 0) {
+                        continue;
+                    }
+                    let coord = TileCoord::new(tx, ty);
+                    let Some(tile) = layer.grid.tiles.get(&coord) else {
+                        continue;
+                    };
+                    if let Some(solid_16f) = tile.solid_rgba16f() {
+                        if let Some(slot) = tile_pool.get_solid_color_slot(solid_16f) {
+                            tile_pool.pin_slot(slot);
+                        } else {
+                            missing_coords.push(coord);
+                        }
+                    } else {
+                        let key = GpuTileKey {
+                            doc_id: doc_key,
+                            layer_id: layer_key,
+                            lod: 0,
+                            coord,
+                        };
+                        if let Some(slot) = tile_pool.get_slot_if_version(&key, tile.version) {
+                            tile_pool.pin_slot(slot);
+                        } else {
+                            missing_coords.push(coord);
+                            missing_non_solid = missing_non_solid.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&coord, tile) in &layer.grid.tiles {
+                if coord.tx < min_tx
+                    || coord.tx > max_tx
+                    || coord.ty < min_ty
+                    || coord.ty > max_ty
+                    || !view.is_tile_visible(coord.tx, coord.ty, span, 0)
+                {
+                    continue;
+                }
+                if let Some(solid_16f) = tile.solid_rgba16f() {
+                    if let Some(slot) = tile_pool.get_solid_color_slot(solid_16f) {
+                        tile_pool.pin_slot(slot);
+                    } else {
+                        missing_coords.push(coord);
+                    }
+                } else {
+                    let key = GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: layer_key,
+                        lod: 0,
+                        coord,
+                    };
+                    if let Some(slot) = tile_pool.get_slot_if_version(&key, tile.version) {
+                        tile_pool.pin_slot(slot);
+                    } else {
+                        missing_coords.push(coord);
+                        missing_non_solid = missing_non_solid.saturating_add(1);
+                    }
+                }
             }
         }
-        if visible_count > 0 {
+
+        if missing_non_solid > 0 {
             let needed = tile_pool
                 .stats()
                 .slots_used
-                .saturating_add(visible_count);
+                .saturating_add(missing_non_solid);
             tile_pool.reserve_color_capacity(device, queue, needed);
         }
-        for (&coord, tile) in &layer.grid.tiles {
-            if coord.tx < min_tx
-                || coord.tx > max_tx
-                || coord.ty < min_ty
-                || coord.ty > max_ty
-                || !view.is_tile_visible(coord.tx, coord.ty, span, 0)
-            {
-                continue;
+
+        if missing_non_solid >= 4 {
+            // Batch-upload missing non-solid tiles through the reusable double-buffered staging
+            // ring instead of issuing dozens of transient `queue.write_texture` allocations!
+            let mut staged_slots: Vec<(u32, Vec<u8>)> =
+                Vec::with_capacity(missing_non_solid as usize);
+            let mut tmp8 = Vec::new();
+            for coord in missing_coords {
+                let Some(tile) = layer.grid.tiles.get(&coord) else {
+                    continue;
+                };
+                if let Some(solid_16f) = tile.solid_rgba16f() {
+                    let slot = tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f);
+                    tile_pool.pin_slot(slot);
+                    continue;
+                }
+                let mut buf16 = Vec::new();
+                if tile.write_rgba16f_into(scratch, &mut buf16, &mut tmp8).is_ok() {
+                    let key = GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: layer_key,
+                        lod: 0,
+                        coord,
+                    };
+                    let slot = tile_pool.acquire_slot_growable(device, queue, key, tile.version);
+                    tile_pool.pin_slot(slot);
+                    staged_slots.push((slot, buf16));
+                }
             }
-            let key = GpuTileKey {
-                doc_id: doc_key,
-                layer_id: layer_key,
-                lod: 0,
-                coord,
-            };
-            if let Ok(slot) =
-                tile_pool.ensure_tile_uploaded_growable(device, queue, key, tile, scratch)
-            {
-                tile_pool.pin_slot(slot);
+            if !staged_slots.is_empty() {
+                let refs: Vec<(u32, &[u8])> = staged_slots
+                    .iter()
+                    .map(|(slot, bytes)| (*slot, bytes.as_slice()))
+                    .collect();
+                tile_pool.upload_rgba16f_batch(device, queue, &refs);
+            }
+        } else {
+            for coord in missing_coords {
+                let Some(tile) = layer.grid.tiles.get(&coord) else {
+                    continue;
+                };
+                let key = GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
+                    lod: 0,
+                    coord,
+                };
+                if let Ok(slot) =
+                    tile_pool.ensure_tile_uploaded_growable(device, queue, key, tile, scratch)
+                {
+                    tile_pool.pin_slot(slot);
+                }
             }
         }
         // Upload visible ±1 sparse mask tiles so cross-tile bilinear mask sampling is 100% seamless!
@@ -8954,19 +9048,14 @@ fn collect_visible_tile_instances(
         let mask_default = layer.grid.mask_default_value as f32 / 255.0;
         let mut visible_entries = std::mem::take(&mut arenas.scratch_visible_entries);
         visible_entries.clear();
-        for (&coord, tile) in &layer.grid.tiles {
-            if coord.tx < min_tx
-                || coord.tx > max_tx
-                || coord.ty < min_ty
-                || coord.ty > max_ty
-                || !view.is_tile_visible(coord.tx, coord.ty, span, 0)
-            {
-                continue;
-            }
+        let frustum_tiles = (max_tx - min_tx + 1).max(0) as u64
+            * (max_ty - min_ty + 1).max(0) as u64;
+        let use_grid_probe = frustum_tiles <= layer.grid.tiles.len() as u64;
+        let mut handle_tile = |coord: TileCoord, tile: &crate::tiles::TileData| {
             let atlas_slice = if let Some(solid_16f) = tile.solid_rgba16f() {
                 let Some(s) = tile_pool.get_solid_color_slot(solid_16f) else {
                     missing_coords.push(coord);
-                    continue;
+                    return;
                 };
                 s as i32
             } else {
@@ -8978,7 +9067,7 @@ fn collect_visible_tile_instances(
                 };
                 let Some(s) = tile_pool.get_slot(&key) else {
                     missing_coords.push(coord);
-                    continue;
+                    return;
                 };
                 s as i32
             };
@@ -8993,13 +9082,11 @@ fn collect_visible_tile_instances(
                     Some(ms) => ms as i32,
                     None => {
                         if layer.grid.mask_tiles.contains_key(&coord) {
-                            // Mask tile exists in CPU/scratch memory but was evicted from mask_atlas!
                             missing_coords.push(coord);
-                            continue;
+                            return;
                         }
                         if mask_default <= 0.001 {
-                            // Completely hidden by hide-all mask default with no reveal mask tile
-                            continue;
+                            return;
                         }
                         -1
                     }
@@ -9009,6 +9096,31 @@ fn collect_visible_tile_instances(
             };
             visible_slots.insert(coord, atlas_slice);
             visible_entries.push((coord, atlas_slice, mask_slice));
+        };
+        if use_grid_probe {
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    if !view.is_tile_visible(tx, ty, span, 0) {
+                        continue;
+                    }
+                    let coord = TileCoord::new(tx, ty);
+                    if let Some(tile) = layer.grid.tiles.get(&coord) {
+                        handle_tile(coord, tile);
+                    }
+                }
+            }
+        } else {
+            for (&coord, tile) in &layer.grid.tiles {
+                if coord.tx < min_tx
+                    || coord.tx > max_tx
+                    || coord.ty < min_ty
+                    || coord.ty > max_ty
+                    || !view.is_tile_visible(coord.tx, coord.ty, span, 0)
+                {
+                    continue;
+                }
+                handle_tile(coord, tile);
+            }
         }
 
         let lookup_neighbor = |pool: &mut GpuTilePool, tx: i32, ty: i32| -> i32 {

@@ -163,8 +163,10 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
 
       const docId = activeSessionIdRef.current;
       const ctx2d = sourceCanvas.getContext('2d', { willReadFrequently: true });
-      if (docId && ctx2d && sourceCanvas.width > 0 && sourceCanvas.height > 0) {
-        const imgData = ctx2d.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+      const srcWidth = sourceCanvas.width;
+      const srcHeight = sourceCanvas.height;
+      if (docId && ctx2d && srcWidth > 0 && srcHeight > 0) {
+        const imgData = ctx2d.getImageData(0, 0, srcWidth, srcHeight);
         const bytes = new Uint8Array(
           imgData.data.buffer,
           imgData.data.byteOffset,
@@ -181,8 +183,8 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
               layerId: newId,
               x: 0,
               y: 0,
-              width: sourceCanvas.width,
-              height: sourceCanvas.height,
+              width: srcWidth,
+              height: srcHeight,
               bytes,
               recordHistory: false,
               actionType: 'layer',

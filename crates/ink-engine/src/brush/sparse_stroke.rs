@@ -130,6 +130,23 @@ struct TileCommitUniforms {
     params: [f32; 4],
 }
 
+const BATCH_TILES_16: usize = 16;
+const BATCH_TILES_WET: usize = 4;
+const MAX_HW_RENDER_PASSES_PER_ENCODER: usize = 48;
+const DAB_COMPUTE_BATCH_BYTES: u64 =
+    (BATCH_TILES_16 * std::mem::size_of::<DabComputeUniforms>()) as u64;
+const POST_BATCH_BYTES: u64 =
+    (BATCH_TILES_16 * std::mem::size_of::<StrokePostUniforms>()) as u64;
+const WET_BATCH_BYTES: u64 =
+    (BATCH_TILES_WET * std::mem::size_of::<WetEdgeUniforms>()) as u64;
+const COMMIT_BATCH_BYTES: u64 =
+    (BATCH_TILES_16 * std::mem::size_of::<TileCommitUniforms>()) as u64;
+
+const _: () = assert!(DAB_COMPUTE_BATCH_BYTES % 256 == 0);
+const _: () = assert!(POST_BATCH_BYTES % 256 == 0);
+const _: () = assert!(WET_BATCH_BYTES % 256 == 0);
+const _: () = assert!(COMMIT_BATCH_BYTES % 256 == 0);
+
 /// Sparse `256×256` `Rgba16Float` `Texture2DArray` pool for active stroke tiles.
 /// Dynamically grows only if a single stroke exceeds current capacity (starts lean at 32 slots).
 struct SparseStrokePool {
@@ -217,7 +234,14 @@ impl SparseStrokePool {
             return;
         }
         let max_layers = device.limits().max_texture_array_layers.max(16);
-        let new_cap = (needed_total.next_power_of_two()).min(max_layers);
+        let new_cap = if needed_total <= 64 {
+            needed_total.next_power_of_two().max(16)
+        } else if needed_total <= 256 {
+            needed_total.div_ceil(32).saturating_mul(32)
+        } else {
+            needed_total.div_ceil(64).saturating_mul(64)
+        }
+        .min(max_layers);
         if new_cap <= self.capacity {
             return;
         }
@@ -225,7 +249,7 @@ impl SparseStrokePool {
             Self::alloc_texture(device, self.label, new_cap);
 
         // Preserve already-allocated active stroke slices via VRAM copy
-        if self.next_slot > 0 {
+        let copy_sub = if self.next_slot > 0 {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ink-sparse-pool-grow-copy"),
             });
@@ -248,14 +272,26 @@ impl SparseStrokePool {
                     depth_or_array_layers: self.next_slot,
                 },
             );
-            queue.submit(Some(enc.finish()));
-        }
+            Some(queue.submit(Some(enc.finish())))
+        } else {
+            None
+        };
 
-        self.texture = new_tex;
+        let old_tex = std::mem::replace(&mut self.texture, new_tex);
         self.array_view = new_array_view;
         self.slice_views = new_slices;
         self.capacity = new_cap;
         self.gen = self.gen.saturating_add(1);
+
+        if let Some(sub_idx) = copy_sub {
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(sub_idx),
+                timeout: Some(std::time::Duration::from_millis(500)),
+            });
+        }
+        old_tex.destroy();
+        drop(old_tex);
+        let _ = device.poll(wgpu::PollType::Poll);
     }
 
     /// Returns `(slot, is_newly_allocated)`.
@@ -305,7 +341,9 @@ impl SparseStrokePool {
         }
         let (new_tex, new_array_view, new_slices) =
             Self::alloc_texture(device, self.label, clamped_target);
-        self.texture = new_tex;
+        let old_tex = std::mem::replace(&mut self.texture, new_tex);
+        old_tex.destroy();
+        drop(old_tex);
         self.array_view = new_array_view;
         self.slice_views = new_slices;
         self.capacity = clamped_target;
@@ -399,24 +437,31 @@ pub struct GpuBrushEngine {
     post_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
     post_uniform_buf: wgpu::Buffer,
     post_uniform_cap: usize,
+    post_uniform_gen: u64,
     post_scratch_tex: wgpu::Texture,
     post_scratch_view: wgpu::TextureView,
+    post_scratch_is_1024: bool,
+    post_scratch_gen: u64,
+    cached_post_bg: Option<((u64, u64, u64, u64, u64), wgpu::BindGroup)>,
 
     // 2-pass seamless watercolor wet-edge compute pipelines (lazily compiled)
     wet_bgl: wgpu::BindGroupLayout,
     wet_pipelines: Arc<OnceLock<WetEdgePipelines>>,
     wet_uniform_buf: wgpu::Buffer,
     wet_uniform_cap: usize,
-    _wet_padded_tex: wgpu::Texture,
+    wet_uniform_gen: u64,
+    wet_padded_tex: wgpu::Texture,
     wet_padded_view: wgpu::TextureView,
+    wet_padded_allocated: bool,
+    wet_padded_gen: u64,
+    cached_wet_h_bg: Option<((u64, bool, u64, u64), wgpu::BindGroup)>,
+    cached_wet_v_bg: Option<((u64, bool, u64, u64, u64), wgpu::BindGroup)>,
 
     // Sub-millisecond GPU-to-GPU tile commit compute pipeline (lazily compiled)
     commit_bgl: wgpu::BindGroupLayout,
     commit_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
     commit_uniform_buf: wgpu::Buffer,
     commit_uniform_cap: usize,
-    commit_scratch_16f: wgpu::Texture,
-    commit_scratch_16f_view: wgpu::TextureView,
     _commit_dummy_sel_tex: wgpu::Texture,
     commit_dummy_sel_view: wgpu::TextureView,
     commit_rgba8_storage_buf: wgpu::Buffer,
@@ -716,9 +761,7 @@ impl GpuBrushEngine {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<TileCommitUniforms>() as u64,
-                        ),
+                        min_binding_size: std::num::NonZeroU64::new(COMMIT_BATCH_BYTES),
                     },
                     count: None,
                 },
@@ -782,10 +825,10 @@ impl GpuBrushEngine {
         let wet_pipelines = Arc::new(OnceLock::new());
         let commit_pipeline = Arc::new(OnceLock::new());
 
-        let dab_compute_uniform_cap = 256usize;
+        let dab_compute_uniform_cap = 16usize;
         let dab_compute_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-brush-dab-compute-uniforms"),
-            size: dab_compute_uniform_cap as u64 * UNIFORM_STRIDE,
+            size: dab_compute_uniform_cap as u64 * DAB_COMPUTE_BATCH_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -807,12 +850,12 @@ impl GpuBrushEngine {
             mapped_at_creation: false,
         });
 
-        // 2. Dummy 256×256 view bound to `padded_in` during wet-edge Pass 1
+        // 2. Tiny 1×1 dummy view bound to `padded_in` during wet-edge Pass 1
         let wet_dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-wet-dummy-256"),
+            label: Some("ink-brush-wet-dummy-1x1"),
             size: wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
+                width: 1,
+                height: 1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -824,76 +867,37 @@ impl GpuBrushEngine {
         });
         let wet_dummy_view = wet_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let post_uniform_cap = 256usize;
+        let post_uniform_cap = 16usize;
         let post_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-brush-post-uniforms"),
-            size: post_uniform_cap as u64 * UNIFORM_STRIDE,
+            size: post_uniform_cap as u64 * POST_BATCH_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let post_scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-post-scratch-256"),
-            size: wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        // Starts compact at 256×256 (0.5 MiB); lazily expands to 1024×1024 (4×4 = 16 tiles, 8 MiB)
+        // on the first multi-tile compute batch and shrinks back to 256×256 on deep idle!
+        let post_scratch_tex = Self::alloc_post_scratch(device, false);
         let post_scratch_view =
             post_scratch_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let wet_uniform_cap = 256usize;
+        let wet_uniform_cap = 16usize;
         let wet_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-brush-wet-uniforms"),
-            size: wet_uniform_cap as u64 * UNIFORM_STRIDE,
+            size: wet_uniform_cap as u64 * WET_BATCH_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let wet_padded_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-wet-padded-320"),
-            size: wgpu::Extent3d {
-                width: 320,
-                height: 320,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        // Lazily expanded to 1024×320 (4 tiles, 2.5 MiB) only when Wet Edge is actually used.
+        let wet_padded_tex = Self::alloc_wet_padded(device, false);
         let wet_padded_view = wet_padded_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let commit_uniform_cap = 256usize;
+        let commit_uniform_cap = 16usize;
         let commit_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-tile-commit-uniforms"),
-            size: commit_uniform_cap as u64 * UNIFORM_STRIDE,
+            size: commit_uniform_cap as u64 * COMMIT_BATCH_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let commit_scratch_16f = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-tile-commit-scratch-16f"),
-            size: wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let commit_scratch_16f_view =
-            commit_scratch_16f.create_view(&wgpu::TextureViewDescriptor::default());
         let commit_dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-tile-commit-dummy-sel"),
             size: wgpu::Extent3d {
@@ -990,20 +994,27 @@ impl GpuBrushEngine {
             post_pipeline,
             post_uniform_buf,
             post_uniform_cap,
+            post_uniform_gen: 1,
             post_scratch_tex,
             post_scratch_view,
+            post_scratch_is_1024: false,
+            post_scratch_gen: 1,
+            cached_post_bg: None,
             wet_bgl,
             wet_pipelines,
             wet_uniform_buf,
             wet_uniform_cap,
-            _wet_padded_tex: wet_padded_tex,
+            wet_uniform_gen: 1,
+            wet_padded_tex,
             wet_padded_view,
+            wet_padded_allocated: false,
+            wet_padded_gen: 1,
+            cached_wet_h_bg: None,
+            cached_wet_v_bg: None,
             commit_bgl,
             commit_pipeline,
             commit_uniform_buf,
             commit_uniform_cap,
-            commit_scratch_16f,
-            commit_scratch_16f_view,
             _commit_dummy_sel_tex: commit_dummy_sel_tex,
             commit_dummy_sel_view,
             commit_rgba8_storage_buf,
@@ -1373,6 +1384,17 @@ impl GpuBrushEngine {
                         }),
                     ),
                     (
+                        "dab_compute",
+                        Box::new({
+                            let device = device.clone();
+                            move || {
+                                let _ = dab_compute_cell.get_or_init(|| {
+                                    Self::compile_dab_compute_pipeline(&device, &dab_compute_bgl)
+                                });
+                            }
+                        }),
+                    ),
+                    (
                         "commit_pipeline",
                         Box::new({
                             let device = device.clone();
@@ -1402,17 +1424,6 @@ impl GpuBrushEngine {
                         move || {
                             let _ = post_cell
                                 .get_or_init(|| Self::compile_post_pipeline(&device, &post_bgl));
-                        }
-                    }),
-                ),
-                (
-                    "dab_compute",
-                    Box::new({
-                        let device = device.clone();
-                        move || {
-                            let _ = dab_compute_cell.get_or_init(|| {
-                                Self::compile_dab_compute_pipeline(&device, &dab_compute_bgl)
-                            });
                         }
                     }),
                 ),
@@ -2187,7 +2198,7 @@ impl GpuBrushEngine {
             && self.dab_tile_pairs_total(primary_dabs) + self.dab_tile_pairs_total(secondary_dabs)
                 <= budget
         {
-            return self.stamp_dabs_batch(device, queue, primary_dabs, secondary_dabs);
+            return self.stamp_dabs_batch(device, queue, primary_dabs, secondary_dabs, true);
         }
         let p_len = primary_dabs.len();
         let s_len = secondary_dabs.len();
@@ -2221,11 +2232,22 @@ impl GpuBrushEngine {
                 0..0
             };
             if !p_slice.is_empty() || !first_sec.is_empty() {
-                touched.extend(self.stamp_dabs_batch(device, queue, p_slice, &sec[first_sec]));
+                touched.extend(self.stamp_dabs_batch(
+                    device,
+                    queue,
+                    p_slice,
+                    &sec[first_sec],
+                    false,
+                ));
             }
             for sr in sec_ranges {
-                touched.extend(self.stamp_dabs_batch(device, queue, &[], &sec[sr]));
+                touched.extend(self.stamp_dabs_batch(device, queue, &[], &sec[sr], false));
             }
+        }
+        // Run post-pass (Dual Combine, Per-Stroke Paper Grain, 2-Pass Wet Edge) ONCE after all
+        // split stamp batches complete instead of repeating it on every chunk!
+        if self.use_resolved_output && !self.dirty_post_tiles.is_empty() {
+            self.refresh_resolved_tiles(device, queue);
         }
         touched
     }
@@ -2292,6 +2314,7 @@ impl GpuBrushEngine {
         queue: &wgpu::Queue,
         primary_dabs: &[GpuBrushDab],
         secondary_dabs: &[GpuBrushDab],
+        run_post_now: bool,
     ) -> Vec<TileCoord> {
         let primary_brush = self.active_brush.clone();
         let secondary_brush = if !secondary_dabs.is_empty() {
@@ -2347,22 +2370,26 @@ impl GpuBrushEngine {
         };
 
         let total_tile_jobs = primary_jobs.len() + secondary_jobs.len();
-        let run_post = self.use_resolved_output && !self.dirty_post_tiles.is_empty();
+        let run_post = run_post_now && self.use_resolved_output && !self.dirty_post_tiles.is_empty();
         if total_tile_jobs == 0 && !run_post {
             return newly_touched;
         }
 
-        // Route through programmable compute rasterizer whenever:
+        // Route through programmable 16-tile batched compute rasterizer whenever:
         // - `blendTipsMode` is `Darken` (frame-rate-independent per-dab Darken!) or `Compare`
         //   (premul-safe Compare preserving `rgb <= a`!), OR
         // - any dab carries a per-dab Opacity ceiling (`abs(extra[0]) < 0.999`, i.e., Opacity
-        //   sensor / taper opacity active).
-        // Uncapped `Normal` stamping stays on the ultra-fast hardware instanced render pass.
+        //   sensor / taper opacity active), OR
+        // - the batch covers many tiles (`>= 12`, e.g. huge 500-2000px brushes): 16-tile batched
+        //   `cs_stamp` blends all overlapping dabs in registers (10x-15x less UMA DRAM read-modify-
+        //   write traffic than HW RenderPass alpha blending) and cuts DX12 pass count by 16x!
         let primary_use_compute = !primary_jobs.is_empty()
             && (primary_brush.blend_tips_mode != CspBlendTipsMode::Normal
-                || primary_dabs.iter().any(|d| d.extra[0].abs() < 0.999));
+                || primary_dabs.iter().any(|d| d.extra[0].abs() < 0.999)
+                || primary_jobs.len() >= 12);
         let secondary_use_compute = !secondary_jobs.is_empty()
-            && secondary_dabs.iter().any(|d| d.extra[0].abs() < 0.999);
+            && (secondary_dabs.iter().any(|d| d.extra[0].abs() < 0.999)
+                || secondary_jobs.len() >= 12);
 
         let mut prim_bg_slot: Option<usize> = None;
         let mut sec_bg_slot: Option<usize> = None;
@@ -2492,7 +2519,15 @@ impl GpuBrushEngine {
                 .as_ref()
                 .expect("cached primary dab_bg")
                 .1;
+            let mut rp_in_enc = 0usize;
             for (i, &(_, slot, is_new, start, count)) in primary_jobs.iter().enumerate() {
+                if rp_in_enc >= MAX_HW_RENDER_PASSES_PER_ENCODER {
+                    queue.submit(Some(encoder.finish()));
+                    encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ink-brush-stamp-dual-encoder-chunk"),
+                    });
+                    rp_in_enc = 0;
+                }
                 let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-brush-tile-stamp"),
@@ -2518,6 +2553,13 @@ impl GpuBrushEngine {
                 rp.set_bind_group(0, p_bg, &[dyn_off]);
                 rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
                 rp.draw(0..6, start..(start + count));
+                rp_in_enc += 1;
+            }
+            if rp_in_enc > 0 && (sec_bg_slot.is_some() || run_post) && primary_jobs.len() >= MAX_HW_RENDER_PASSES_PER_ENCODER {
+                queue.submit(Some(encoder.finish()));
+                encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ink-brush-stamp-dual-encoder-post"),
+                });
             }
         }
 
@@ -2530,7 +2572,15 @@ impl GpuBrushEngine {
                 .expect("cached secondary dab_bg")
                 .1;
             let base_idx = primary_jobs.len();
+            let mut rp_in_enc = 0usize;
             for (j, &(_, slot, is_new, start, count)) in secondary_jobs.iter().enumerate() {
+                if rp_in_enc >= MAX_HW_RENDER_PASSES_PER_ENCODER {
+                    queue.submit(Some(encoder.finish()));
+                    encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ink-brush-stamp-sec-encoder-chunk"),
+                    });
+                    rp_in_enc = 0;
+                }
                 let dyn_off = ((base_idx + j) as u32) * (UNIFORM_STRIDE as u32);
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-brush-secondary-tile-stamp"),
@@ -2556,6 +2606,13 @@ impl GpuBrushEngine {
                 rp.set_bind_group(0, s_bg, &[dyn_off]);
                 rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
                 rp.draw(0..6, start..(start + count));
+                rp_in_enc += 1;
+            }
+            if rp_in_enc > 0 && run_post && secondary_jobs.len() >= MAX_HW_RENDER_PASSES_PER_ENCODER {
+                queue.submit(Some(encoder.finish()));
+                encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ink-brush-stamp-post-encoder"),
+                });
             }
         }
 
@@ -2733,9 +2790,7 @@ impl GpuBrushEngine {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &self.dab_compute_uniform_buf,
                         offset: 0,
-                        size: wgpu::BufferSize::new(
-                            std::mem::size_of::<DabComputeUniforms>() as u64,
-                        ),
+                        size: wgpu::BufferSize::new(DAB_COMPUTE_BATCH_BYTES),
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -2772,11 +2827,121 @@ impl GpuBrushEngine {
         (tip_mode, tip_layers, paper_size)
     }
 
+    fn alloc_post_scratch(device: &wgpu::Device, multi_tile_1024: bool) -> wgpu::Texture {
+        let dim = if multi_tile_1024 {
+            (TILE_SIZE * 4) as u32
+        } else {
+            TILE_SIZE as u32
+        };
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(if multi_tile_1024 {
+                "ink-brush-post-scratch-1024"
+            } else {
+                "ink-brush-post-scratch-256"
+            }),
+            size: wgpu::Extent3d {
+                width: dim,
+                height: dim,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    fn alloc_wet_padded(device: &wgpu::Device, active: bool) -> wgpu::Texture {
+        let (w, h) = if active {
+            ((TILE_SIZE * BATCH_TILES_WET) as u32, 320u32)
+        } else {
+            (1u32, 1u32)
+        };
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(if active {
+                "ink-brush-wet-padded-1024x320"
+            } else {
+                "ink-brush-wet-padded-dummy"
+            }),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    }
+
+    fn ensure_post_scratch_1024(&mut self, device: &wgpu::Device) {
+        if self.post_scratch_is_1024 {
+            return;
+        }
+        let new_tex = Self::alloc_post_scratch(device, true);
+        let new_view = new_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let old_tex = std::mem::replace(&mut self.post_scratch_tex, new_tex);
+        old_tex.destroy();
+        self.post_scratch_view = new_view;
+        self.post_scratch_is_1024 = true;
+        self.post_scratch_gen = self.post_scratch_gen.saturating_add(1);
+        self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
+        self.cached_dab_compute_bgs = [None, None];
+        self.cached_post_bg = None;
+        self.cached_wet_v_bg = None;
+    }
+
+    fn ensure_wet_padded_tex(&mut self, device: &wgpu::Device) {
+        if self.wet_padded_allocated {
+            return;
+        }
+        let new_tex = Self::alloc_wet_padded(device, true);
+        let new_view = new_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let old_tex = std::mem::replace(&mut self.wet_padded_tex, new_tex);
+        old_tex.destroy();
+        self.wet_padded_view = new_view;
+        self.wet_padded_allocated = true;
+        self.wet_padded_gen = self.wet_padded_gen.saturating_add(1);
+        self.cached_wet_h_bg = None;
+        self.cached_wet_v_bg = None;
+    }
+
+    fn ensure_batch_uniform_buf(
+        device: &wgpu::Device,
+        buf: &mut wgpu::Buffer,
+        cap_batches: &mut usize,
+        needed_batches: usize,
+        batch_bytes: u64,
+        label: &str,
+    ) -> bool {
+        if needed_batches <= *cap_batches {
+            return false;
+        }
+        let new_cap = needed_batches.next_power_of_two().max(16);
+        let old = std::mem::replace(
+            buf,
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: new_cap as u64 * batch_bytes,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        );
+        old.destroy();
+        *cap_batches = new_cap;
+        true
+    }
+
     /// Encodes the programmable compute rasterizer for 1..=2 dab streams into `encoder`.
     ///
-    /// Uses flat per-tile dynamic uniforms (`dispatch_workgroups(16, 16, 1)`) paired with the
-    /// shader's cooperative 16×16 256-bit dab culling so every pixel only evaluates dabs that
-    /// reach it, while avoiding Intel Iris Xe cold DX12 shader-cache `wid.z` miscompiles.
+    /// Batches up to 16 tiles (`4×4` in `1024×1024` `post_scratch_tex`) per ComputePass using
+    /// purely 2D workgroups (zero `wid.z`, avoiding Intel Iris Xe cold shader-cache bugs), cutting
+    /// ComputePass + barrier overhead and `ID3D12CommandAllocator` bloat by up to 16×!
     /// Instance data must already be in `dab_instance_buf`.
     fn encode_compute_streams(
         &mut self,
@@ -2785,16 +2950,23 @@ impl GpuBrushEngine {
         encoder: &mut wgpu::CommandEncoder,
         streams: &[ComputeStreamReq<'_>],
     ) {
-        let total_jobs: usize = streams.iter().map(|s| s.jobs.len()).sum();
-        if total_jobs == 0 {
+        let total_batches: usize = streams
+            .iter()
+            .map(|s| s.jobs.len().div_ceil(BATCH_TILES_16))
+            .sum();
+        if total_batches == 0 {
             return;
         }
+        if streams.iter().any(|s| s.jobs.len() >= 2) {
+            self.ensure_post_scratch_1024(device);
+        }
 
-        if Self::ensure_uniform_buf(
+        if Self::ensure_batch_uniform_buf(
             device,
             &mut self.dab_compute_uniform_buf,
             &mut self.dab_compute_uniform_cap,
-            total_jobs,
+            total_batches,
+            DAB_COMPUTE_BATCH_BYTES,
             "ink-brush-dab-compute-uniforms",
         ) {
             self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
@@ -2804,32 +2976,43 @@ impl GpuBrushEngine {
             stream_info[si] = self.ensure_dab_compute_bg(device, queue, st.is_primary, st.brush);
         }
 
+        let elem_sz = std::mem::size_of::<DabComputeUniforms>();
+        let mut inactive = DabComputeUniforms::zeroed();
+        inactive.range = [-1, 0, -1, 0];
+        let inactive_bytes = bytemuck::bytes_of(&inactive);
+
         let mut ubytes = std::mem::take(&mut self.uniform_bytes_scratch);
         ubytes.clear();
-        ubytes.resize(total_jobs * UNIFORM_STRIDE as usize, 0);
-        let mut u_idx = 0usize;
+        ubytes.resize(total_batches * DAB_COMPUTE_BATCH_BYTES as usize, 0);
+        let mut b_idx = 0usize;
         for (si, st) in streams.iter().enumerate() {
             let (tip_mode, tip_layers, paper_size) = stream_info[si];
-            for &(coord, slot, is_new, start, count) in st.jobs {
-                let u = self.build_dab_compute_uniforms(
-                    st.brush,
-                    [
-                        (coord.tx * TILE_SIZE as i32) as f32,
-                        (coord.ty * TILE_SIZE as i32) as f32,
-                    ],
-                    tip_mode,
-                    tip_layers,
-                    paper_size,
-                    st.allow_per_dab_paper,
-                    st.blend_code,
-                    if is_new { -1 } else { slot as i32 },
-                    start,
-                    count,
-                );
-                let off = u_idx * UNIFORM_STRIDE as usize;
-                let src = bytemuck::bytes_of(&u);
-                ubytes[off..off + src.len()].copy_from_slice(src);
-                u_idx += 1;
+            for chunk in st.jobs.chunks(BATCH_TILES_16) {
+                let batch_base = b_idx * DAB_COMPUTE_BATCH_BYTES as usize;
+                for (k, &(coord, slot, is_new, start, count)) in chunk.iter().enumerate() {
+                    let u = self.build_dab_compute_uniforms(
+                        st.brush,
+                        [
+                            (coord.tx * TILE_SIZE as i32) as f32,
+                            (coord.ty * TILE_SIZE as i32) as f32,
+                        ],
+                        tip_mode,
+                        tip_layers,
+                        paper_size,
+                        st.allow_per_dab_paper,
+                        st.blend_code,
+                        if is_new { -1 } else { slot as i32 },
+                        start,
+                        count,
+                    );
+                    let off = batch_base + k * elem_sz;
+                    ubytes[off..off + elem_sz].copy_from_slice(bytemuck::bytes_of(&u));
+                }
+                for k in chunk.len()..BATCH_TILES_16 {
+                    let off = batch_base + k * elem_sz;
+                    ubytes[off..off + elem_sz].copy_from_slice(inactive_bytes);
+                }
+                b_idx += 1;
             }
         }
         queue.write_buffer(&self.dab_compute_uniform_buf, 0, &ubytes);
@@ -2838,7 +3021,7 @@ impl GpuBrushEngine {
         let pipe = self
             .dab_compute_pipeline
             .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
-        let mut u_idx = 0usize;
+        let mut b_idx = 0usize;
         for st in streams {
             let bg = &self.cached_dab_compute_bgs[usize::from(!st.is_primary)]
                 .as_ref()
@@ -2849,41 +3032,47 @@ impl GpuBrushEngine {
             } else {
                 &self.secondary_pool.texture
             };
-            for &(_, slot, _, _, _) in st.jobs {
-                let dyn_off = (u_idx as u32) * (UNIFORM_STRIDE as u32);
+            for chunk in st.jobs.chunks(BATCH_TILES_16) {
+                let dyn_off = (b_idx as u32) * (DAB_COMPUTE_BATCH_BYTES as u32);
+                let cols = chunk.len().min(4) as u32;
+                let rows = chunk.len().div_ceil(4) as u32;
                 {
                     let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-brush-dab-compute"),
+                        label: Some("ink-brush-dab-compute-batch"),
                         timestamp_writes: None,
                     });
                     cp.set_pipeline(pipe);
                     cp.set_bind_group(0, bg, &[dyn_off]);
                     cp.dispatch_workgroups(
-                        (TILE_SIZE / 16) as u32,
-                        (TILE_SIZE / 16) as u32,
+                        cols * (TILE_SIZE / 16) as u32,
+                        rows * (TILE_SIZE / 16) as u32,
                         1,
                     );
                 }
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.post_scratch_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: dst_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: 0, z: slot },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                u_idx += 1;
+                for (k, &(_, slot, _, _, _)) in chunk.iter().enumerate() {
+                    let sx = ((k & 3) * TILE_SIZE) as u32;
+                    let sy = ((k >> 2) * TILE_SIZE) as u32;
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.post_scratch_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: dst_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: 0, y: 0, z: slot },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                b_idx += 1;
             }
         }
     }
@@ -3213,7 +3402,15 @@ impl GpuBrushEngine {
                 .as_ref()
                 .expect("cached dab_bg")
                 .1;
+            let mut rp_in_enc = 0usize;
             for (i, &(_, slot, is_new, start, count)) in tile_jobs.iter().enumerate() {
+                if rp_in_enc >= MAX_HW_RENDER_PASSES_PER_ENCODER {
+                    queue.submit(Some(encoder.finish()));
+                    encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ink-brush-stamp-encoder-chunk"),
+                    });
+                    rp_in_enc = 0;
+                }
                 let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                 let target_view = if is_primary {
                     &self.primary_pool.slice_views[slot as usize]
@@ -3244,6 +3441,7 @@ impl GpuBrushEngine {
                 rp.set_bind_group(0, dab_bg, &[dyn_off]);
                 rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
                 rp.draw(0..6, start..(start + count));
+                rp_in_enc += 1;
             }
         }
 
@@ -3291,13 +3489,42 @@ impl GpuBrushEngine {
 
         // Step A: Dual Combine & Per-Stroke Paper Grain into `mid_pool` (or directly `resolved_pool` if no wet edge)
         if need_mid {
-            Self::ensure_uniform_buf(
+            let post_batches = dirty.len().div_ceil(BATCH_TILES_16);
+            if dirty.len() >= 2 {
+                self.ensure_post_scratch_1024(device);
+            }
+            if Self::ensure_batch_uniform_buf(
                 device,
                 &mut self.post_uniform_buf,
                 &mut self.post_uniform_cap,
-                dirty.len(),
+                post_batches,
+                POST_BATCH_BYTES,
                 "ink-brush-post-uniforms",
-            );
+            ) {
+                self.post_uniform_gen = self.post_uniform_gen.saturating_add(1);
+                self.cached_post_bg = None;
+            }
+
+            // Pre-reserve destination pool ONCE to avoid cascading 4→8→16→…→512 reallocations!
+            let new_dst_count = {
+                let dst_pool = if wet_active {
+                    &self.mid_pool
+                } else {
+                    &self.resolved_pool
+                };
+                dirty
+                    .iter()
+                    .filter(|c| dst_pool.get_slot(c).is_none())
+                    .count() as u32
+            };
+            if new_dst_count > 0 {
+                if wet_active {
+                    self.mid_pool.reserve_new_tiles(device, queue, new_dst_count);
+                } else {
+                    self.resolved_pool
+                        .reserve_new_tiles(device, queue, new_dst_count);
+                }
+            }
 
             // Allocate destination slots first so Texture2DArray capacity is finalized before bind group
             let mut post_jobs: Vec<(TileCoord, i32, i32, u32)> = Vec::with_capacity(dirty.len());
@@ -3314,108 +3541,134 @@ impl GpuBrushEngine {
                 }
             }
 
-            let paper_size = {
+            let (paper_size, paper_id) = {
                 let p = self.tip_cache.resolve_paper_texture(
                     device,
                     queue,
                     self.active_brush.paper_texture_key.as_deref(),
                     self.active_brush.surface_texture_id.as_deref(),
                 );
-                [p.width as f32, p.height as f32]
+                ([p.width as f32, p.height as f32], p.id)
             };
 
-            let mut ubytes = vec![0u8; post_jobs.len() * UNIFORM_STRIDE as usize];
-            for (i, &(coord, p_slot, s_slot, _)) in post_jobs.iter().enumerate() {
-                let u = StrokePostUniforms {
-                    tile_origin_doc: [
-                        (coord.tx * TILE_SIZE as i32) as f32,
-                        (coord.ty * TILE_SIZE as i32) as f32,
-                    ],
-                    stroke_origin_doc: self.frozen_stroke_origin_doc,
-                    paper_size,
-                    paper_offset_norm: [
-                        self.active_brush.paper_texture_offset_x / paper_size[0].max(1.0),
-                        self.active_brush.paper_texture_offset_y / paper_size[1].max(1.0),
-                    ],
-                    stroke_rand_offset: self.stroke_rand_offset,
-                    paper_scale: self.active_brush.paper_texture_scale.clamp(0.05, 10.0),
-                    paper_rot_rad: self.active_brush.paper_texture_rotate.to_radians(),
-                    paper_brightness: self.active_brush.paper_texture_brightness,
-                    paper_contrast: self.active_brush.paper_texture_contrast,
-                    grain_strength: self.active_brush.effective_grain_strength(),
-                    avg_pressure: self.avg_pressure,
-                    stroke_angle_rad: if self.has_frozen_stroke_angle {
-                        self.frozen_stroke_angle_rad
-                    } else {
-                        self.last_stroke_angle_rad
-                    },
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                    _pad2: 0.0,
-                    slots: [p_slot, s_slot, i32::from(dual_enabled), dual_mode],
-                    paper_flags: [
-                        u32::from(apply_stroke_paper),
-                        self.active_brush.paper_texture_mode.as_u32(),
-                        self.active_brush.grain_mapping_mode.as_u32(),
-                        u32::from(self.active_brush.paper_texture_invert),
-                    ],
-                    extra_flags: [
-                        u32::from(self.active_brush.emphasize_density),
-                        u32::from(self.mono_1bit),
-                        0,
-                        0,
-                    ],
-                };
-                let off = i * UNIFORM_STRIDE as usize;
-                let src = bytemuck::bytes_of(&u);
-                ubytes[off..off + src.len()].copy_from_slice(src);
+            let elem_sz = std::mem::size_of::<StrokePostUniforms>();
+            let mut inactive = StrokePostUniforms::zeroed();
+            inactive.extra_flags[3] = 1;
+            let inactive_bytes = bytemuck::bytes_of(&inactive);
+
+            let num_batches = post_jobs.len().div_ceil(BATCH_TILES_16);
+            let mut ubytes = std::mem::take(&mut self.uniform_bytes_scratch);
+            ubytes.clear();
+            ubytes.resize(num_batches * POST_BATCH_BYTES as usize, 0u8);
+            for (b_idx, chunk) in post_jobs.chunks(BATCH_TILES_16).enumerate() {
+                let batch_base = b_idx * POST_BATCH_BYTES as usize;
+                for (k, &(coord, p_slot, s_slot, _)) in chunk.iter().enumerate() {
+                    let u = StrokePostUniforms {
+                        tile_origin_doc: [
+                            (coord.tx * TILE_SIZE as i32) as f32,
+                            (coord.ty * TILE_SIZE as i32) as f32,
+                        ],
+                        stroke_origin_doc: self.frozen_stroke_origin_doc,
+                        paper_size,
+                        paper_offset_norm: [
+                            self.active_brush.paper_texture_offset_x / paper_size[0].max(1.0),
+                            self.active_brush.paper_texture_offset_y / paper_size[1].max(1.0),
+                        ],
+                        stroke_rand_offset: self.stroke_rand_offset,
+                        paper_scale: self.active_brush.paper_texture_scale.clamp(0.05, 10.0),
+                        paper_rot_rad: self.active_brush.paper_texture_rotate.to_radians(),
+                        paper_brightness: self.active_brush.paper_texture_brightness,
+                        paper_contrast: self.active_brush.paper_texture_contrast,
+                        grain_strength: self.active_brush.effective_grain_strength(),
+                        avg_pressure: self.avg_pressure,
+                        stroke_angle_rad: if self.has_frozen_stroke_angle {
+                            self.frozen_stroke_angle_rad
+                        } else {
+                            self.last_stroke_angle_rad
+                        },
+                        _pad0: 0.0,
+                        _pad1: 0.0,
+                        _pad2: 0.0,
+                        slots: [p_slot, s_slot, i32::from(dual_enabled), dual_mode],
+                        paper_flags: [
+                            u32::from(apply_stroke_paper),
+                            self.active_brush.paper_texture_mode.as_u32(),
+                            self.active_brush.grain_mapping_mode.as_u32(),
+                            u32::from(self.active_brush.paper_texture_invert),
+                        ],
+                        extra_flags: [
+                            u32::from(self.active_brush.emphasize_density),
+                            u32::from(self.mono_1bit),
+                            0,
+                            0,
+                        ],
+                    };
+                    let off = batch_base + k * elem_sz;
+                    ubytes[off..off + elem_sz].copy_from_slice(bytemuck::bytes_of(&u));
+                }
+                for k in chunk.len()..BATCH_TILES_16 {
+                    let off = batch_base + k * elem_sz;
+                    ubytes[off..off + elem_sz].copy_from_slice(inactive_bytes);
+                }
             }
             queue.write_buffer(&self.post_uniform_buf, 0, &ubytes);
+            self.uniform_bytes_scratch = ubytes;
 
-            let paper = self.tip_cache.resolve_paper_texture(
-                device,
-                queue,
-                self.active_brush.paper_texture_key.as_deref(),
-                self.active_brush.surface_texture_id.as_deref(),
+            let bg_key = (
+                self.post_uniform_gen,
+                self.primary_pool.gen,
+                self.secondary_pool.gen,
+                paper_id,
+                self.post_scratch_gen,
             );
-            let post_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-brush-post-bg"),
-                layout: &self.post_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.post_uniform_buf,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(
-                                std::mem::size_of::<StrokePostUniforms>() as u64,
+            if !matches!(&self.cached_post_bg, Some((k, _)) if *k == bg_key) {
+                let paper = self.tip_cache.resolve_paper_texture(
+                    device,
+                    queue,
+                    self.active_brush.paper_texture_key.as_deref(),
+                    self.active_brush.surface_texture_id.as_deref(),
+                );
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ink-brush-post-bg"),
+                    layout: &self.post_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.post_uniform_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(POST_BATCH_BYTES),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.primary_pool.array_view,
                             ),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.primary_pool.array_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.secondary_pool.array_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&paper.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&self.paper_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
-                    },
-                ],
-            });
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.secondary_pool.array_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&paper.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.paper_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
+                        },
+                    ],
+                });
+                self.cached_post_bg = Some((bg_key, bg));
+            }
+            let post_bg = &self.cached_post_bg.as_ref().expect("cached post_bg").1;
 
             let dst_tex = if wet_active {
                 &self.mid_pool.texture
@@ -3425,44 +3678,51 @@ impl GpuBrushEngine {
             let post_pipe = self
                 .post_pipeline
                 .get_or_init(|| Self::compile_post_pipeline(device, &self.post_bgl));
-            for (i, &(_, _, _, dst_slot)) in post_jobs.iter().enumerate() {
-                let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
+            for (b_idx, chunk) in post_jobs.chunks(BATCH_TILES_16).enumerate() {
+                let dyn_off = (b_idx as u32) * (POST_BATCH_BYTES as u32);
+                let cols = chunk.len().min(4) as u32;
+                let rows = chunk.len().div_ceil(4) as u32;
                 {
                     let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-brush-post-pass"),
+                        label: Some("ink-brush-post-pass-batch"),
                         timestamp_writes: None,
                     });
                     cp.set_pipeline(post_pipe);
-                    cp.set_bind_group(0, &post_bg, &[dyn_off]);
-                    cp.dispatch_workgroups(16, 16, 1);
+                    cp.set_bind_group(0, post_bg, &[dyn_off]);
+                    cp.dispatch_workgroups(cols * 16, rows * 16, 1);
                 }
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.post_scratch_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: dst_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: dst_slot,
+                for (k, &(_, _, _, dst_slot)) in chunk.iter().enumerate() {
+                    let sx = ((k & 3) * TILE_SIZE) as u32;
+                    let sy = ((k >> 2) * TILE_SIZE) as u32;
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.post_scratch_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
                         },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                        wgpu::TexelCopyTextureInfo {
+                            texture: dst_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: dst_slot,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
             }
         }
 
         // Step B: 2-Pass Seamless Watercolor Wet Edge over dirty tiles + existing 8-neighbors
+        // Batched up to 4 tiles per pass in `1024×320` padded scratch with SLM strip loading!
         if wet_active {
             let mut wet_set: HashSet<TileCoord> = HashSet::with_capacity(dirty.len() * 2);
             for &c in &dirty {
@@ -3483,13 +3743,32 @@ impl GpuBrushEngine {
 
             let wet_coords: Vec<TileCoord> = wet_set.into_iter().collect();
             if !wet_coords.is_empty() {
-                Self::ensure_uniform_buf(
+                self.ensure_wet_padded_tex(device);
+                if wet_coords.len() >= 2 {
+                    self.ensure_post_scratch_1024(device);
+                }
+                let wet_batches = wet_coords.len().div_ceil(BATCH_TILES_WET);
+                if Self::ensure_batch_uniform_buf(
                     device,
                     &mut self.wet_uniform_buf,
                     &mut self.wet_uniform_cap,
-                    wet_coords.len(),
+                    wet_batches,
+                    WET_BATCH_BYTES,
                     "ink-brush-wet-uniforms",
-                );
+                ) {
+                    self.wet_uniform_gen = self.wet_uniform_gen.saturating_add(1);
+                    self.cached_wet_h_bg = None;
+                    self.cached_wet_v_bg = None;
+                }
+
+                let new_wet_count = wet_coords
+                    .iter()
+                    .filter(|c| self.resolved_pool.get_slot(c).is_none())
+                    .count() as u32;
+                if new_wet_count > 0 {
+                    self.resolved_pool
+                        .reserve_new_tiles(device, queue, new_wet_count);
+                }
 
                 let mut wet_jobs: Vec<(TileCoord, u32)> = Vec::with_capacity(wet_coords.len());
                 for &coord in &wet_coords {
@@ -3501,150 +3780,185 @@ impl GpuBrushEngine {
                 }
 
                 let radius_px = (self.active_brush.wet_edge_radius.round() as i32).clamp(1, 30);
-                let mut ubytes = vec![0u8; wet_jobs.len() * UNIFORM_STRIDE as usize];
-                for (i, &(coord, _)) in wet_jobs.iter().enumerate() {
-                    let mut nb = [-1i32; 9];
-                    for oy in -1..=1 {
-                        for ox in -1..=1 {
-                            let nc = TileCoord::new(coord.tx + ox, coord.ty + oy);
-                            let s = if need_mid {
-                                self.mid_pool.get_slot(&nc)
-                            } else {
-                                self.primary_pool.get_slot(&nc)
-                            };
-                            nb[((oy + 1) * 3 + (ox + 1)) as usize] =
-                                s.map(|v| v as i32).unwrap_or(-1);
+                let elem_sz = std::mem::size_of::<WetEdgeUniforms>();
+                let mut inactive = WetEdgeUniforms::zeroed();
+                inactive.n2[2] = 1;
+                let inactive_bytes = bytemuck::bytes_of(&inactive);
+
+                let num_batches = wet_jobs.len().div_ceil(BATCH_TILES_WET);
+                let mut ubytes = std::mem::take(&mut self.uniform_bytes_scratch);
+                ubytes.clear();
+                ubytes.resize(num_batches * WET_BATCH_BYTES as usize, 0u8);
+                for (b_idx, chunk) in wet_jobs.chunks(BATCH_TILES_WET).enumerate() {
+                    let batch_base = b_idx * WET_BATCH_BYTES as usize;
+                    for (k, &(coord, _)) in chunk.iter().enumerate() {
+                        let mut nb = [-1i32; 9];
+                        for oy in -1..=1 {
+                            for ox in -1..=1 {
+                                let nc = TileCoord::new(coord.tx + ox, coord.ty + oy);
+                                let s = if need_mid {
+                                    self.mid_pool.get_slot(&nc)
+                                } else {
+                                    self.primary_pool.get_slot(&nc)
+                                };
+                                nb[((oy + 1) * 3 + (ox + 1)) as usize] =
+                                    s.map(|v| v as i32).unwrap_or(-1);
+                            }
                         }
+                        let u = WetEdgeUniforms {
+                            n0: [nb[0], nb[1], nb[2], nb[3]],
+                            n1: [nb[4], nb[5], nb[6], nb[7]],
+                            n2: [nb[8], radius_px, 0, 0],
+                            params: [
+                                self.active_brush.wet_edge.clamp(0.0, 1.0),
+                                radius_px as f32,
+                                self.active_brush.wet_edge_alpha_power.clamp(0.0, 4.0),
+                                self.active_brush.wet_edge_value_power.clamp(0.0, 4.0),
+                            ],
+                        };
+                        let off = batch_base + k * elem_sz;
+                        ubytes[off..off + elem_sz].copy_from_slice(bytemuck::bytes_of(&u));
                     }
-                    let u = WetEdgeUniforms {
-                        n0: [nb[0], nb[1], nb[2], nb[3]],
-                        n1: [nb[4], nb[5], nb[6], nb[7]],
-                        n2: [nb[8], radius_px, 0, 0],
-                        params: [
-                            self.active_brush.wet_edge.clamp(0.0, 1.0),
-                            radius_px as f32,
-                            self.active_brush.wet_edge_alpha_power.clamp(0.0, 4.0),
-                            self.active_brush.wet_edge_value_power.clamp(0.0, 4.0),
-                        ],
-                    };
-                    let off = i * UNIFORM_STRIDE as usize;
-                    let src = bytemuck::bytes_of(&u);
-                    ubytes[off..off + src.len()].copy_from_slice(src);
+                    for k in chunk.len()..BATCH_TILES_WET {
+                        let off = batch_base + k * elem_sz;
+                        ubytes[off..off + elem_sz].copy_from_slice(inactive_bytes);
+                    }
                 }
                 queue.write_buffer(&self.wet_uniform_buf, 0, &ubytes);
+                self.uniform_bytes_scratch = ubytes;
 
-                let src_pool_view = if need_mid {
-                    &self.mid_pool.array_view
+                let (src_pool_view, src_pool_gen) = if need_mid {
+                    (&self.mid_pool.array_view, self.mid_pool.gen)
                 } else {
-                    &self.primary_pool.array_view
+                    (&self.primary_pool.array_view, self.primary_pool.gen)
                 };
 
-                // Bind group for Pass 1 (horiz -> wet_padded_view)
-                let wet_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ink-brush-wet-h-bg"),
-                    layout: &self.wet_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.wet_uniform_buf,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(
-                                    std::mem::size_of::<WetEdgeUniforms>() as u64,
-                                ),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(src_pool_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.wet_dummy_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.wet_padded_view),
-                        },
-                    ],
-                });
+                let h_key = (self.wet_uniform_gen, need_mid, src_pool_gen, self.wet_padded_gen);
+                if !matches!(&self.cached_wet_h_bg, Some((k, _)) if *k == h_key) {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ink-brush-wet-h-bg"),
+                        layout: &self.wet_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.wet_uniform_buf,
+                                    offset: 0,
+                                    size: wgpu::BufferSize::new(WET_BATCH_BYTES),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(src_pool_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.wet_dummy_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&self.wet_padded_view),
+                            },
+                        ],
+                    });
+                    self.cached_wet_h_bg = Some((h_key, bg));
+                }
 
-                // Bind group for Pass 2 (vert reading wet_padded_view -> post_scratch_view)
-                let wet_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ink-brush-wet-v-bg"),
-                    layout: &self.wet_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.wet_uniform_buf,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(
-                                    std::mem::size_of::<WetEdgeUniforms>() as u64,
+                let v_key = (
+                    self.wet_uniform_gen,
+                    need_mid,
+                    src_pool_gen,
+                    self.wet_padded_gen,
+                    self.post_scratch_gen,
+                );
+                if !matches!(&self.cached_wet_v_bg, Some((k, _)) if *k == v_key) {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ink-brush-wet-v-bg"),
+                        layout: &self.wet_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.wet_uniform_buf,
+                                    offset: 0,
+                                    size: wgpu::BufferSize::new(WET_BATCH_BYTES),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(src_pool_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.wet_padded_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.post_scratch_view,
                                 ),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(src_pool_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.wet_padded_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
-                        },
-                    ],
-                });
+                            },
+                        ],
+                    });
+                    self.cached_wet_v_bg = Some((v_key, bg));
+                }
 
+                let wet_h_bg = &self.cached_wet_h_bg.as_ref().expect("cached wet_h_bg").1;
+                let wet_v_bg = &self.cached_wet_v_bg.as_ref().expect("cached wet_v_bg").1;
                 let wet_pipes = self
                     .wet_pipelines
                     .get_or_init(|| Self::compile_wet_pipelines(device, &self.wet_bgl));
-                for (i, &(_, dst_slot)) in wet_jobs.iter().enumerate() {
-                    let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
+                let horiz_wg_y = (256u32 + 2u32 * radius_px as u32).div_ceil(4);
+                for (b_idx, chunk) in wet_jobs.chunks(BATCH_TILES_WET).enumerate() {
+                    let dyn_off = (b_idx as u32) * (WET_BATCH_BYTES as u32);
+                    let cols = chunk.len() as u32;
                     {
                         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-brush-wet-horiz-pass"),
+                            label: Some("ink-brush-wet-horiz-batch"),
                             timestamp_writes: None,
                         });
                         cp.set_pipeline(&wet_pipes.horiz);
-                        cp.set_bind_group(0, &wet_h_bg, &[dyn_off]);
-                        cp.dispatch_workgroups(20, 20, 1);
+                        cp.set_bind_group(0, wet_h_bg, &[dyn_off]);
+                        cp.dispatch_workgroups(cols * 4, horiz_wg_y, 1);
                     }
                     {
                         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-brush-wet-vert-pass"),
+                            label: Some("ink-brush-wet-vert-batch"),
                             timestamp_writes: None,
                         });
                         cp.set_pipeline(&wet_pipes.vert);
-                        cp.set_bind_group(0, &wet_v_bg, &[dyn_off]);
-                        cp.dispatch_workgroups(16, 16, 1);
+                        cp.set_bind_group(0, wet_v_bg, &[dyn_off]);
+                        cp.dispatch_workgroups(cols * 64, 4, 1);
                     }
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.post_scratch_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.resolved_pool.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: dst_slot,
+                    for (k, &(_, dst_slot)) in chunk.iter().enumerate() {
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self.post_scratch_tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d {
+                                    x: (k * TILE_SIZE) as u32,
+                                    y: 0,
+                                    z: 0,
+                                },
+                                aspect: wgpu::TextureAspect::All,
                             },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: TILE_SIZE as u32,
-                            height: TILE_SIZE as u32,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self.resolved_pool.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d {
+                                    x: 0,
+                                    y: 0,
+                                    z: dst_slot,
+                                },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: TILE_SIZE as u32,
+                                height: TILE_SIZE as u32,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -3846,36 +4160,50 @@ impl GpuBrushEngine {
             TILE_SIZE * TILE_SIZE * 4,
         );
         let buf_tile_req = jobs.len().min(max_chunk_tiles);
-        Self::ensure_uniform_buf(
+        if buf_tile_req >= 2 {
+            self.ensure_post_scratch_1024(device);
+        }
+        Self::ensure_batch_uniform_buf(
             device,
             &mut self.commit_uniform_buf,
             &mut self.commit_uniform_cap,
-            buf_tile_req,
+            buf_tile_req.div_ceil(BATCH_TILES_16),
+            COMMIT_BATCH_BYTES,
             "ink-tile-commit-uniforms",
         );
         if buf_tile_req > self.commit_buf_tile_cap {
             let new_cap = buf_tile_req.next_power_of_two().max(32);
             let bytes = (new_cap * TILE_SIZE * TILE_SIZE * 4) as u64;
-            self.commit_rgba8_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-tile-commit-rgba8-storage"),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            self.commit_rgba8_readback_bufs = [
+            let old_storage = std::mem::replace(
+                &mut self.commit_rgba8_storage_buf,
                 device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-tile-commit-rgba8-readback-0"),
+                    label: Some("ink-tile-commit-rgba8-storage"),
                     size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 }),
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-tile-commit-rgba8-readback-1"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-            ];
+            );
+            old_storage.destroy();
+            let old_rbs = std::mem::replace(
+                &mut self.commit_rgba8_readback_bufs,
+                [
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ink-tile-commit-rgba8-readback-0"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ink-tile-commit-rgba8-readback-1"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                ],
+            );
+            for b in old_rbs {
+                b.destroy();
+            }
             self.commit_buf_tile_cap = new_cap;
         }
 
@@ -3978,6 +4306,26 @@ impl GpuBrushEngine {
         let layer_key = gpu_pool.intern_layer(layer_id);
 
         for chunk in jobs.chunks(max_chunk_tiles) {
+            // Batch-preupload all missing base tiles in this chunk through the reusable 8-tile
+            // staging ring (eliminates 64 serialized single-tile submits & WDDM staging leaks!).
+            let pre_items: Vec<(GpuTileKey, &crate::tiles::TileData)> = chunk
+                .iter()
+                .filter_map(|&(coord, _)| {
+                    layer_grid.tiles.get(&coord).map(|tile| {
+                        (
+                            GpuTileKey {
+                                doc_id: doc_key,
+                                layer_id: layer_key,
+                                lod: 0,
+                                coord,
+                            },
+                            tile.as_ref(),
+                        )
+                    })
+                })
+                .collect();
+            gpu_pool.preupload_missing_tiles_batch(device, queue, &pre_items, scratch);
+
             let mut resolved_jobs: Vec<(TileCoord, i32, u32, u32, u64)> =
                 Vec::with_capacity(chunk.len());
             let mut chunk_pins: Vec<u32> = Vec::with_capacity(chunk.len() * 2);
@@ -4035,22 +4383,35 @@ impl GpuBrushEngine {
                 dirty_rect = dirty_rect.union(tile_rect);
             }
 
+            let elem_sz = std::mem::size_of::<TileCommitUniforms>();
+            let mut inactive = TileCommitUniforms::zeroed();
+            inactive.slots = [-1, -1, -2, -1];
+            let inactive_bytes = bytemuck::bytes_of(&inactive);
+
+            let num_batches = resolved_jobs.len().div_ceil(BATCH_TILES_16);
             ubytes.clear();
-            ubytes.resize(resolved_jobs.len() * UNIFORM_STRIDE as usize, 0u8);
-            for (i, &(coord, base_slot, stroke_slot, _, _)) in resolved_jobs.iter().enumerate() {
-                let sel_slot: i32 = match active_sel {
-                    Some(s) => s.tile_slot(&coord).map(|v| v as i32).unwrap_or(-1),
-                    None => -2,
-                };
-                let u = TileCommitUniforms {
-                    slots: [base_slot, stroke_slot as i32, sel_slot, i as i32],
-                    flags: [combine_code, is_eraser, u32::from(alpha_locked), mono_flag],
-                    extra: [is_bg_eraser, sel_default_u8, 0, 0],
-                    params: [brush_opacity, bg_color[0], bg_color[1], bg_color[2]],
-                };
-                let off = i * UNIFORM_STRIDE as usize;
-                let src = bytemuck::bytes_of(&u);
-                ubytes[off..off + src.len()].copy_from_slice(src);
+            ubytes.resize(num_batches * COMMIT_BATCH_BYTES as usize, 0u8);
+            for (b_idx, b_chunk) in resolved_jobs.chunks(BATCH_TILES_16).enumerate() {
+                let batch_base = b_idx * COMMIT_BATCH_BYTES as usize;
+                for (k, &(coord, base_slot, stroke_slot, _, _)) in b_chunk.iter().enumerate() {
+                    let tile_i = b_idx * BATCH_TILES_16 + k;
+                    let sel_slot: i32 = match active_sel {
+                        Some(s) => s.tile_slot(&coord).map(|v| v as i32).unwrap_or(-1),
+                        None => -2,
+                    };
+                    let u = TileCommitUniforms {
+                        slots: [base_slot, stroke_slot as i32, sel_slot, tile_i as i32],
+                        flags: [combine_code, is_eraser, u32::from(alpha_locked), mono_flag],
+                        extra: [is_bg_eraser, sel_default_u8, 0, 0],
+                        params: [brush_opacity, bg_color[0], bg_color[1], bg_color[2]],
+                    };
+                    let off = batch_base + k * elem_sz;
+                    ubytes[off..off + elem_sz].copy_from_slice(bytemuck::bytes_of(&u));
+                }
+                for k in b_chunk.len()..BATCH_TILES_16 {
+                    let off = batch_base + k * elem_sz;
+                    ubytes[off..off + elem_sz].copy_from_slice(inactive_bytes);
+                }
             }
             queue.write_buffer(&self.commit_uniform_buf, 0, &ubytes);
 
@@ -4063,9 +4424,7 @@ impl GpuBrushEngine {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.commit_uniform_buf,
                             offset: 0,
-                            size: wgpu::BufferSize::new(
-                                std::mem::size_of::<TileCommitUniforms>() as u64,
-                            ),
+                            size: wgpu::BufferSize::new(COMMIT_BATCH_BYTES),
                         }),
                     },
                     wgpu::BindGroupEntry {
@@ -4082,7 +4441,7 @@ impl GpuBrushEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.commit_scratch_16f_view),
+                        resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
@@ -4098,40 +4457,46 @@ impl GpuBrushEngine {
             let commit_pipe = self
                 .commit_pipeline
                 .get_or_init(|| Self::compile_commit_pipeline(device, &self.commit_bgl));
-            for (i, &(_, _, _, dst_slot, _)) in resolved_jobs.iter().enumerate() {
-                let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
+            for (b_idx, b_chunk) in resolved_jobs.chunks(BATCH_TILES_16).enumerate() {
+                let dyn_off = (b_idx as u32) * (COMMIT_BATCH_BYTES as u32);
+                let cols = b_chunk.len().min(4) as u32;
+                let rows = b_chunk.len().div_ceil(4) as u32;
                 {
                     let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-tile-commit-pass"),
+                        label: Some("ink-tile-commit-pass-batch"),
                         timestamp_writes: None,
                     });
                     cp.set_pipeline(commit_pipe);
                     cp.set_bind_group(0, &commit_bg, &[dyn_off]);
-                    cp.dispatch_workgroups(16, 16, 1);
+                    cp.dispatch_workgroups(cols * 16, rows * 16, 1);
                 }
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.commit_scratch_16f,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: gpu_pool.atlas_texture(),
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: dst_slot,
+                for (k, &(_, _, _, dst_slot, _)) in b_chunk.iter().enumerate() {
+                    let sx = ((k & 3) * TILE_SIZE) as u32;
+                    let sy = ((k >> 2) * TILE_SIZE) as u32;
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.post_scratch_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
                         },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                        wgpu::TexelCopyTextureInfo {
+                            texture: gpu_pool.atlas_texture(),
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: dst_slot,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
             }
 
             let rb_idx = self.commit_rb_idx;
@@ -4234,6 +4599,49 @@ impl GpuBrushEngine {
         Ok(out)
     }
 
+    /// Releases oversized idle NaturalPaint pools when switching to a Stamp/Ribbon brush so peak
+    /// VRAM never stacks both `SparseStrokePool` and `NaturalPaintTilePools` simultaneously.
+    pub fn release_inactive_natural_paint_pools(&mut self, device: &wgpu::Device) -> bool {
+        if self.natural_paint.is_active() {
+            return false;
+        }
+        let mut shrunk = self.natural_paint.pools.shrink_if_oversized(device, true);
+        shrunk |= self.natural_paint.shrink_buffers_if_oversized(device, true);
+        shrunk
+    }
+
+    /// Releases oversized idle Stamp/Ribbon stroke pools when switching to a NaturalPaint/ColorMixing
+    /// brush so peak VRAM never stacks both pool sets simultaneously.
+    pub fn release_inactive_stamp_pools(&mut self, device: &wgpu::Device) -> bool {
+        if self.active {
+            return false;
+        }
+        let mut shrunk = false;
+        let mut shrunk_sparse = false;
+        if self.primary_pool.capacity > 16 {
+            shrunk_sparse |= self.primary_pool.shrink_if_oversized(device, 16);
+        }
+        if self.secondary_pool.capacity > 4 {
+            shrunk_sparse |= self.secondary_pool.shrink_if_oversized(device, 4);
+        }
+        if shrunk_sparse {
+            self.cached_dab_compute_bgs = [None, None];
+            self.cached_post_bg = None;
+            self.cached_wet_h_bg = None;
+            self.cached_wet_v_bg = None;
+            shrunk = true;
+        }
+        if self.mid_pool.capacity > 4 && self.mid_pool.shrink_if_oversized(device, 4) {
+            self.cached_wet_h_bg = None;
+            self.cached_wet_v_bg = None;
+            shrunk = true;
+        }
+        if self.resolved_pool.capacity > 4 {
+            shrunk |= self.resolved_pool.shrink_if_oversized(device, 4);
+        }
+        shrunk
+    }
+
     /// Shrinks oversized idle sparse stroke pools and commit staging buffers back to baseline
     /// capacities so large strokes never permanently leak multi-hundred-MB VRAM allocations.
     ///
@@ -4256,10 +4664,17 @@ impl GpuBrushEngine {
         }
         if shrunk_sparse {
             self.cached_dab_compute_bgs = [None, None];
+            self.cached_post_bg = None;
+            self.cached_wet_h_bg = None;
+            self.cached_wet_v_bg = None;
             shrunk = true;
         }
         if self.mid_pool.capacity > aux_thresh {
-            shrunk |= self.mid_pool.shrink_if_oversized(device, aux_target);
+            if self.mid_pool.shrink_if_oversized(device, aux_target) {
+                self.cached_wet_h_bg = None;
+                self.cached_wet_v_bg = None;
+                shrunk = true;
+            }
         }
         if self.resolved_pool.capacity > aux_thresh {
             shrunk |= self.resolved_pool.shrink_if_oversized(device, aux_target);
@@ -4269,26 +4684,36 @@ impl GpuBrushEngine {
         if self.commit_buf_tile_cap > commit_thresh {
             let base_cap = if force_baseline { 16usize } else { 32usize };
             let bytes = (base_cap * TILE_SIZE * TILE_SIZE * 4) as u64;
-            self.commit_rgba8_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-tile-commit-rgba8-storage"),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            self.commit_rgba8_readback_bufs = [
+            let old_storage = std::mem::replace(
+                &mut self.commit_rgba8_storage_buf,
                 device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-tile-commit-rgba8-readback-0"),
+                    label: Some("ink-tile-commit-rgba8-storage"),
                     size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 }),
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-tile-commit-rgba8-readback-1"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-            ];
+            );
+            old_storage.destroy();
+            let old_rbs = std::mem::replace(
+                &mut self.commit_rgba8_readback_bufs,
+                [
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ink-tile-commit-rgba8-readback-0"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ink-tile-commit-rgba8-readback-1"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                ],
+            );
+            for b in old_rbs {
+                b.destroy();
+            }
             self.commit_buf_tile_cap = base_cap;
             shrunk = true;
         }
@@ -4297,17 +4722,121 @@ impl GpuBrushEngine {
         let dab_baseline = 4096usize;
         let dab_thresh = if force_baseline { dab_baseline } else { 64 * 1024 };
         if self.dab_instance_cap > dab_thresh {
-            self.dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-brush-dab-instances"),
-                size: (dab_baseline * std::mem::size_of::<GpuBrushDab>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX
-                    | wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let old_dab_buf = std::mem::replace(
+                &mut self.dab_instance_buf,
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-brush-dab-instances"),
+                    size: (dab_baseline * std::mem::size_of::<GpuBrushDab>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
+            old_dab_buf.destroy();
             self.dab_instance_cap = dab_baseline;
             self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
             shrunk = true;
+        }
+        if force_baseline {
+            if self.post_scratch_is_1024 {
+                let new_tex = Self::alloc_post_scratch(device, false);
+                let new_view = new_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let old_tex = std::mem::replace(&mut self.post_scratch_tex, new_tex);
+                old_tex.destroy();
+                self.post_scratch_view = new_view;
+                self.post_scratch_is_1024 = false;
+                self.post_scratch_gen = self.post_scratch_gen.saturating_add(1);
+                self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
+                self.cached_dab_compute_bgs = [None, None];
+                self.cached_post_bg = None;
+                self.cached_wet_v_bg = None;
+                shrunk = true;
+            }
+            if self.wet_padded_allocated {
+                let new_tex = Self::alloc_wet_padded(device, false);
+                let new_view = new_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let old_tex = std::mem::replace(&mut self.wet_padded_tex, new_tex);
+                old_tex.destroy();
+                self.wet_padded_view = new_view;
+                self.wet_padded_allocated = false;
+                self.wet_padded_gen = self.wet_padded_gen.saturating_add(1);
+                self.cached_wet_h_bg = None;
+                self.cached_wet_v_bg = None;
+                shrunk = true;
+            }
+            if self.dab_uniform_cap > 64 {
+                let old = std::mem::replace(
+                    &mut self.dab_uniform_buf,
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ink-brush-dab-uniforms"),
+                        size: 64 * UNIFORM_STRIDE,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                );
+                old.destroy();
+                self.dab_uniform_cap = 64;
+                self.dab_uniform_buf_gen = self.dab_uniform_buf_gen.saturating_add(1);
+                self.cached_dab_bgs = [None, None];
+                shrunk = true;
+            }
+            let shrink_batch_ubuf =
+                |buf: &mut wgpu::Buffer, cap: &mut usize, batch_bytes: u64, label: &str| -> bool {
+                    if *cap > 16 {
+                        let old = std::mem::replace(
+                            buf,
+                            device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some(label),
+                                size: 16 * batch_bytes,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            }),
+                        );
+                        old.destroy();
+                        *cap = 16;
+                        true
+                    } else {
+                        false
+                    }
+                };
+            if shrink_batch_ubuf(
+                &mut self.dab_compute_uniform_buf,
+                &mut self.dab_compute_uniform_cap,
+                DAB_COMPUTE_BATCH_BYTES,
+                "ink-brush-dab-compute-uniforms",
+            ) {
+                self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
+                self.cached_dab_compute_bgs = [None, None];
+                shrunk = true;
+            }
+            if shrink_batch_ubuf(
+                &mut self.post_uniform_buf,
+                &mut self.post_uniform_cap,
+                POST_BATCH_BYTES,
+                "ink-brush-post-uniforms",
+            ) {
+                self.post_uniform_gen = self.post_uniform_gen.saturating_add(1);
+                self.cached_post_bg = None;
+                shrunk = true;
+            }
+            if shrink_batch_ubuf(
+                &mut self.wet_uniform_buf,
+                &mut self.wet_uniform_cap,
+                WET_BATCH_BYTES,
+                "ink-brush-wet-uniforms",
+            ) {
+                self.wet_uniform_gen = self.wet_uniform_gen.saturating_add(1);
+                self.cached_wet_h_bg = None;
+                self.cached_wet_v_bg = None;
+                shrunk = true;
+            }
+            shrunk |= shrink_batch_ubuf(
+                &mut self.commit_uniform_buf,
+                &mut self.commit_uniform_cap,
+                COMMIT_BATCH_BYTES,
+                "ink-tile-commit-uniforms",
+            );
         }
         const SCRATCH_KEEP: usize = 16 * 1024;
         if self.bin_pairs_scratch.capacity() > SCRATCH_KEEP * 4 {
@@ -4321,6 +4850,9 @@ impl GpuBrushEngine {
             // (cmix_base, cmix_display, cmix_cov, ground_tex, resized color/height pools) are
             // not retained via BindGroup Arcs until the next NaturalPaint stroke!
             self.natural_paint.clear_cached_bind_groups();
+            shrunk = true;
+        }
+        if self.natural_paint.shrink_buffers_if_oversized(device, force_baseline) {
             shrunk = true;
         }
         shrunk

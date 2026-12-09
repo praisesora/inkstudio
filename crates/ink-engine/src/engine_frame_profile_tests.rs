@@ -344,3 +344,407 @@ fn engine_frame_profile_live_strokes() {
     }
     handle.set_gpu_sync_profiling(false);
 }
+
+#[cfg(target_os = "windows")]
+fn process_memory_mb() -> (f64, f64) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut pmc = ProcessMemoryCountersEx::default();
+    pmc.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut ProcessMemoryCountersEx,
+            pmc.cb,
+        )
+    };
+    if ok != 0 {
+        (
+            pmc.working_set_size as f64 / 1048576.0,
+            pmc.private_usage as f64 / 1048576.0,
+        )
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn process_memory_mb() -> (f64, f64) {
+    (0.0, 0.0)
+}
+
+fn build_large_document(doc_w: u32, doc_h: u32, layers: usize) -> Document {
+    let mut doc = Document::new_blank(
+        "stress-doc",
+        "stress-doc",
+        CanvasDimensions {
+            width: doc_w,
+            height: doc_h,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "white",
+        60.0,
+        50,
+    );
+    // Paint non-solid textured tiles across each layer (5120x5120 region per layer on 8192x8192)
+    // to defeat solid-tile dedup and replicate a real multi-layer high-res artwork.
+    let paint_w = (doc_w * 5 / 8).clamp(1024, doc_w);
+    let paint_h = (doc_h * 5 / 8).clamp(1024, doc_h);
+    // Build a single 256x256 tile template and stamp variations directly into tiles for fast setup.
+    let tiles_x = paint_w.div_ceil(256) as i32;
+    let tiles_y = paint_h.div_ceil(256) as i32;
+    let mut base_tile = vec![0u8; 256 * 256 * 4];
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let o = ((y * 256 + x) * 4) as usize;
+            let n = (x.wrapping_mul(2_654_435_761).wrapping_add(y.wrapping_mul(40_503)) >> 14) as u8;
+            base_tile[o] = (x as u8) ^ n;
+            base_tile[o + 1] = (y as u8).wrapping_add(n >> 1);
+            base_tile[o + 2] = ((x ^ y) as u8).wrapping_add(n >> 2);
+            base_tile[o + 3] = 160 + (n >> 2);
+        }
+    }
+    for i in 0..layers {
+        let mut meta = LayerNodeMeta::new_raster(format!("big-layer-{i}"), format!("Layer {i}"));
+        meta.blend_mode = match i % 4 {
+            1 => BlendMode::Multiply,
+            2 => BlendMode::Screen,
+            3 => BlendMode::Overlay,
+            _ => BlendMode::Normal,
+        };
+        meta.opacity = 0.9;
+        let meta = doc.add_layer(meta, None, true, false);
+        let layer = doc.layer_mut(&meta.id).expect("stress layer");
+        let ox = ((i as i32) * 2) % ((doc_w / 256) as i32 - tiles_x).max(1);
+        let oy = ((i as i32) * 2) % ((doc_h / 256) as i32 - tiles_y).max(1);
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let mut buf = base_tile.clone();
+                let seed = ((i as u8).wrapping_mul(41))
+                    .wrapping_add((tx as u8).wrapping_mul(13))
+                    .wrapping_add((ty as u8).wrapping_mul(29));
+                // Tweak first pixel & periodic bytes so LZ4 sees realistic per-tile entropy
+                buf[0] ^= seed;
+                buf[1024] ^= seed.wrapping_mul(3);
+                buf[8192] ^= seed.wrapping_mul(7);
+                layer.grid.set_tile(
+                    crate::tiles::TileCoord::new(ox + tx, oy + ty),
+                    std::sync::Arc::new(crate::tiles::TileData::from_raw(
+                        crate::tiles::TileFormat::Color32Bit,
+                        crate::tiles::TileKind::Raster,
+                        buf,
+                    )),
+                );
+            }
+        }
+    }
+    doc
+}
+
+fn log_memory(tag: &str, handle: &EngineHandle) {
+    let (ws_mb, priv_mb) = process_memory_mb();
+    let d = handle.diagnostics();
+    let m = handle.documents().read().memory_stats();
+    println!(
+        "[stress-mem] {tag:<36} OS_WS={ws_mb:>7.1} MB  OS_PRIV={priv_mb:>7.1} MB | \
+         GPU_VRAM={:>6.1}/{:>5.0} MB (tiles {}/{}) | \
+         CPU_TILES raw={:>6.1} MB ({}) lz4={:>5.1} MB ({}) disk={} tiles",
+        d.gpu_vram_used_bytes as f64 / 1048576.0,
+        d.gpu_vram_budget_bytes as f64 / 1048576.0,
+        d.gpu_tiles_resident,
+        d.gpu_tiles_capacity,
+        m.ram_raw_bytes as f64 / 1048576.0,
+        m.raw_tile_count,
+        m.ram_lz4_bytes as f64 / 1048576.0,
+        m.lz4_tile_count,
+        m.disk_paged_tiles,
+    );
+}
+
+fn play_stroke_fast(
+    handle: &EngineHandle,
+    producers: &mut InputProducers,
+    samples: usize,
+    pass_idx: usize,
+) -> bool {
+    let start = Instant::now();
+    let t0 = clock::now_ms();
+    let (vw, vh) = (view_w() as f32, view_h() as f32);
+    let y_shift = ((pass_idx % 5) as f32 - 2.0) * 0.08 * vh;
+    let pos = |i: usize| {
+        let t = i as f32 / (samples - 1).max(1) as f32;
+        let x = vw * (0.10 + t * 0.80);
+        let y = (vh * 0.5 + y_shift + (t * std::f32::consts::TAU * 1.25).sin() * vh * 0.25)
+            .clamp(vh * 0.08, vh * 0.92);
+        let p = 0.45 + 0.50 * (t * 11.0).sin().abs();
+        (x, y, p)
+    };
+    let (x0, y0, p0) = pos(0);
+    producers.wintab.push_batch(&[sample(t0, x0, y0, p0, 1)]);
+    let mut i = 1;
+    while i < samples {
+        let due = Duration::from_micros((i as u64) * 4167);
+        while start.elapsed() < due {
+            std::hint::spin_loop();
+        }
+        let mut batch = Vec::with_capacity(2);
+        for k in i..(i + 2).min(samples) {
+            let (x, y, p) = pos(k);
+            batch.push(sample(t0 + k as f64 * 4.167, x, y, p, 2));
+        }
+        producers.wintab.push_batch(&batch);
+        i += 2;
+    }
+    let (x, y, _) = pos(samples - 1);
+    producers
+        .wintab
+        .push_batch(&[sample(t0 + samples as f64 * 4.167, x, y, 0.0, 3)]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        for ev in handle.events().try_iter() {
+            if matches!(ev, EngineEvent::StrokeCommitted { .. }) {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// Large-canvas (default 8192x8192, 6 painted layers) & huge-brush (1000-1500px)
+/// performance + Windows process RAM / VRAM profiler (`#[ignore]`).
+#[test]
+#[ignore]
+fn engine_large_canvas_brush_and_memory_profile() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let doc_w = env_u32("INK_STRESS_DOC", 8192);
+    let doc_h = doc_w;
+    let layers = env_u32("INK_STRESS_LAYERS", 6) as usize;
+    let vram_mb = u64::from(env_u32("INK_STRESS_VRAM_MB", 512));
+    let idle_secs = u64::from(env_u32("INK_STRESS_IDLE_SECS", 23));
+
+    let (ws0, priv0) = process_memory_mb();
+    println!(
+        "[stress-mem] pre-spawn                            OS_WS={ws0:>7.1} MB  OS_PRIV={priv0:>7.1} MB"
+    );
+
+    let mut mem_budget = crate::memory::MemoryBudgetConfig::default();
+    mem_budget.vram_budget_bytes = vram_mb * 1024 * 1024;
+    // Simulate a 16 GB machine with default 50% RAM slider (~8 GB)
+    mem_budget.ram_budget_bytes = 8 * 1024 * 1024 * 1024;
+
+    let Ok((handle, mut producers)) = EngineHandle::spawn(
+        SurfaceTarget::Headless {
+            width: view_w(),
+            height: view_h(),
+        },
+        EngineConfig {
+            doc_width: doc_w,
+            doc_height: doc_h,
+            memory_budget: mem_budget,
+            prewarm_headless: true,
+            ..Default::default()
+        },
+    ) else {
+        eprintln!("Skipping stress profile (no DX12 adapter)");
+        return;
+    };
+
+    println!(
+        "[stress-prof] adapter={} doc={doc_w}x{doc_h} layers={layers} viewport={}x{} vram_budget={} MB",
+        handle.diagnostics().adapter_name,
+        view_w(),
+        view_h(),
+        vram_mb,
+    );
+    log_memory("after EngineHandle::spawn", &handle);
+
+    {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        mgr.insert_and_activate(build_large_document(doc_w, doc_h, layers));
+    }
+    let fit_zoom = (view_w() as f32 / doc_w as f32)
+        .min(view_h() as f32 / doc_h as f32)
+        * 0.92;
+    handle.send_command(EngineCommand::SetVisible(true));
+    handle.send_command(EngineCommand::SetViewport(ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: view_w(),
+        height_px: view_h(),
+        dpr: 1.0,
+    }));
+    handle.send_command(EngineCommand::SetCamera(CameraState {
+        pan_x: view_w() as f32 * 0.5,
+        pan_y: view_h() as f32 * 0.5,
+        zoom: fit_zoom,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    }));
+    handle.send_command(EngineCommand::SyncActiveDocument);
+    std::thread::sleep(Duration::from_millis(2500));
+    for _ in handle.events().try_iter() {}
+    log_memory("after 8K 6-layer load + render", &handle);
+
+    let base = NativeBrushConfig {
+        fg_color: [0.12, 0.24, 0.55],
+        bg_color: [0.85, 0.32, 0.18],
+        stabilization: 0.0,
+        smoothing: false,
+        post_correction: 0,
+        ..Default::default()
+    };
+
+    let brushes: Vec<(&str, NativeBrushConfig)> = vec![
+        (
+            "stamp hw 1500px sp=0.06",
+            NativeBrushConfig {
+                size: 1500.0,
+                hardness: 0.1,
+                flow: 0.2,
+                spacing: 0.06,
+                ..base.clone()
+            },
+        ),
+        (
+            "stamp compute-op 1500px sp=0.06",
+            NativeBrushConfig {
+                size: 1500.0,
+                hardness: 0.3,
+                flow: 0.35,
+                spacing: 0.06,
+                opacity_sensor: Some(CspSensorConfig {
+                    use_pressure: true,
+                    pressure_min: 0.15,
+                    ..Default::default()
+                }),
+                ..base.clone()
+            },
+        ),
+        (
+            "stamp wet+dual 1200px sp=0.08",
+            NativeBrushConfig {
+                size: 1200.0,
+                hardness: 0.4,
+                flow: 0.4,
+                spacing: 0.08,
+                wet_edge: 0.65,
+                dual_brush: true,
+                dual_brush_config: Some(crate::brush::CspDualBrushConfig {
+                    enabled: true,
+                    size: 600.0,
+                    spacing: 0.12,
+                    ..Default::default()
+                }),
+                ..base.clone()
+            },
+        ),
+        (
+            "color-mixing 1000px sp=0.08",
+            NativeBrushConfig {
+                size: 1000.0,
+                hardness: 0.35,
+                flow: 0.7,
+                spacing: 0.08,
+                color_mixing: true,
+                perceptual_mixing: true,
+                amount_of_paint: 0.75,
+                density_of_paint: 0.8,
+                color_stretch: 0.45,
+                ..base.clone()
+            },
+        ),
+        (
+            "natural-paint bristle 1000px",
+            NativeBrushConfig {
+                size: 1000.0,
+                hardness: 0.6,
+                flow: 0.8,
+                spacing: 0.08,
+                render_mode: crate::brush::BrushRenderMode::BristleRibbon,
+                color_mixing: true,
+                perceptual_mixing: true,
+                bristle: Some(crate::brush::BristleSettings {
+                    count: 48,
+                    ..Default::default()
+                }),
+                natural_paint: Some(crate::brush::NaturalPaintSettings {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                impasto: Some(crate::brush::ImpastoSettings {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                ..base.clone()
+            },
+        ),
+        (
+            "ribbon 1000px",
+            NativeBrushConfig {
+                size: 1000.0,
+                hardness: 0.7,
+                flow: 0.8,
+                spacing: 0.08,
+                is_ribbon: true,
+                ..base.clone()
+            },
+        ),
+    ];
+
+    let samples = env_u32("INK_STRESS_SAMPLES", 240).max(16) as usize;
+    let measure_warm = std::env::var_os("INK_STRESS_WARM").is_some();
+    for (idx, (name, brush)) in brushes.iter().enumerate() {
+        handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(brush.clone())));
+        std::thread::sleep(Duration::from_millis(40));
+        handle.reset_perf_stages();
+        let ok = play_stroke_fast(&handle, &mut producers, samples, idx);
+        std::thread::sleep(Duration::from_millis(80));
+        let stages = handle.perf_stages();
+        let label = format!("{name}{}", if ok { "" } else { " [TIMEOUT]" });
+        report(&label, &stages, handle.diagnostics().input_to_present_ms);
+        if measure_warm {
+            handle.reset_perf_stages();
+            let ok2 = play_stroke_fast(&handle, &mut producers, samples, idx + 1);
+            std::thread::sleep(Duration::from_millis(80));
+            let stages2 = handle.perf_stages();
+            let label2 = format!("{name} (warm){}", if ok2 { "" } else { " [TIMEOUT]" });
+            report(&label2, &stages2, handle.diagnostics().input_to_present_ms);
+        }
+        log_memory(&format!("post-stroke: {name}"), &handle);
+    }
+
+    if idle_secs > 0 {
+        let step1 = idle_secs.min(5);
+        std::thread::sleep(Duration::from_secs(step1));
+        log_memory(&format!("idle +{step1}s"), &handle);
+        if idle_secs > step1 {
+            std::thread::sleep(Duration::from_secs(idle_secs - step1));
+            log_memory(&format!("idle +{idle_secs}s (post-trim)"), &handle);
+        }
+    }
+}

@@ -792,8 +792,11 @@ impl BristleRibbonSimulator {
             (avg_w * 0.95).max(18.0)
         };
 
-        // Match pre-Rust adaptive substepping: denser in the staggered entry zone so bristles fade in smoothly!
-        let width_step = (avg_w * (config.spacing * 2.8).max(0.14)).clamp(4.0, 26.0);
+        // Match pre-Rust adaptive substepping: denser in the staggered entry zone so bristles fade in smoothly,
+        // while scaling the upper clamp proportionally on very large brushes (>= 250px) so 1000-2000px
+        // bristle brushes don't emit 4x-6x redundant overlapping capsules per segment.
+        let max_w_step = (avg_w * 0.12).clamp(26.0, 110.0);
+        let width_step = (avg_w * (config.spacing * 2.8).max(0.14)).clamp(4.0, max_w_step);
         let mut target_step = if self.stroke_distance < init_entry_zone * 1.4 {
             width_step.min((init_entry_zone * 0.18).max(3.5))
         } else {

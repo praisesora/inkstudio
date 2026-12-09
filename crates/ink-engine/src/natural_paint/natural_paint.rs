@@ -215,10 +215,20 @@ struct ColorMixTileUniforms {
     blur_nb: [u32; 4],
 }
 
+const NP_BATCH_TILES: usize = 16;
+const NP_BATCH_HEADER_BYTES: usize = 256;
+const RASTER_BATCH_BYTES: u64 =
+    (NP_BATCH_HEADER_BYTES + NP_BATCH_TILES * std::mem::size_of::<RasterTileUniforms>()) as u64;
+const CMIX_STAMP_BATCH_BYTES: u64 =
+    (NP_BATCH_HEADER_BYTES + NP_BATCH_TILES * std::mem::size_of::<ColorMixTileUniforms>()) as u64;
+const MAX_NP_PASSES_PER_ENCODER: usize = 24;
+
 const _: () = assert!(std::mem::size_of::<RasterTileUniforms>() <= NP_UNIFORM_STRIDE as usize);
 const _: () = assert!(std::mem::size_of::<ColorMixTileUniforms>() <= NP_UNIFORM_STRIDE as usize);
 const _: () = assert!(std::mem::size_of::<ColorMixPickupUniforms>() <= NP_UNIFORM_STRIDE as usize);
 const _: () = assert!(std::mem::size_of::<CmixResolveUniforms>() <= NP_UNIFORM_STRIDE as usize);
+const _: () = assert!(RASTER_BATCH_BYTES % 256 == 0);
+const _: () = assert!(CMIX_STAMP_BATCH_BYTES % 256 == 0);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -628,7 +638,14 @@ struct RasterTileUniforms {{
     blur_nb: vec4<u32>,
 }};
 
-@group(0) @binding(0) var<uniform> u: RasterTileUniforms;
+struct RasterTileBatch {{
+    // batch_info = [cell_wg_x, cell_wg_y, cols, job_count]
+    batch_info: vec4<u32>,
+    _pad: array<vec4<u32>, 15>,
+    jobs: array<RasterTileUniforms, 16>,
+}};
+
+@group(0) @binding(0) var<uniform> batch: RasterTileBatch;
 @group(0) @binding(1) var color_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var height_pool: texture_2d_array<f32>;
 @group(0) @binding(3) var surface_tex: texture_2d<f32>;
@@ -646,6 +663,7 @@ struct RasterTileUniforms {{
 // High-DPI 2x oversampled bilinear + 2-tap rotated-grid anti-aliased surface heightfield lookup
 // matching `evaluateMappedSurfaceHeight` in `NaturalPaintRenderer.ts`!
 fn sample_surface_height(
+    u: RasterTileUniforms,
     doc_px: vec2<f32>,
     arc_u: f32,
     across_v: f32,
@@ -824,19 +842,50 @@ fn np_load_color_nb(nb: vec4<u32>, center_slot: i32, px: i32, py: i32) -> vec4<f
     return textureLoad(color_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), s, 0);
 }}
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let lx = u.rect.x + gid.x;
-    let ly = u.rect.y + gid.y;
-    if (lx >= u.rect.z || ly >= u.rect.w) {{
+var<workgroup> np_wg_mask: array<atomic<u32>, 8>;
+var<workgroup> np_wg_bin_count: u32;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_raster_natural_paint(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let cell_wg_x = max(1u, batch.batch_info.x);
+    let cell_wg_y = max(1u, batch.batch_info.y);
+    let tile_col = wid.x / cell_wg_x;
+    let tile_row = wid.y / cell_wg_y;
+    let tile_idx = tile_row * 4u + tile_col;
+    if (tile_col >= 4u || tile_row >= 4u || tile_idx >= batch.batch_info.w) {{
         return;
     }}
-    let lp = vec2<i32>(i32(lx), i32(ly));
+    let u = batch.jobs[tile_idx];
+    let local_wg_x = wid.x - tile_col * cell_wg_x;
+    let local_wg_y = wid.y - tile_row * cell_wg_y;
+    let lx = u.rect.x + local_wg_x * 16u + lid.x;
+    let ly = u.rect.y + local_wg_y * 16u + lid.y;
+    let in_rect = (lx < u.rect.z && ly < u.rect.w);
+    let lp = vec2<i32>(i32(min(lx, 255u)), i32(min(ly, 255u)));
+    let dst_p = vec2<i32>(i32(tile_col * 256u + min(lx, 255u)), i32(tile_row * 256u + min(ly, 255u)));
     let slot = i32(u.tile_info.z + 0.5);
-    var cur_col = textureLoad(color_pool, lp, slot, 0);
-    var cur_h = max(textureLoad(height_pool, lp, slot, 0).r, 0.0);
     let track_cov = (u.bin_info.z != 0u);
-    let meta_in = select(vec4<f32>(0.0), textureLoad(cov_pool, lp, slot, 0), track_cov);
+    var cur_col = vec4<f32>(0.0);
+    var cur_h = 0.0;
+    var meta_in = vec4<f32>(0.0);
+    var sel_a = 1.0;
+    if (in_rect) {{
+        cur_col = textureLoad(color_pool, lp, slot, 0);
+        cur_h = max(textureLoad(height_pool, lp, slot, 0).r, 0.0);
+        if (track_cov) {{
+            meta_in = textureLoad(cov_pool, lp, slot, 0);
+        }}
+        let sel_slot = i32(round(u.sel_info.x));
+        if (sel_slot >= 0) {{
+            sel_a = textureLoad(sel_mask_atlas, lp, sel_slot, 0).r;
+        }} else if (sel_slot == -1) {{
+            sel_a = u.sel_info.y;
+        }}
+    }}
     // Per-pixel stroke state (cleared when a tile is first touched by a stroke):
     //   r: accumulated stroke coverage, g: last arc position, b: last bristle,
     //   a: relief height at the start of the current pass (order-independent re-sculpting)
@@ -846,24 +895,27 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var pass_base_h = meta_in.a;
 
     let bin_start = u.bin_info.x;
-    let bin_count = u.bin_info.y;
-    var sel_a = 1.0;
-    let sel_slot = i32(round(u.sel_info.x));
-    if (sel_slot >= 0) {{
-        sel_a = textureLoad(sel_mask_atlas, lp, sel_slot, 0).r;
-    }} else if (sel_slot == -1) {{
-        sel_a = u.sel_info.y;
+    if (lidx == 0u) {{
+        np_wg_bin_count = u.bin_info.y;
     }}
-    if (bin_count == 0u || sel_a <= 0.001) {{
-        textureStore(dst_color, lp, cur_col);
-        textureStore(dst_height, lp, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
-        if (track_cov) {{
-            textureStore(dst_cov, lp, meta_in);
+    let bin_count = workgroupUniformLoad(&np_wg_bin_count);
+    if (bin_count == 0u) {{
+        if (in_rect) {{
+            textureStore(dst_color, dst_p, cur_col);
+            textureStore(dst_height, dst_p, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
+            if (track_cov) {{
+                textureStore(dst_cov, dst_p, meta_in);
+            }}
         }}
         return;
     }}
 
     let doc_pos = vec2<f32>(u.tile_info.x + f32(lx) + 0.5, u.tile_info.y + f32(ly) + 0.5);
+    let wg_min = u.tile_info.xy + vec2<f32>(
+        f32(u.rect.x + local_wg_x * 16u),
+        f32(u.rect.y + local_wg_y * 16u),
+    );
+    let wg_max = wg_min + vec2<f32>(16.0);
     let dry_brush = clamp(u.surface0.x, 0.0, 1.0);
     let granulation = clamp(u.surface0.y, 0.0, 1.0);
     let pen_curve = clamp(u.surface0.z, 0.25, 3.0);
@@ -898,14 +950,47 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var gran_h = 0.5;
     var did_paint_hit = false;
     var max_blur_f = 0.0;
+    let can_paint = in_rect && (sel_a > 0.001);
 
-    for (var bi: u32 = 0u; bi < bin_count; bi = bi + 1u) {{
-        let cap = capsules[binned_indices[bin_start + bi]];
-        let a0 = cap.rgba0.a;
-        let a1 = cap.rgba1.a;
-        if (a0 <= 0.002 && a1 <= 0.002) {{
-            continue;
+    // Cooperative 16×16 workgroup capsule AABB culling in SLM: tests 256 capsules in parallel once
+    // per 16×16 block so pixels only iterate the few capsules actually touching their block!
+    for (var base: u32 = 0u; base < bin_count; base = base + 256u) {{
+        if (lidx < 8u) {{
+            atomicStore(&np_wg_mask[lidx], 0u);
         }}
+        workgroupBarrier();
+
+        let local_i = base + lidx;
+        if (local_i < bin_count) {{
+            let c_test = capsules[binned_indices[bin_start + local_i]];
+            if (c_test.rgba0.a > 0.002 || c_test.rgba1.a > 0.002) {{
+                let tp0 = c_test.p0_p1.xy;
+                let tp1 = c_test.p0_p1.zw;
+                let tr = max(c_test.geom.x, c_test.geom.y) + edge_soft + 0.5;
+                if (max(tp0.x, tp1.x) + tr >= wg_min.x && min(tp0.x, tp1.x) - tr <= wg_max.x &&
+                    max(tp0.y, tp1.y) + tr >= wg_min.y && min(tp0.y, tp1.y) - tr <= wg_max.y) {{
+                    atomicOr(&np_wg_mask[lidx >> 5u], 1u << (lidx & 31u));
+                }}
+            }}
+        }}
+        workgroupBarrier();
+
+        if (can_paint) {{
+            for (var w: u32 = 0u; w < 8u; w = w + 1u) {{
+                var bits = atomicLoad(&np_wg_mask[w]);
+                loop {{
+                    if (bits == 0u) {{
+                        break;
+                    }}
+                    let b = firstTrailingBit(bits);
+                    bits = bits & (bits - 1u);
+                    let bi = base + w * 32u + b;
+                    let cap = capsules[binned_indices[bin_start + bi]];
+                    let a0 = cap.rgba0.a;
+                    let a1 = cap.rgba1.a;
+                    if (a0 <= 0.002 && a1 <= 0.002) {{
+                        continue;
+                    }}
 
         let p0 = cap.p0_p1.xy;
         let p1 = cap.p0_p1.zw;
@@ -1045,7 +1130,7 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
         if (need_surf) {{
             if (has_static_grain) {{
                 if (!has_static_h) {{
-                    static_h_canvas = sample_surface_height(doc_pos, arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                    static_h_canvas = sample_surface_height(u, doc_pos, arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
                     has_static_h = true;
                 }}
                 h_canvas = static_h_canvas;
@@ -1053,7 +1138,7 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 let seg_len = sqrt(ab2);
                 let seg_cos = select(1.0, ab.x / seg_len, seg_len > 1e-4);
                 let seg_sin = select(0.0, ab.y / seg_len, seg_len > 1e-4);
-                h_canvas = sample_surface_height(doc_pos, arc_u, cap.strand.y, half_brush_w, seg_cos, seg_sin);
+                h_canvas = sample_surface_height(u, doc_pos, arc_u, cap.strand.y, half_brush_w, seg_cos, seg_sin);
             }}
         }}
 
@@ -1078,10 +1163,10 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             // pooled pigment instead of digital speckle. Cached per pixel for static mappings.
             if (!has_gran_h) {{
                 let o = 1.6;
-                let s1 = sample_surface_height(doc_pos + vec2<f32>(o, 0.55), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
-                let s2 = sample_surface_height(doc_pos + vec2<f32>(-o, -0.55), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
-                let s3 = sample_surface_height(doc_pos + vec2<f32>(-0.55, o), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
-                let s4 = sample_surface_height(doc_pos + vec2<f32>(0.55, -o), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                let s1 = sample_surface_height(u, doc_pos + vec2<f32>(o, 0.55), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                let s2 = sample_surface_height(u, doc_pos + vec2<f32>(-o, -0.55), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                let s3 = sample_surface_height(u, doc_pos + vec2<f32>(-0.55, o), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                let s4 = sample_surface_height(u, doc_pos + vec2<f32>(0.55, -o), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
                 gran_h = h_canvas * 0.36 + (s1 + s2 + s3 + s4) * 0.16;
                 has_gran_h = has_static_grain;
             }}
@@ -1173,6 +1258,14 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }}
         }}
         last_arc_u = arc_u;
+                }}
+            }}
+        }}
+        workgroupBarrier();
+    }}
+
+    if (!in_rect) {{
+        return;
     }}
 
     if (did_paint_hit) {{
@@ -1237,12 +1330,12 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }}
     }}
 
-    textureStore(dst_color, lp, cur_col);
-    textureStore(dst_height, lp, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
+    textureStore(dst_color, dst_p, cur_col);
+    textureStore(dst_height, dst_p, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
     if (track_cov) {{
         let enc_arc = select(0.0, clamp(last_arc_u * 0.1 + 1.0, 1.0, 65000.0), last_arc_u > -9000.0);
         let enc_br = f32(clamp(last_bristle + 2, 0, 66));
-        textureStore(dst_cov, lp, vec4<f32>(stroke_a, enc_arc, enc_br, pass_base_h));
+        textureStore(dst_cov, dst_p, vec4<f32>(stroke_a, enc_arc, enc_br, pass_base_h));
     }}
 }}
 "#
@@ -1539,7 +1632,14 @@ struct ColorMixTileUniforms {{
     blur_nb: vec4<u32>,
 }};
 
-@group(0) @binding(0) var<uniform> u: ColorMixTileUniforms;
+struct ColorMixTileBatch {{
+    // batch_info = [cell_wg_x, cell_wg_y, cols, job_count]
+    batch_info: vec4<u32>,
+    _pad: array<vec4<u32>, 15>,
+    jobs: array<ColorMixTileUniforms, 16>,
+}};
+
+@group(0) @binding(0) var<uniform> batch: ColorMixTileBatch;
 @group(0) @binding(1) var color_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var tip_array: texture_2d_array<f32>;
 @group(0) @binding(3) var tip_sampler: sampler;
@@ -1551,6 +1651,10 @@ struct ColorMixTileUniforms {{
 @group(0) @binding(9) var dual_pool: texture_2d_array<f32>;
 @group(0) @binding(10) var cov_pool: texture_2d_array<f32>;
 @group(0) @binding(11) var dst_cov: texture_storage_2d<rgba16float, write>;
+
+// On-chip workgroup SLM cache of the 16x16 SpatialTipCell grid (64 threads x 4 loads = 256):
+// eliminates ~20 global storage reads per pixel inside the Catmull-Rom bicubic filter!
+var<workgroup> sh_tip: array<vec4<f32>, 256>;
 
 fn cr_weights(t: f32) -> vec4<f32> {{
     let t2 = t * t;
@@ -1566,12 +1670,11 @@ fn cr_weights(t: f32) -> vec4<f32> {{
 fn load_tip_cell_premul(ix: i32, iy: i32) -> vec4<f32> {{
     let cx = u32(clamp(ix, 0, 15));
     let cy = u32(clamp(iy, 0, 15));
-    let c = tip_cells[cy * 16u + cx].rgba;
-    let a = clamp(c.a, 0.0, 1.0);
-    return vec4<f32>(c.rgb * a, a);
+    let c = sh_tip[cy * 16u + cx];
+    return vec4<f32>(c.rgb * c.a, c.a);
 }}
 
-// Clamped premultiplied Catmull-Rom bicubic sampling over the 16x16 L1-resident SpatialTipCell grid:
+// Clamped premultiplied Catmull-Rom bicubic sampling over the SLM-cached 16x16 SpatialTipCell grid:
 // removes C0 bilinear grid-seam blockiness on large painterly flat/filbert strokes with zero ringing!
 fn sample_tip_grid_smooth(uv: vec2<f32>) -> vec4<f32> {{
     let gx = clamp(uv.x * 16.0 - 0.5, 0.0, 15.0);
@@ -1584,10 +1687,10 @@ fn sample_tip_grid_smooth(uv: vec2<f32>) -> vec4<f32> {{
     let wy = cr_weights(fy);
 
     // Local 2x2 neighborhood bounds to guarantee zero cubic overshoot/ringing
-    let n00 = tip_cells[u32(clamp(y0, 0, 15)) * 16u + u32(clamp(x0, 0, 15))].rgba;
-    let n10 = tip_cells[u32(clamp(y0, 0, 15)) * 16u + u32(clamp(x0 + 1, 0, 15))].rgba;
-    let n01 = tip_cells[u32(clamp(y0 + 1, 0, 15)) * 16u + u32(clamp(x0, 0, 15))].rgba;
-    let n11 = tip_cells[u32(clamp(y0 + 1, 0, 15)) * 16u + u32(clamp(x0 + 1, 0, 15))].rgba;
+    let n00 = sh_tip[u32(clamp(y0, 0, 15)) * 16u + u32(clamp(x0, 0, 15))];
+    let n10 = sh_tip[u32(clamp(y0, 0, 15)) * 16u + u32(clamp(x0 + 1, 0, 15))];
+    let n01 = sh_tip[u32(clamp(y0 + 1, 0, 15)) * 16u + u32(clamp(x0, 0, 15))];
+    let n11 = sh_tip[u32(clamp(y0 + 1, 0, 15)) * 16u + u32(clamp(x0 + 1, 0, 15))];
     let lo = min(min(n00, n10), min(n01, n11));
     let hi = max(max(n00, n10), max(n01, n11));
 
@@ -1658,14 +1761,34 @@ fn np_load_color_nb(nb: vec4<u32>, center_slot: i32, px: i32, py: i32) -> vec4<f
     return textureLoad(color_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), s, 0);
 }}
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_color_mix_stamp(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let lx = u.rect.x + gid.x;
-    let ly = u.rect.y + gid.y;
+@compute @workgroup_size(16, 16, 1)
+fn cs_color_mix_stamp(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let cell_wg_x = max(1u, batch.batch_info.x);
+    let cell_wg_y = max(1u, batch.batch_info.y);
+    let tile_col = wid.x / cell_wg_x;
+    let tile_row = wid.y / cell_wg_y;
+    let tile_idx = tile_row * 4u + tile_col;
+    if (tile_col >= 4u || tile_row >= 4u || tile_idx >= batch.batch_info.w) {{
+        return;
+    }}
+    let tip_c = tip_cells[lidx].rgba;
+    sh_tip[lidx] = vec4<f32>(tip_c.rgb, clamp(tip_c.a, 0.0, 1.0));
+    workgroupBarrier();
+
+    let u = batch.jobs[tile_idx];
+    let local_wg_x = wid.x - tile_col * cell_wg_x;
+    let local_wg_y = wid.y - tile_row * cell_wg_y;
+    let lx = u.rect.x + local_wg_x * 16u + lid.x;
+    let ly = u.rect.y + local_wg_y * 16u + lid.y;
     if (lx >= u.rect.z || ly >= u.rect.w) {{
         return;
     }}
     let lp = vec2<i32>(i32(lx), i32(ly));
+    let dst_p = vec2<i32>(i32(tile_col * 256u + lx), i32(tile_row * 256u + ly));
     let slot = i32(u.tile_info.z + 0.5);
     var cur_col = textureLoad(color_pool, lp, slot, 0);
     let track_cov = (u.flags2.w != 0u);
@@ -1889,9 +2012,9 @@ fn cs_color_mix_stamp(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
 
     if (track_cov) {{
-        textureStore(dst_cov, lp, vec4<f32>(cur_cov, 0.0, 0.0, 1.0));
+        textureStore(dst_cov, dst_p, vec4<f32>(cur_cov, 0.0, 0.0, 1.0));
     }}
-    textureStore(dst_color, lp, cur_col);
+    textureStore(dst_color, dst_p, cur_col);
 }}
 "#
     )
@@ -1964,30 +2087,65 @@ fn load_cov_with_neighbors(px: i32, py: i32) -> f32 {{
     return textureLoad(cov_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), slot, 0).r;
 }}
 
-@compute @workgroup_size(16, 16, 1)
-fn cs_cmix_wet_horiz(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 320u || gid.y >= 320u) {{
-        return;
-    }}
-    let px = i32(gid.x) - 32;
-    let py = i32(gid.y) - 32;
+var<workgroup> cmix_sh_w: array<f32, 31>;
+var<workgroup> cmix_sh_strip: array<f32, 512>;
+
+@compute @workgroup_size(64, 4, 1)
+fn cs_cmix_wet_horiz(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
     let r = clamp(u.n2.y, 1, 30);
     let sigma = max(0.8, f32(r) * 0.5);
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    if (lidx <= u32(r)) {{
+        cmix_sh_w[lidx] = exp(-f32(lidx * lidx) * inv_2s2);
+    }}
 
-    var sum_a = 0.0;
-    var sum_w = 0.0;
-    for (var dx = -r; dx <= r; dx += 1) {{
-        let w = exp(-f32(dx * dx) * inv_2s2);
-        sum_a += load_cov_with_neighbors(px + dx, py) * w;
-        sum_w += w;
+    let local_x0 = wid.x * 64u;
+    let py_row = wid.y * 4u + lid.y;
+    let py = i32(py_row) - r;
+    let row_valid = py_row < (256u + u32(2 * r));
+    let span = 64u + u32(2 * r);
+    let row_base = lid.y * 128u;
+    if (row_valid) {{
+        cmix_sh_strip[row_base + lid.x] = load_cov_with_neighbors(i32(local_x0) - r + i32(lid.x), py);
+        let s2 = lid.x + 64u;
+        if (s2 < span) {{
+            cmix_sh_strip[row_base + s2] = load_cov_with_neighbors(i32(local_x0) - r + i32(s2), py);
+        }}
+    }}
+    workgroupBarrier();
+
+    if (!row_valid) {{
+        return;
+    }}
+    let center = i32(lid.x) + r;
+    var sum_a = cmix_sh_strip[row_base + u32(center)] * cmix_sh_w[0u];
+    var sum_w = cmix_sh_w[0u];
+    for (var d = 1; d <= r; d += 1) {{
+        let w = cmix_sh_w[u32(d)];
+        sum_a += (cmix_sh_strip[row_base + u32(center - d)] + cmix_sh_strip[row_base + u32(center + d)]) * w;
+        sum_w += 2.0 * w;
     }}
     let blur_a = sum_a / max(1e-5, sum_w);
-    textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(blur_a, 0.0, 0.0, 1.0));
+    textureStore(out_tex, vec2<i32>(i32(local_x0 + lid.x) + 32, py + 32), vec4<f32>(blur_a, 0.0, 0.0, 1.0));
 }}
 
 @compute @workgroup_size(16, 16, 1)
-fn cs_cmix_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {{
+fn cs_cmix_resolve(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {{
+    let r = clamp(u.n2.y, 1, 30);
+    if (u.n2.w != 0 && lidx <= u32(r)) {{
+        let sigma = max(0.8, f32(r) * 0.5);
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        cmix_sh_w[lidx] = exp(-f32(lidx * lidx) * inv_2s2);
+    }}
+    workgroupBarrier();
+
     if (gid.x >= 256u || gid.y >= 256u) {{
         return;
     }}
@@ -2008,18 +2166,16 @@ fn cs_cmix_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {{
     if (u.n2.w != 0) {{
         let cov = textureLoad(cov_pool, xy, slot, 0).r;
         if (cov > 0.001) {{
-            let r = clamp(u.n2.y, 1, 30);
-            let sigma = max(0.8, f32(r) * 0.5);
-            let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
             let cx = i32(gid.x) + 32;
             let cy = i32(gid.y) + 32;
-            var sum_a = 0.0;
-            var sum_w = 0.0;
-            for (var dy = -r; dy <= r; dy += 1) {{
-                let w = exp(-f32(dy * dy) * inv_2s2);
-                let h_val = textureLoad(padded_in, vec2<i32>(cx, cy + dy), 0).r;
-                sum_a += h_val * w;
-                sum_w += w;
+            var sum_a = textureLoad(padded_in, vec2<i32>(cx, cy), 0).r * cmix_sh_w[0u];
+            var sum_w = cmix_sh_w[0u];
+            for (var d = 1; d <= r; d += 1) {{
+                let w = cmix_sh_w[u32(d)];
+                let h_lo = textureLoad(padded_in, vec2<i32>(cx, cy - d), 0).r;
+                let h_hi = textureLoad(padded_in, vec2<i32>(cx, cy + d), 0).r;
+                sum_a += (h_lo + h_hi) * w;
+                sum_w += 2.0 * w;
             }}
             let blur_cov = sum_a / max(1e-5, sum_w);
             rim = clamp((cov - blur_cov) * 2.6, 0.0, 1.0);
@@ -2390,7 +2546,7 @@ impl GpuNaturalPaintEngine {
         let raster_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-raster-bgl"),
             entries: &[
-                dyn_uniform_compute_entry(0, std::mem::size_of::<RasterTileUniforms>()),
+                dyn_uniform_compute_entry(0, RASTER_BATCH_BYTES as usize),
                 tex_array_compute_entry(1),
                 tex_array_compute_entry(2),
                 tex_2d_filterable_compute_entry(3),
@@ -2406,10 +2562,10 @@ impl GpuNaturalPaintEngine {
                 sampler_compute_entry(13),
             ],
         });
-        let raster_uniform_cap = 64usize;
+        let raster_uniform_cap = 16usize;
         let raster_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-np-raster-uniforms-dyn"),
-            size: raster_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+            size: raster_uniform_cap as u64 * RASTER_BATCH_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2471,7 +2627,7 @@ impl GpuNaturalPaintEngine {
         let cmix_stamp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-cmix-stamp-bgl"),
             entries: &[
-                dyn_uniform_compute_entry(0, std::mem::size_of::<ColorMixTileUniforms>()),
+                dyn_uniform_compute_entry(0, CMIX_STAMP_BATCH_BYTES as usize),
                 tex_array_compute_entry(1),
                 tex_array_filterable_compute_entry(2),
                 sampler_compute_entry(3),
@@ -2485,10 +2641,10 @@ impl GpuNaturalPaintEngine {
                 storage_tex_compute_entry(11, wgpu::TextureFormat::Rgba16Float),
             ],
         });
-        let cmix_stamp_uniform_cap = 128usize;
+        let cmix_stamp_uniform_cap = 32usize;
         let cmix_stamp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-np-cmix-stamp-uniforms-dyn"),
-            size: cmix_stamp_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+            size: cmix_stamp_uniform_cap as u64 * CMIX_STAMP_BATCH_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3483,12 +3639,16 @@ impl GpuNaturalPaintEngine {
         if !self.np_binned_indices_staging.is_empty() {
             if self.np_binned_indices_staging.len() > self.binned_caps_cap {
                 self.binned_caps_cap = self.np_binned_indices_staging.len().next_power_of_two().max(4096);
-                self.binned_caps_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-np-binned-caps"),
-                    size: (self.binned_caps_cap * std::mem::size_of::<u32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let old = std::mem::replace(
+                    &mut self.binned_caps_buf,
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ink-np-binned-caps"),
+                        size: (self.binned_caps_cap * std::mem::size_of::<u32>()) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                );
+                old.destroy();
                 self.binned_caps_gen = self.binned_caps_gen.saturating_add(1);
             }
             queue.write_buffer(
@@ -3499,22 +3659,65 @@ impl GpuNaturalPaintEngine {
         }
 
         let stride = NP_UNIFORM_STRIDE as usize;
+        // Pack up to 16 tiles per ComputePass (`RasterTileBatch`), expanding scratch atlases to
+        // 1024×1024 lazily when >= 2 tiles are touched!
+        let mut raster_batch_dispatches: Vec<(usize, usize, u32, u32, u32, u32)> = Vec::new();
         if !raster_uniforms.is_empty() {
-            if ensure_dyn_uniform_buf(
+            if raster_uniforms.len() >= 2 {
+                self.pools.ensure_color_scratch_1024(device);
+                self.pools.ensure_height_scratch_1024(device);
+                if track_cov {
+                    self.pools.ensure_cmix_cov_scratch_1024(device);
+                }
+            }
+            let num_batches = raster_uniforms.len().div_ceil(NP_BATCH_TILES);
+            if ensure_batch_uniform_buf(
                 device,
                 &mut self.raster_uniform_buf,
                 &mut self.raster_uniform_cap,
-                raster_uniforms.len(),
+                num_batches,
+                RASTER_BATCH_BYTES,
                 "ink-np-raster-uniforms-dyn",
             ) {
                 self.raster_uniform_gen = self.raster_uniform_gen.saturating_add(1);
             }
-            let rlen = raster_uniforms.len() * stride;
+            let batch_bytes = RASTER_BATCH_BYTES as usize;
+            let elem_sz = std::mem::size_of::<RasterTileUniforms>();
             self.np_raster_staging.clear();
-            self.np_raster_staging.resize(rlen, 0u8);
-            for (i, u) in raster_uniforms.iter().enumerate() {
-                let src = bytemuck::bytes_of(u);
-                self.np_raster_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+            self.np_raster_staging.resize(num_batches * batch_bytes, 0u8);
+            raster_batch_dispatches.reserve(num_batches);
+            for (b_idx, (u_chunk, j_chunk)) in raster_uniforms
+                .chunks(NP_BATCH_TILES)
+                .zip(raster_jobs.chunks(NP_BATCH_TILES))
+                .enumerate()
+            {
+                let mut max_rw = 1u32;
+                let mut max_rh = 1u32;
+                for &(_, rect) in j_chunk {
+                    max_rw = max_rw.max(rect[2].saturating_sub(rect[0]));
+                    max_rh = max_rh.max(rect[3].saturating_sub(rect[1]));
+                }
+                let cell_wg_x = max_rw.div_ceil(16).max(1);
+                let cell_wg_y = max_rh.div_ceil(16).max(1);
+                let cols = j_chunk.len().min(4) as u32;
+                let rows = j_chunk.len().div_ceil(4) as u32;
+                let base = b_idx * batch_bytes;
+                let meta: [u32; 4] = [cell_wg_x, cell_wg_y, cols, j_chunk.len() as u32];
+                self.np_raster_staging[base..base + 16].copy_from_slice(bytemuck::bytes_of(&meta));
+                for (k, u) in u_chunk.iter().enumerate() {
+                    let off = base + NP_BATCH_HEADER_BYTES + k * elem_sz;
+                    self.np_raster_staging[off..off + elem_sz]
+                        .copy_from_slice(bytemuck::bytes_of(u));
+                }
+                let j_start = b_idx * NP_BATCH_TILES;
+                raster_batch_dispatches.push((
+                    j_start,
+                    j_chunk.len(),
+                    cell_wg_x * cols,
+                    cell_wg_y * rows,
+                    b_idx as u32,
+                    cols,
+                ));
             }
             queue.write_buffer(&self.raster_uniform_buf, 0, &self.np_raster_staging);
         }
@@ -3608,9 +3811,7 @@ impl GpuNaturalPaintEngine {
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                 buffer: &self.raster_uniform_buf,
                                 offset: 0,
-                                size: NonZeroU64::new(
-                                    std::mem::size_of::<RasterTileUniforms>() as u64,
-                                ),
+                                size: NonZeroU64::new(RASTER_BATCH_BYTES),
                             }),
                         },
                         wgpu::BindGroupEntry {
@@ -3886,44 +4087,58 @@ impl GpuNaturalPaintEngine {
         }
         self.total_compute_dispatches += 1;
 
-        if !raster_jobs.is_empty() {
+        let mut passes_in_enc = 1usize;
+        if !raster_batch_dispatches.is_empty() {
             if let Some((_, ref rbg)) = self.cached_np_raster_bg {
-                for (i, &(slot, rect)) in raster_jobs.iter().enumerate() {
-                    let rw = rect[2] - rect[0];
-                    let rh = rect[3] - rect[1];
-                    let wg_x = rw.div_ceil(8);
-                    let wg_y = rh.div_ceil(8);
-                    let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+                for &(j_start, j_count, wg_x, wg_y, b_idx, _cols) in &raster_batch_dispatches {
+                    if passes_in_enc >= MAX_NP_PASSES_PER_ENCODER {
+                        queue.submit(Some(encoder.finish()));
+                        encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ink-np-raster-chunk-enc"),
+                        });
+                        passes_in_enc = 0;
+                    }
+                    let dyn_off = b_idx * (RASTER_BATCH_BYTES as u32);
                     {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-np-tile-raster-subrect-pass"),
+                            label: Some("ink-np-tile-raster-batch-pass"),
                             timestamp_writes: None,
                         });
                         cpass.set_pipeline(&bristle_pipes.raster_pipe);
                         cpass.set_bind_group(0, rbg, &[dyn_off]);
                         cpass.dispatch_workgroups(wg_x, wg_y, 1);
                     }
-                    self.pools.flush_scratch_subrect_to_slot(
-                        device,
-                        &mut encoder,
-                        slot,
-                        rect[0],
-                        rect[1],
-                        rw,
-                        rh,
-                        impasto_enabled,
-                    );
-                    if track_cov {
-                        self.pools.flush_cov_scratch_subrect_to_slot(
+                    passes_in_enc += 1;
+                    self.total_compute_dispatches += 1;
+                    for (k, &(slot, rect)) in raster_jobs[j_start..j_start + j_count].iter().enumerate() {
+                        let rw = rect[2] - rect[0];
+                        let rh = rect[3] - rect[1];
+                        self.pools.flush_scratch_cell_subrect_to_slot(
+                            device,
                             &mut encoder,
+                            k as u32,
                             slot,
                             rect[0],
                             rect[1],
                             rw,
                             rh,
+                            impasto_enabled,
                         );
+                        if impasto_enabled {
+                            passes_in_enc += 1;
+                        }
+                        if track_cov {
+                            self.pools.flush_cov_scratch_cell_subrect_to_slot(
+                                &mut encoder,
+                                k as u32,
+                                slot,
+                                rect[0],
+                                rect[1],
+                                rw,
+                                rh,
+                            );
+                        }
                     }
-                    self.total_compute_dispatches += 1;
                 }
             }
         }
@@ -3931,10 +4146,19 @@ impl GpuNaturalPaintEngine {
         if need_wet_resolve && !resolve_slots.is_empty() {
             let resolve_pipes_cell = self.ensure_cmix_resolve_pipelines(device);
             let resolve_pipes = resolve_pipes_cell.get().expect("cmix resolve pipelines initialized");
+            let wet_radius_u = (config.wet_edge_radius.round() as u32).clamp(1, 30);
+            let wet_horiz_wg_y = (256u32 + 2u32 * wet_radius_u).div_ceil(4);
             if let (Some((_, ref wh_bg)), Some((_, ref res_bg))) =
                 (self.cached_cmix_wet_h_bg.as_ref(), self.cached_cmix_resolve_bg.as_ref())
             {
                 for (i, &slot) in resolve_slots.iter().enumerate() {
+                    if passes_in_enc >= MAX_NP_PASSES_PER_ENCODER {
+                        queue.submit(Some(encoder.finish()));
+                        encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ink-np-wet-resolve-chunk-enc"),
+                        });
+                        passes_in_enc = 0;
+                    }
                     let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
                     {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3943,7 +4167,7 @@ impl GpuNaturalPaintEngine {
                         });
                         cpass.set_pipeline(&resolve_pipes.cmix_wet_horiz_pipe);
                         cpass.set_bind_group(0, wh_bg, &[dyn_off]);
-                        cpass.dispatch_workgroups(20, 20, 1);
+                        cpass.dispatch_workgroups(4, wet_horiz_wg_y, 1);
                     }
                     {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3956,6 +4180,7 @@ impl GpuNaturalPaintEngine {
                     }
                     self.pools
                         .flush_color_scratch_to_display_slot(&mut encoder, slot);
+                    passes_in_enc += 2;
                     self.total_compute_dispatches += 1;
                 }
             }
@@ -4001,18 +4226,37 @@ impl GpuNaturalPaintEngine {
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
-        // 0. Adaptive micro-step coalescing when a fast frame emits >32 dabs so dense spacing
-        //    never explodes into 250 serialized passes/frame while preserving smooth coverage &
-        //    un-scattered spine `step_dist` + full per-dab sensor telemetry.
+        // 0. Adaptive micro-step coalescing scaled by BOTH dab count AND total tile-stamps so
+        //    huge 400-2000px ColorMixing brushes never explode into 2,500 serialized tile-copies
+        //    while small/medium brushes (<= 256px, <= 32 dabs/frame) remain 100% untouched.
+        //    `step_norm` in `cs_color_mix_pickup`/`cs_color_mix_stamp` is calibrated at 0.25×diam
+        //    specifically so coalesced steps preserve identical lush coverage and color carry!
         let pending_tel = std::mem::take(&mut self.pending_cmix_telemetry);
         let has_matching_tel = pending_tel.len() == dabs.len();
         let mut active_dabs: Vec<(GpuBrushDab, f32, DabPaintTelemetry)> =
             Vec::with_capacity(dabs.len().min(128));
-        let coalesce = dabs.len() > 32;
-        let extra_scale = if coalesce {
+        let mut est_tile_stamps: usize = 0;
+        let mut max_dab_diam: f32 = 0.0;
+        for d in dabs {
+            let diam = (d.pos_size[2].max(d.pos_size[3]) * 2.0).max(1.0);
+            max_dab_diam = max_dab_diam.max(diam);
+            let span = ((diam / TILE_SIZE as f32).ceil() as usize) + 1;
+            est_tile_stamps = est_tile_stamps.saturating_add(span * span);
+        }
+        let coalesce = dabs.len() > 32 || (max_dab_diam > 280.0 && est_tile_stamps > 64);
+        let extra_scale = if dabs.len() > 32 {
             (dabs.len() as f32 / 48.0).clamp(1.0, 2.25)
         } else {
             1.0
+        };
+        let huge_min_step_frac = if max_dab_diam > 280.0 && est_tile_stamps > 64 {
+            // Smoothly ramp coalescing step from 0.12×diam (at 400px) up to 0.26×diam (at >= 1000px)
+            // — still ~4× overlap, calibrated right at `cs_color_mix_pickup`'s 0.25 reference spacing!
+            let size_t = ((max_dab_diam - 280.0) / 720.0).clamp(0.0, 1.0);
+            let burst_t = ((est_tile_stamps as f32 - 64.0) / 256.0).clamp(0.0, 1.0);
+            0.12 + 0.14 * size_t.max(burst_t * 0.7)
+        } else {
+            0.0
         };
         let mut prev_pos = self.last_cmix_dab_pos;
         let mut accum_step_dist = 0.0_f32;
@@ -4046,7 +4290,9 @@ impl GpuNaturalPaintEngine {
             prev_pos = Some([cx, cy]);
 
             if coalesce && i > 0 && i < last_idx {
-                let min_step = (radius * 0.08 * extra_scale).max(1.0);
+                let min_step = (radius * 0.08 * extra_scale)
+                    .max(diam * huge_min_step_frac)
+                    .max(1.0);
                 if accum_step_dist < min_step {
                     continue;
                 }
@@ -4191,9 +4437,9 @@ impl GpuNaturalPaintEngine {
             None => (&self.dummy_sel_view, 0u64),
         };
         let sel_default_f = active_sel.map(|s| s.default_alpha_f32()).unwrap_or(1.0);
-        let (dual_view, dual_gen, dual_map, dual_enabled, dual_mode_i) = match dual_secondary {
-            Some((v, g, map, mode)) => (v, g, Some(map), 1i32, mode.as_u32() as i32),
-            None => (&self.pools.dummy_rgba16f_array_view, 0u64, None, 0i32, 0i32),
+        let (dual_view_opt, dual_gen, dual_map, dual_enabled, dual_mode_i) = match dual_secondary {
+            Some((v, g, map, mode)) => (Some(v), g, Some(map), 1i32, mode.as_u32() as i32),
+            None => (None, 0u64, None, 0i32, 0i32),
         };
         let pigment_str = config.effective_pigment_strength();
         let wetness = config
@@ -4501,11 +4747,26 @@ impl GpuNaturalPaintEngine {
         ) {
             self.cmix_pickup_uniform_gen = self.cmix_pickup_uniform_gen.saturating_add(1);
         }
-        if ensure_dyn_uniform_buf(
+
+        // Batch each dab's touched tiles in 4×4 (up to 16-tile) ComputePasses so huge 1000-2000px
+        // ColorMixing dabs run in 1-2 ComputePasses instead of 25-49 serialized passes!
+        let max_dab_tiles = dab_stamp_ranges.iter().map(|&(_, c)| c).max().unwrap_or(0);
+        if max_dab_tiles >= 2 {
+            self.pools.ensure_color_scratch_1024(device);
+            if track_cov {
+                self.pools.ensure_cmix_cov_scratch_1024(device);
+            }
+        }
+        let total_stamp_batches: usize = dab_stamp_ranges
+            .iter()
+            .map(|&(_, c)| c.div_ceil(NP_BATCH_TILES))
+            .sum();
+        if ensure_batch_uniform_buf(
             device,
             &mut self.cmix_stamp_uniform_buf,
             &mut self.cmix_stamp_uniform_cap,
-            stamp_uniforms.len(),
+            total_stamp_batches.max(1),
+            CMIX_STAMP_BATCH_BYTES,
             "ink-np-cmix-stamp-uniforms-dyn",
         ) {
             self.cmix_stamp_uniform_gen = self.cmix_stamp_uniform_gen.saturating_add(1);
@@ -4522,12 +4783,50 @@ impl GpuNaturalPaintEngine {
         }
         queue.write_buffer(&self.cmix_pickup_uniform_buf, 0, &self.cmix_pick_staging);
 
-        let stamp_len = stamp_uniforms.len() * stride;
+        let stamp_batch_bytes = CMIX_STAMP_BATCH_BYTES as usize;
+        let stamp_elem_sz = std::mem::size_of::<ColorMixTileUniforms>();
         self.cmix_stamp_staging.clear();
-        self.cmix_stamp_staging.resize(stamp_len, 0u8);
-        for (i, u) in stamp_uniforms.iter().enumerate() {
-            let src = bytemuck::bytes_of(u);
-            self.cmix_stamp_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+        self.cmix_stamp_staging
+            .resize(total_stamp_batches.max(1) * stamp_batch_bytes, 0u8);
+        // `(s_start, s_count, wg_x, wg_y, batch_idx)` per 16-tile chunk, grouped per dab!
+        let mut dab_batch_ranges: Vec<(usize, usize)> = Vec::with_capacity(dab_stamp_ranges.len());
+        let mut stamp_batch_dispatches: Vec<(usize, usize, u32, u32, u32)> =
+            Vec::with_capacity(total_stamp_batches);
+        for &(stamp_start, stamp_count) in &dab_stamp_ranges {
+            let b_start = stamp_batch_dispatches.len();
+            let mut cur = stamp_start;
+            let end = stamp_start + stamp_count;
+            while cur < end {
+                let take = (end - cur).min(NP_BATCH_TILES);
+                let mut max_rw = 1u32;
+                let mut max_rh = 1u32;
+                for &(_, rect) in &stamp_jobs[cur..cur + take] {
+                    max_rw = max_rw.max(rect[2].saturating_sub(rect[0]));
+                    max_rh = max_rh.max(rect[3].saturating_sub(rect[1]));
+                }
+                let cell_wg_x = max_rw.div_ceil(16).max(1);
+                let cell_wg_y = max_rh.div_ceil(16).max(1);
+                let cols = take.min(4) as u32;
+                let rows = take.div_ceil(4) as u32;
+                let b_idx = stamp_batch_dispatches.len();
+                let base = b_idx * stamp_batch_bytes;
+                let meta: [u32; 4] = [cell_wg_x, cell_wg_y, cols, take as u32];
+                self.cmix_stamp_staging[base..base + 16].copy_from_slice(bytemuck::bytes_of(&meta));
+                for (k, u) in stamp_uniforms[cur..cur + take].iter().enumerate() {
+                    let off = base + NP_BATCH_HEADER_BYTES + k * stamp_elem_sz;
+                    self.cmix_stamp_staging[off..off + stamp_elem_sz]
+                        .copy_from_slice(bytemuck::bytes_of(u));
+                }
+                stamp_batch_dispatches.push((
+                    cur,
+                    take,
+                    cell_wg_x * cols,
+                    cell_wg_y * rows,
+                    b_idx as u32,
+                ));
+                cur += take;
+            }
+            dab_batch_ranges.push((b_start, stamp_batch_dispatches.len() - b_start));
         }
         queue.write_buffer(&self.cmix_stamp_uniform_buf, 0, &self.cmix_stamp_staging);
 
@@ -4624,9 +4923,7 @@ impl GpuNaturalPaintEngine {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.cmix_stamp_uniform_buf,
                             offset: 0,
-                            size: NonZeroU64::new(
-                                std::mem::size_of::<ColorMixTileUniforms>() as u64,
-                            ),
+                            size: NonZeroU64::new(CMIX_STAMP_BATCH_BYTES),
                         }),
                     },
                     wgpu::BindGroupEntry {
@@ -4663,7 +4960,9 @@ impl GpuNaturalPaintEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 9,
-                        resource: wgpu::BindingResource::TextureView(dual_view),
+                        resource: wgpu::BindingResource::TextureView(
+                            dual_view_opt.unwrap_or(&self.pools.dummy_rgba16f_array_view),
+                        ),
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
@@ -4891,7 +5190,15 @@ impl GpuNaturalPaintEngine {
             .expect("stamp_bg cached")
             .1;
 
-        for (dab_idx, &(stamp_start, stamp_count)) in dab_stamp_ranges.iter().enumerate() {
+        let mut passes_in_enc = 0usize;
+        for (dab_idx, &(b_start, b_count)) in dab_batch_ranges.iter().enumerate() {
+            if passes_in_enc >= MAX_NP_PASSES_PER_ENCODER {
+                queue.submit(Some(encoder.finish()));
+                encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ink-np-cmix-batch-chunk-enc"),
+                });
+                passes_in_enc = 0;
+            }
             let pick_off = (dab_idx as u32) * (NP_UNIFORM_STRIDE as u32);
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -4902,43 +5209,55 @@ impl GpuNaturalPaintEngine {
                 cpass.set_bind_group(0, pick_bg, &[pick_off]);
                 cpass.dispatch_workgroups(1, 1, 1); // 16×16 spatial tip cells!
             }
+            passes_in_enc += 1;
             self.total_compute_dispatches += 1;
 
-            for s_idx in stamp_start..(stamp_start + stamp_count) {
-                let (slot, rect) = stamp_jobs[s_idx];
-                let rw = rect[2] - rect[0];
-                let rh = rect[3] - rect[1];
-                let wg_x = rw.div_ceil(8);
-                let wg_y = rh.div_ceil(8);
-                let st_off = (s_idx as u32) * (NP_UNIFORM_STRIDE as u32);
+            for &(s_start, s_count, wg_x, wg_y, b_idx) in
+                &stamp_batch_dispatches[b_start..b_start + b_count]
+            {
+                if passes_in_enc >= MAX_NP_PASSES_PER_ENCODER {
+                    queue.submit(Some(encoder.finish()));
+                    encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ink-np-cmix-stamp-chunk-enc"),
+                    });
+                    passes_in_enc = 0;
+                }
+                let st_off = b_idx * (CMIX_STAMP_BATCH_BYTES as u32);
                 {
                     let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-np-cmix-stamp-subrect-pass"),
+                        label: Some("ink-np-cmix-stamp-batch-pass"),
                         timestamp_writes: None,
                     });
                     cpass.set_pipeline(&cmix_pipes.cmix_stamp_pipe);
                     cpass.set_bind_group(0, stamp_bg, &[st_off]);
                     cpass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
-                self.pools.flush_color_scratch_subrect_to_slot(
-                    &mut encoder,
-                    slot,
-                    rect[0],
-                    rect[1],
-                    rw,
-                    rh,
-                );
-                if track_cov {
-                    self.pools.flush_cov_scratch_subrect_to_slot(
+                passes_in_enc += 1;
+                self.total_compute_dispatches += 1;
+                for (k, &(slot, rect)) in stamp_jobs[s_start..s_start + s_count].iter().enumerate() {
+                    let rw = rect[2] - rect[0];
+                    let rh = rect[3] - rect[1];
+                    self.pools.flush_color_scratch_cell_subrect_to_slot(
                         &mut encoder,
+                        k as u32,
                         slot,
                         rect[0],
                         rect[1],
                         rw,
                         rh,
                     );
+                    if track_cov {
+                        self.pools.flush_cov_scratch_cell_subrect_to_slot(
+                            &mut encoder,
+                            k as u32,
+                            slot,
+                            rect[0],
+                            rect[1],
+                            rw,
+                            rh,
+                        );
+                    }
                 }
-                self.total_compute_dispatches += 1;
             }
         }
 
@@ -4946,8 +5265,17 @@ impl GpuNaturalPaintEngine {
         if need_post && !resolve_slots.is_empty() {
             let resolve_pipes_cell = self.ensure_cmix_resolve_pipelines(device);
             let resolve_pipes = resolve_pipes_cell.get().expect("cmix resolve pipelines initialized");
+            let wet_radius_u = (config.wet_edge_radius.round() as u32).clamp(1, 30);
+            let wet_horiz_wg_y = (256u32 + 2u32 * wet_radius_u).div_ceil(4);
             if let Some((_, ref res_bg)) = self.cached_cmix_resolve_bg {
                 for (i, &slot) in resolve_slots.iter().enumerate() {
+                    if passes_in_enc >= MAX_NP_PASSES_PER_ENCODER {
+                        queue.submit(Some(encoder.finish()));
+                        encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ink-np-cmix-resolve-chunk-enc"),
+                        });
+                        passes_in_enc = 0;
+                    }
                     let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
                     if track_cov {
                         if let Some((_, ref wh_bg)) = self.cached_cmix_wet_h_bg {
@@ -4958,7 +5286,8 @@ impl GpuNaturalPaintEngine {
                                 });
                             cpass.set_pipeline(&resolve_pipes.cmix_wet_horiz_pipe);
                             cpass.set_bind_group(0, wh_bg, &[dyn_off]);
-                            cpass.dispatch_workgroups(20, 20, 1);
+                            cpass.dispatch_workgroups(4, wet_horiz_wg_y, 1);
+                            passes_in_enc += 1;
                         }
                     }
                     {
@@ -4972,6 +5301,7 @@ impl GpuNaturalPaintEngine {
                     }
                     self.pools
                         .flush_color_scratch_to_display_slot(&mut encoder, slot);
+                    passes_in_enc += 1;
                     self.total_compute_dispatches += 1;
                 }
             }
@@ -5034,6 +5364,140 @@ impl GpuNaturalPaintEngine {
         self.cached_cmix_resolve_bg = None;
     }
 
+    /// Shrinks oversized NaturalPaint / ColorMixing GPU storage/uniform buffers and CPU staging
+    /// vectors back to baseline when idle (`force_baseline = true`) or excessively large.
+    pub fn shrink_buffers_if_oversized(&mut self, device: &wgpu::Device, force_baseline: bool) -> bool {
+        if self.active {
+            return false;
+        }
+        let mut shrunk = false;
+        let shrink_buf = |buf: &mut wgpu::Buffer,
+                          cap: &mut usize,
+                          gen: &mut u64,
+                          base_cap: usize,
+                          thresh: usize,
+                          elem_bytes: usize,
+                          label: &str,
+                          usage: wgpu::BufferUsages|
+         -> bool {
+            if *cap > thresh {
+                let old = std::mem::replace(
+                    buf,
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size: (base_cap * elem_bytes) as u64,
+                        usage,
+                        mapped_at_creation: false,
+                    }),
+                );
+                old.destroy();
+                *cap = base_cap;
+                *gen = gen.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        let storage_rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let storage_out = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let uniform_rw = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let stride = NP_UNIFORM_STRIDE as usize;
+
+        shrunk |= shrink_buf(
+            &mut self.caps_in_buf,
+            &mut self.caps_in_cap,
+            &mut self.caps_in_gen,
+            1024,
+            if force_baseline { 1024 } else { 8192 },
+            std::mem::size_of::<GpuBristleCapsule>(),
+            "ink-np-caps-in",
+            storage_rw,
+        );
+        shrunk |= shrink_buf(
+            &mut self.caps_out_buf,
+            &mut self.caps_out_cap,
+            &mut self.caps_out_gen,
+            1024,
+            if force_baseline { 1024 } else { 8192 },
+            std::mem::size_of::<GpuResolvedCapsule>(),
+            "ink-np-caps-out",
+            storage_out,
+        );
+        shrunk |= shrink_buf(
+            &mut self.binned_caps_buf,
+            &mut self.binned_caps_cap,
+            &mut self.binned_caps_gen,
+            4096,
+            if force_baseline { 4096 } else { 65536 },
+            std::mem::size_of::<u32>(),
+            "ink-np-binned-caps",
+            storage_rw,
+        );
+        shrunk |= shrink_buf(
+            &mut self.raster_uniform_buf,
+            &mut self.raster_uniform_cap,
+            &mut self.raster_uniform_gen,
+            16,
+            if force_baseline { 16 } else { 64 },
+            RASTER_BATCH_BYTES as usize,
+            "ink-np-raster-uniforms-dyn",
+            uniform_rw,
+        );
+        shrunk |= shrink_buf(
+            &mut self.cmix_pickup_uniform_buf,
+            &mut self.cmix_pickup_uniform_cap,
+            &mut self.cmix_pickup_uniform_gen,
+            64,
+            if force_baseline { 64 } else { 512 },
+            stride,
+            "ink-np-cmix-pickup-uniforms-dyn",
+            uniform_rw,
+        );
+        shrunk |= shrink_buf(
+            &mut self.cmix_stamp_uniform_buf,
+            &mut self.cmix_stamp_uniform_cap,
+            &mut self.cmix_stamp_uniform_gen,
+            32,
+            if force_baseline { 32 } else { 128 },
+            CMIX_STAMP_BATCH_BYTES as usize,
+            "ink-np-cmix-stamp-uniforms-dyn",
+            uniform_rw,
+        );
+        shrunk |= shrink_buf(
+            &mut self.cmix_resolve_uniform_buf,
+            &mut self.cmix_resolve_uniform_cap,
+            &mut self.cmix_resolve_uniform_gen,
+            64,
+            if force_baseline { 64 } else { 512 },
+            stride,
+            "ink-np-cmix-resolve-uniforms-dyn",
+            uniform_rw,
+        );
+        if force_baseline {
+            if self.np_binned_indices_staging.capacity() > 16384 {
+                self.np_binned_indices_staging = Vec::with_capacity(2048);
+            }
+            if self.np_raster_staging.capacity() > 256 * stride {
+                self.np_raster_staging = Vec::with_capacity(64 * stride);
+            }
+            if self.cmix_pick_staging.capacity() > 256 * stride {
+                self.cmix_pick_staging = Vec::with_capacity(64 * stride);
+            }
+            if self.cmix_stamp_staging.capacity() > 512 * stride {
+                self.cmix_stamp_staging = Vec::with_capacity(128 * stride);
+            }
+            if self.cmix_resolve_staging.capacity() > 256 * stride {
+                self.cmix_resolve_staging = Vec::with_capacity(64 * stride);
+            }
+        }
+        if shrunk {
+            self.clear_cached_bind_groups();
+        }
+        shrunk
+    }
+
     /// Explicitly cleans one preset's or all presets' persistent dirty GPU brush reservoirs.
     pub fn clean_dirty_brush(&mut self, preset_key: Option<&str>) {
         self.dirty_bank.clean(preset_key);
@@ -5091,13 +5555,43 @@ fn ensure_dyn_uniform_buf(
         return false;
     }
     let new_cap = needed.next_power_of_two().max(64);
-    *buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: new_cap as u64 * NP_UNIFORM_STRIDE,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let old = std::mem::replace(
+        buf,
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: new_cap as u64 * NP_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+    );
+    old.destroy();
     *cap = new_cap;
+    true
+}
+
+fn ensure_batch_uniform_buf(
+    device: &wgpu::Device,
+    buf: &mut wgpu::Buffer,
+    cap_batches: &mut usize,
+    needed_batches: usize,
+    batch_bytes: u64,
+    label: &str,
+) -> bool {
+    if needed_batches <= *cap_batches {
+        return false;
+    }
+    let new_cap = needed_batches.next_power_of_two().max(16);
+    let old = std::mem::replace(
+        buf,
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: new_cap as u64 * batch_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+    );
+    old.destroy();
+    *cap_batches = new_cap;
     true
 }
 

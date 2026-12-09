@@ -29,22 +29,34 @@ use std::sync::{Arc, OnceLock};
 const NP_UNIFORM_STRIDE: u64 = 256;
 
 /// Fullscreen 1-triangle hardware blit converting `R32Float` compute scratch -> `R16Float` height slice.
+/// Supports both single-tile (`instance_index = 0`) and 4×4 batched `1024×1024` scratch (`instance_index = 0..16`).
 const R32F_TO_R16F_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src_h: texture_2d<f32>;
 
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) tile_offset: vec2<i32>,
+};
+
 @vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) inst: u32,
+) -> VsOut {
     var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0),
     );
-    return vec4<f32>(pos[vid], 0.0, 1.0);
+    var out: VsOut;
+    out.pos = vec4<f32>(pos[vid], 0.0, 1.0);
+    out.tile_offset = vec2<i32>(i32((inst & 3u) * 256u), i32((inst >> 2u) * 256u));
+    return out;
 }
 
 @fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let h = textureLoad(src_h, vec2<i32>(pos.xy), 0).r;
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let h = textureLoad(src_h, vec2<i32>(in.pos.xy) + in.tile_offset, 0).r;
     return vec4<f32>(max(h, 0.0), 0.0, 0.0, 1.0);
 }
 "#;
@@ -131,8 +143,8 @@ fn cs_composite_ground(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }
 
 /// GPU compute shader packing straight `Rgba16Float` tiles directly into 4×4 Bayer-dithered
-/// packed `u32` RGBA8 (256 KB/tile instead of 512 KB/tile) so pen-up commit cuts PCIe readback
-/// bandwidth in half and removes 100% of CPU `rgba16f_to_rgba8_dithered` work from the render thread!
+/// packed `u32` RGBA8 (256 KB/tile instead of 512 KB/tile) batched up to 16 tiles (`4×4`) per
+/// dispatch (pure 2D `gid.xy`, zero `gid.z`), removing 100% of CPU conversion work!
 const NP_PACK_RGBA8_WGSL: &str = r#"
 struct NpPackUniforms {
     src_slot: i32,
@@ -141,7 +153,11 @@ struct NpPackUniforms {
     _pad1: u32,
 };
 
-@group(0) @binding(0) var<uniform> u: NpPackUniforms;
+struct NpPackBatch {
+    jobs: array<NpPackUniforms, 16>,
+};
+
+@group(0) @binding(0) var<uniform> batch: NpPackBatch;
 @group(0) @binding(1) var src_color_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var<storage, read_write> out_rgba8_buf: array<u32>;
 
@@ -165,20 +181,33 @@ fn quantize_dither(v_in: f32, dither: f32) -> u32 {
 
 @compute @workgroup_size(16, 16, 1)
 fn cs_pack_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= 256u || gid.y >= 256u) {
+    let tile_col = gid.x >> 8u;
+    let tile_row = gid.y >> 8u;
+    if (tile_col >= 4u || tile_row >= 4u) {
         return;
     }
-    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
+    let u = batch.jobs[tile_row * 4u + tile_col];
+    if (u.src_slot < 0) {
+        return;
+    }
+    let local_x = gid.x & 255u;
+    let local_y = gid.y & 255u;
+    let xy = vec2<i32>(i32(local_x), i32(local_y));
     let c = textureLoad(src_color_atlas, xy, u.src_slot, 0);
-    let dither = BAYER_4X4[(gid.y & 3u) * 4u + (gid.x & 3u)];
+    let dither = BAYER_4X4[(local_y & 3u) * 4u + (local_x & 3u)];
     let r = quantize_dither(c.r, dither);
     let g = quantize_dither(c.g, dither);
     let b = quantize_dither(c.b, dither);
     let a = quantize_dither(c.a, dither);
-    let flat = u.out_tile_idx * 65536u + gid.y * 256u + gid.x;
+    let flat = u.out_tile_idx * 65536u + local_y * 256u + local_x;
     out_rgba8_buf[flat] = r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 "#;
+
+const NP_PACK_BATCH_TILES: usize = 16;
+const NP_PACK_BATCH_BYTES: u64 =
+    (NP_PACK_BATCH_TILES * std::mem::size_of::<NpPackUniforms>()) as u64;
+const _: () = assert!(NP_PACK_BATCH_BYTES == NP_UNIFORM_STRIDE);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -279,13 +308,16 @@ pub struct NaturalPaintTilePools {
     /// `cmix_cov_scratch_tex` and `ground_scratch_*` are strictly lazy (1×1 dummy / `None` until needed).
     pub color_scratch_tex: wgpu::Texture,
     pub color_scratch_view: wgpu::TextureView,
+    color_scratch_is_1024: bool,
     pub cmix_cov_scratch_tex: wgpu::Texture,
     pub cmix_cov_scratch_view: wgpu::TextureView,
     cmix_cov_scratch_allocated: bool,
+    cmix_cov_scratch_is_1024: bool,
     _dummy_rgba16f_array_tex: wgpu::Texture,
     pub dummy_rgba16f_array_view: wgpu::TextureView,
     pub height_scratch_r32f_tex: wgpu::Texture,
     pub height_scratch_r32f_view: wgpu::TextureView,
+    height_scratch_is_1024: bool,
     ground_scratch_main: Option<((wgpu::Texture, wgpu::TextureView), (wgpu::Texture, wgpu::TextureView))>,
     ground_scratch_group: Option<((wgpu::Texture, wgpu::TextureView), (wgpu::Texture, wgpu::TextureView))>,
     _dummy_rgba16f_2d_tex: wgpu::Texture,
@@ -473,9 +505,7 @@ impl NaturalPaintTilePools {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<NpPackUniforms>() as u64,
-                        ),
+                        min_binding_size: NonZeroU64::new(NP_PACK_BATCH_BYTES),
                     },
                     count: None,
                 },
@@ -548,13 +578,16 @@ impl NaturalPaintTilePools {
             use_cmix_cov: false,
             color_scratch_tex,
             color_scratch_view,
+            color_scratch_is_1024: false,
             cmix_cov_scratch_tex,
             cmix_cov_scratch_view,
             cmix_cov_scratch_allocated: false,
+            cmix_cov_scratch_is_1024: false,
             _dummy_rgba16f_array_tex: dummy_rgba16f_array_tex,
             dummy_rgba16f_array_view,
             height_scratch_r32f_tex,
             height_scratch_r32f_view,
+            height_scratch_is_1024: false,
             ground_scratch_main: None,
             ground_scratch_group: None,
             _dummy_rgba16f_2d_tex: dummy_rgba16f_2d_tex,
@@ -690,19 +723,112 @@ impl NaturalPaintTilePools {
         let mut released = false;
         if self.ground_allocated {
             let (dt, dv) = Self::create_dummy_rgba16f_array(device, "ink-np-ground-dummy");
-            self.ground_tex = dt;
+            let old = std::mem::replace(&mut self.ground_tex, dt);
+            old.destroy();
             self.ground_array_view = dv;
             self.ground_slice_views = Vec::new();
             self.ground_allocated = false;
             released = true;
         }
-        if self.ground_scratch_main.take().is_some() {
+        if let Some(((a, _), (b, _))) = self.ground_scratch_main.take() {
+            a.destroy();
+            b.destroy();
             released = true;
         }
-        if self.ground_scratch_group.take().is_some() {
+        if let Some(((a, _), (b, _))) = self.ground_scratch_group.take() {
+            a.destroy();
+            b.destroy();
             released = true;
         }
         released
+    }
+
+    fn create_r32f_scratch_sized(
+        device: &wgpu::Device,
+        label: &str,
+        dim: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let t = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: dim,
+                height: dim,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+        (t, v)
+    }
+
+    /// Lazily expands `color_scratch_tex` to `1024×1024` (`4×4 = 16` tiles) for multi-tile batched
+    /// ColorMixing / Bristle compute dispatches (shrunk back to `256×256` on deep idle).
+    pub fn ensure_color_scratch_1024(&mut self, device: &wgpu::Device) {
+        if self.color_scratch_is_1024 {
+            return;
+        }
+        let (t, v) = Self::create_rgba16f_scratch_sized(
+            device,
+            "ink-np-color-scratch-1024",
+            (TILE_SIZE * 4) as u32,
+        );
+        let old = std::mem::replace(&mut self.color_scratch_tex, t);
+        old.destroy();
+        self.color_scratch_view = v;
+        self.color_scratch_is_1024 = true;
+        self.atlas_gen = self.atlas_gen.saturating_add(1);
+    }
+
+    /// Lazily expands `height_scratch_r32f_tex` to `1024×1024` (`4×4 = 16` tiles) for multi-tile
+    /// batched Bristle/Impasto compute dispatches (shrunk back to `256×256` on deep idle).
+    pub fn ensure_height_scratch_1024(&mut self, device: &wgpu::Device) {
+        if self.height_scratch_is_1024 {
+            return;
+        }
+        let (t, v) = Self::create_r32f_scratch_sized(
+            device,
+            "ink-np-height-scratch-r32f-1024",
+            (TILE_SIZE * 4) as u32,
+        );
+        let old = std::mem::replace(&mut self.height_scratch_r32f_tex, t);
+        old.destroy();
+        self.height_scratch_r32f_view = v;
+        self.r32_to_r16_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-np-r32-to-r16-bg"),
+            layout: &self.r32_to_r16_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&self.height_scratch_r32f_view),
+            }],
+        });
+        self.height_scratch_is_1024 = true;
+        self.atlas_gen = self.atlas_gen.saturating_add(1);
+    }
+
+    /// Lazily expands `cmix_cov_scratch_tex` to `1024×1024` (`4×4 = 16` tiles) when coverage
+    /// tracking is active during multi-tile batched dispatches.
+    pub fn ensure_cmix_cov_scratch_1024(&mut self, device: &wgpu::Device) {
+        if self.cmix_cov_scratch_allocated && self.cmix_cov_scratch_is_1024 {
+            return;
+        }
+        let (t, v) = Self::create_rgba16f_scratch_sized(
+            device,
+            "ink-np-cmix-cov-scratch-1024",
+            (TILE_SIZE * 4) as u32,
+        );
+        let old = std::mem::replace(&mut self.cmix_cov_scratch_tex, t);
+        old.destroy();
+        self.cmix_cov_scratch_view = v;
+        self.cmix_cov_scratch_allocated = true;
+        self.cmix_cov_scratch_is_1024 = true;
+        self.atlas_gen = self.atlas_gen.saturating_add(1);
     }
 
     fn ensure_cmix_cov_scratch(&mut self, device: &wgpu::Device) -> bool {
@@ -712,9 +838,11 @@ impl NaturalPaintTilePools {
                 "ink-np-cmix-cov-scratch",
                 TILE_SIZE as u32,
             );
-            self.cmix_cov_scratch_tex = t;
+            let old = std::mem::replace(&mut self.cmix_cov_scratch_tex, t);
+            old.destroy();
             self.cmix_cov_scratch_view = v;
             self.cmix_cov_scratch_allocated = true;
+            self.cmix_cov_scratch_is_1024 = false;
             true
         } else {
             false
@@ -725,9 +853,11 @@ impl NaturalPaintTilePools {
         if self.cmix_cov_scratch_allocated {
             let (t, v) =
                 Self::create_rgba16f_scratch_sized(device, "ink-np-cmix-cov-scratch-dummy", 1);
-            self.cmix_cov_scratch_tex = t;
+            let old = std::mem::replace(&mut self.cmix_cov_scratch_tex, t);
+            old.destroy();
             self.cmix_cov_scratch_view = v;
             self.cmix_cov_scratch_allocated = false;
+            self.cmix_cov_scratch_is_1024 = false;
             true
         } else {
             false
@@ -846,9 +976,22 @@ impl NaturalPaintTilePools {
             bytes += cap * tile_rgba16f;
         }
         // Core scratch textures (color_scratch + height_scratch) + lazily-allocated scratches
-        bytes += tile_rgba16f + tile_r32f;
+        bytes += if self.color_scratch_is_1024 {
+            16 * tile_rgba16f
+        } else {
+            tile_rgba16f
+        };
+        bytes += if self.height_scratch_is_1024 {
+            16 * tile_r32f
+        } else {
+            tile_r32f
+        };
         if self.cmix_cov_scratch_allocated {
-            bytes += tile_rgba16f;
+            bytes += if self.cmix_cov_scratch_is_1024 {
+                16 * tile_rgba16f
+            } else {
+                tile_rgba16f
+            };
         }
         if self.ground_scratch_main.is_some() {
             bytes += 2 * tile_rgba16f;
@@ -1024,10 +1167,12 @@ impl NaturalPaintTilePools {
                 Self::create_rgba16f_array(device, "ink-np-color-pool", target_cap);
             let (new_height, new_height_v, new_height_slices) =
                 Self::create_r16f_array(device, "ink-np-height-pool", target_cap);
-            self.color_tex = new_color;
+            let old_color = std::mem::replace(&mut self.color_tex, new_color);
+            let old_height = std::mem::replace(&mut self.height_tex, new_height);
+            old_color.destroy();
+            old_height.destroy();
             self.color_array_view = new_color_v;
             self.color_slice_views = new_color_slices;
-            self.height_tex = new_height;
             self.height_array_view = new_height_v;
             self.height_slice_views = new_height_slices;
             self.capacity = target_cap;
@@ -1046,9 +1191,15 @@ impl NaturalPaintTilePools {
             || self.cmix_cov.is_some()
             || self.cmix_cov_scratch_allocated
         {
-            self.cmix_base = None;
-            self.cmix_display = None;
-            self.cmix_cov = None;
+            if let Some(old) = self.cmix_base.take() {
+                old.tex.destroy();
+            }
+            if let Some(old) = self.cmix_display.take() {
+                old.tex.destroy();
+            }
+            if let Some(old) = self.cmix_cov.take() {
+                old.tex.destroy();
+            }
             self.use_cmix_display = false;
             self.use_cmix_cov = false;
             self.release_cmix_cov_scratch(device);
@@ -1058,8 +1209,14 @@ impl NaturalPaintTilePools {
         // Release oversized commit storage + staging buffers (recreated lazily on next commit)
         if force_baseline || self.commit_color_staging_cap > 32 {
             if self.commit_rgba8_storage.is_some() || self.commit_color_staging[0].is_some() {
-                self.commit_rgba8_storage = None;
-                self.commit_color_staging = [None, None];
+                if let Some(b) = self.commit_rgba8_storage.take() {
+                    b.destroy();
+                }
+                for b in &mut self.commit_color_staging {
+                    if let Some(buf) = b.take() {
+                        buf.destroy();
+                    }
+                }
                 self.commit_color_staging_cap = 0;
                 self.commit_rgba8_storage_gen = self.commit_rgba8_storage_gen.saturating_add(1);
                 self.cached_pack_bg = None;
@@ -1068,29 +1225,77 @@ impl NaturalPaintTilePools {
         }
         if force_baseline || self.commit_height_staging_cap > 32 {
             if self.commit_height_staging[0].is_some() {
-                self.commit_height_staging = [None, None];
+                for b in &mut self.commit_height_staging {
+                    if let Some(buf) = b.take() {
+                        buf.destroy();
+                    }
+                }
                 self.commit_height_staging_cap = 0;
+                shrunk = true;
+            }
+        }
+        if force_baseline {
+            if self.color_scratch_is_1024 {
+                let (t, v) = Self::create_rgba16f_scratch_sized(
+                    device,
+                    "ink-np-color-scratch",
+                    TILE_SIZE as u32,
+                );
+                let old = std::mem::replace(&mut self.color_scratch_tex, t);
+                old.destroy();
+                self.color_scratch_view = v;
+                self.color_scratch_is_1024 = false;
+                shrunk = true;
+            }
+            if self.height_scratch_is_1024 {
+                let (t, v) = Self::create_r32f_scratch_sized(
+                    device,
+                    "ink-np-height-scratch-r32f",
+                    TILE_SIZE as u32,
+                );
+                let old = std::mem::replace(&mut self.height_scratch_r32f_tex, t);
+                old.destroy();
+                self.height_scratch_r32f_view = v;
+                self.r32_to_r16_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ink-np-r32-to-r16-bg"),
+                    layout: &self.r32_to_r16_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.height_scratch_r32f_view,
+                        ),
+                    }],
+                });
+                self.height_scratch_is_1024 = false;
                 shrunk = true;
             }
         }
         if force_baseline && self.ground_uniform_cap > 64 {
             self.ground_uniform_cap = 64;
-            self.ground_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-np-ground-uniforms-dyn"),
-                size: self.ground_uniform_cap as u64 * NP_UNIFORM_STRIDE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let old = std::mem::replace(
+                &mut self.ground_uniform_buf,
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-np-ground-uniforms-dyn"),
+                    size: self.ground_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
+            old.destroy();
             shrunk = true;
         }
         if force_baseline && self.pack_uniform_cap > 64 {
             self.pack_uniform_cap = 64;
-            self.pack_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-np-pack-uniforms-dyn"),
-                size: self.pack_uniform_cap as u64 * NP_UNIFORM_STRIDE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let old = std::mem::replace(
+                &mut self.pack_uniform_buf,
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-np-pack-uniforms-dyn"),
+                    size: self.pack_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
+            old.destroy();
             self.pack_uniform_gen = self.pack_uniform_gen.saturating_add(1);
             self.cached_pack_bg = None;
             shrunk = true;
@@ -1200,7 +1405,14 @@ impl NaturalPaintTilePools {
             return;
         }
         let max_layers = device.limits().max_texture_array_layers.max(64);
-        let new_cap = (needed.next_power_of_two()).min(max_layers);
+        let new_cap = if needed <= 64 {
+            needed.next_power_of_two().max(16)
+        } else if needed <= 256 {
+            needed.div_ceil(32).saturating_mul(32)
+        } else {
+            needed.div_ceil(64).saturating_mul(64)
+        }
+        .min(max_layers);
         if new_cap <= self.capacity {
             return;
         }
@@ -1360,24 +1572,54 @@ impl NaturalPaintTilePools {
                 );
             }
         }
-        queue.submit(Some(encoder.finish()));
+        let copy_sub = if !self.coord_to_slot.is_empty() {
+            Some(queue.submit(Some(encoder.finish())))
+        } else {
+            None
+        };
 
-        self.color_tex = new_color;
+        let old_color = std::mem::replace(&mut self.color_tex, new_color);
         self.color_array_view = new_color_v;
         self.color_slice_views = new_color_slices;
-        self.height_tex = new_height;
+        let old_height = std::mem::replace(&mut self.height_tex, new_height);
         self.height_array_view = new_height_v;
         self.height_slice_views = new_height_slices;
-        if let Some((gt, gv, gs)) = new_ground {
-            self.ground_tex = gt;
+        let old_ground = if let Some((gt, gv, gs)) = new_ground {
+            let old = std::mem::replace(&mut self.ground_tex, gt);
             self.ground_array_view = gv;
             self.ground_slice_views = gs;
-        }
-        self.cmix_base = new_cmix_base;
-        self.cmix_display = new_cmix_display;
-        self.cmix_cov = new_cmix_cov;
+            Some(old)
+        } else {
+            None
+        };
+        let old_cmix_base = std::mem::replace(&mut self.cmix_base, new_cmix_base);
+        let old_cmix_display = std::mem::replace(&mut self.cmix_display, new_cmix_display);
+        let old_cmix_cov = std::mem::replace(&mut self.cmix_cov, new_cmix_cov);
         self.capacity = new_cap;
         self.atlas_gen = self.atlas_gen.saturating_add(1);
+
+        if let Some(sub_idx) = copy_sub {
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(sub_idx),
+                timeout: Some(std::time::Duration::from_millis(500)),
+            });
+        }
+        old_color.destroy();
+        old_height.destroy();
+        if let Some(g) = old_ground {
+            g.destroy();
+        }
+        if let Some(b) = old_cmix_base {
+            b.tex.destroy();
+        }
+        if let Some(d) = old_cmix_display {
+            d.tex.destroy();
+        }
+        if let Some(c) = old_cmix_cov {
+            c.tex.destroy();
+        }
+        drop((old_color, old_height));
+        let _ = device.poll(wgpu::PollType::Poll);
     }
 
     fn ensure_ground_uniform_capacity(&mut self, device: &wgpu::Device, needed: usize) {
@@ -1438,6 +1680,29 @@ impl NaturalPaintTilePools {
         let mut pinned_mask_slots = Vec::new();
         let mut pinned_impasto_slots = Vec::new();
         let mut has_any_impasto_copy = false;
+
+        if new_count >= 2 {
+            let doc_key = tile_pool.intern_doc(&doc.id);
+            let active_layer_key = tile_pool.intern_layer(&active_layer.meta.id);
+            let pre_items: Vec<(GpuTileKey, &crate::tiles::TileData)> = coords
+                .iter()
+                .filter(|c| !self.coord_to_slot.contains_key(c))
+                .filter_map(|&coord| {
+                    active_layer.grid.get_tile(coord).map(|tile| {
+                        (
+                            GpuTileKey {
+                                doc_id: doc_key,
+                                layer_id: active_layer_key,
+                                lod: 0,
+                                coord,
+                            },
+                            tile.as_ref(),
+                        )
+                    })
+                })
+                .collect();
+            tile_pool.preupload_missing_tiles_batch(device, queue, &pre_items, scratch);
+        }
 
         let mut warned_capacity = false;
         for &coord in coords {
@@ -2083,6 +2348,134 @@ impl NaturalPaintTilePools {
         }
     }
 
+    /// Copies ONLY the tight dab sub-rectangle `(x, y, width, height)` from cell `tile_k` (`0..16`)
+    /// of `color_scratch_tex` (`1024×1024`) back to `color_tex[slot]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush_color_scratch_cell_subrect_to_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        tile_k: u32,
+        slot: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let sx = (tile_k & 3) * TILE_SIZE as u32 + x;
+        let sy = (tile_k >> 2) * TILE_SIZE as u32 + y;
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_scratch_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: slot },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Copies ONLY the tight dab sub-rectangle `(x, y, width, height)` from cell `tile_k` (`0..16`)
+    /// of `cmix_cov_scratch_tex` (`1024×1024`) back to `cmix_cov[slot]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush_cov_scratch_cell_subrect_to_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        tile_k: u32,
+        slot: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 || !self.cmix_cov_scratch_allocated {
+            return;
+        }
+        let sx = (tile_k & 3) * TILE_SIZE as u32 + x;
+        let sy = (tile_k >> 2) * TILE_SIZE as u32 + y;
+        if let Some(ref cov) = self.cmix_cov {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.cmix_cov_scratch_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &cov.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: slot },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    /// Copies the tight sub-rectangle `(x, y, width, height)` from cell `tile_k` (`0..16`) of
+    /// `color_scratch_tex` -> `color_tex[slot]` and optionally blits cell `tile_k` of
+    /// `height_scratch_r32f_tex` -> `height_tex[slot]`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush_scratch_cell_subrect_to_slot(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        tile_k: u32,
+        slot: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        write_height: bool,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.flush_color_scratch_cell_subrect_to_slot(encoder, tile_k, slot, x, y, width, height);
+
+        if write_height {
+            let r32_pipe = self
+                .r32_to_r16_pipe
+                .get_or_init(|| Self::compile_r32_to_r16_pipe(device, &self.r32_to_r16_bgl));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ink-np-r32-to-r16-cell-subrect-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.height_slice_views[slot as usize],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_scissor_rect(x, y, width, height);
+            pass.set_pipeline(r32_pipe);
+            pass.set_bind_group(0, &self.r32_to_r16_bg, &[]);
+            pass.draw(0..3, tile_k..(tile_k + 1));
+        }
+    }
+
     /// Copies full resolved `color_scratch_tex` -> `cmix_display[slot]` after opacity/wet-edge resolve.
     pub fn flush_color_scratch_to_display_slot(
         &self,
@@ -2228,14 +2621,19 @@ impl NaturalPaintTilePools {
         needed_tiles: usize,
         need_height: bool,
     ) {
-        if needed_tiles > self.pack_uniform_cap {
-            let new_cap = needed_tiles.next_power_of_two().max(64);
-            self.pack_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-np-pack-uniforms-dyn"),
-                size: new_cap as u64 * NP_UNIFORM_STRIDE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        let needed_pack_batches = needed_tiles.div_ceil(NP_PACK_BATCH_TILES);
+        if needed_pack_batches > self.pack_uniform_cap {
+            let new_cap = needed_pack_batches.next_power_of_two().max(64);
+            let old = std::mem::replace(
+                &mut self.pack_uniform_buf,
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-np-pack-uniforms-dyn"),
+                    size: new_cap as u64 * NP_PACK_BATCH_BYTES,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
+            old.destroy();
             self.pack_uniform_cap = new_cap;
             self.pack_uniform_gen = self.pack_uniform_gen.saturating_add(1);
         }
@@ -2246,20 +2644,28 @@ impl NaturalPaintTilePools {
             let cap = needed_tiles.next_power_of_two().max(16);
             // Packed RGBA8 (256 KB/tile — HALF the bandwidth of raw Rgba16Float!)
             let bytes = (cap * BYTES_32BIT) as u64;
-            self.commit_rgba8_storage = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-np-commit-rgba8-storage"),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
+            if let Some(old) = self.commit_rgba8_storage.replace(device.create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("ink-np-commit-rgba8-storage"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            )) {
+                old.destroy();
+            }
             self.commit_rgba8_storage_gen = self.commit_rgba8_storage_gen.saturating_add(1);
             for i in 0..2 {
-                self.commit_color_staging[i] = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-np-commit-rgba8-staging"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }));
+                if let Some(old) = self.commit_color_staging[i].replace(device.create_buffer(
+                    &wgpu::BufferDescriptor {
+                        label: Some("ink-np-commit-rgba8-staging"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    },
+                )) {
+                    old.destroy();
+                }
             }
             self.commit_color_staging_cap = cap;
         }
@@ -2270,13 +2676,16 @@ impl NaturalPaintTilePools {
             let cap = needed_tiles.next_power_of_two().max(16);
             let bytes = (cap * BYTES_R16F) as u64;
             for i in 0..2 {
-                self.commit_height_staging[i] =
-                    Some(device.create_buffer(&wgpu::BufferDescriptor {
+                if let Some(old) = self.commit_height_staging[i].replace(device.create_buffer(
+                    &wgpu::BufferDescriptor {
                         label: Some("ink-np-commit-height-staging"),
                         size: bytes,
                         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                         mapped_at_creation: false,
-                    }));
+                    },
+                )) {
+                    old.destroy();
+                }
             }
             self.commit_height_staging_cap = cap;
         }
@@ -2351,7 +2760,7 @@ impl NaturalPaintTilePools {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.pack_uniform_buf,
                             offset: 0,
-                            size: NonZeroU64::new(std::mem::size_of::<NpPackUniforms>() as u64),
+                            size: NonZeroU64::new(NP_PACK_BATCH_BYTES),
                         }),
                     },
                     wgpu::BindGroupEntry {
@@ -2383,7 +2792,6 @@ impl NaturalPaintTilePools {
 
         let mut color_tiles = Vec::with_capacity(n);
         let mut impasto_tiles = Vec::new();
-        let stride = NP_UNIFORM_STRIDE as usize;
 
         let submit_chunk = |pools: &mut NaturalPaintTilePools,
                             tile_pool: &mut GpuTilePool,
@@ -2435,18 +2843,38 @@ impl NaturalPaintTilePools {
                 }
             }
 
-            // Upload dynamic uniforms for GPU Bayer-dithered RGBA8 packing
+            // Upload batched (16 tiles/dispatch) dynamic uniforms for GPU Bayer-dithered RGBA8 packing
+            let pack_elem_sz = std::mem::size_of::<NpPackUniforms>();
+            let inactive_pu = NpPackUniforms {
+                src_slot: -1,
+                out_tile_idx: 0,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let inactive_bytes = bytemuck::bytes_of(&inactive_pu);
+            let num_pack_batches = cn.div_ceil(NP_PACK_BATCH_TILES);
             pools.pack_uniform_staging.clear();
-            pools.pack_uniform_staging.resize(cn * stride, 0u8);
-            for (i, &(_coord, src_slot)) in chunk.iter().enumerate() {
-                let pu = NpPackUniforms {
-                    src_slot: src_slot as i32,
-                    out_tile_idx: i as u32,
-                    _pad0: 0,
-                    _pad1: 0,
-                };
-                let src = bytemuck::bytes_of(&pu);
-                pools.pack_uniform_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+            pools
+                .pack_uniform_staging
+                .resize(num_pack_batches * NP_PACK_BATCH_BYTES as usize, 0u8);
+            for (b_idx, p_chunk) in chunk.chunks(NP_PACK_BATCH_TILES).enumerate() {
+                let base = b_idx * NP_PACK_BATCH_BYTES as usize;
+                for (k, &(_coord, src_slot)) in p_chunk.iter().enumerate() {
+                    let pu = NpPackUniforms {
+                        src_slot: src_slot as i32,
+                        out_tile_idx: (b_idx * NP_PACK_BATCH_TILES + k) as u32,
+                        _pad0: 0,
+                        _pad1: 0,
+                    };
+                    let off = base + k * pack_elem_sz;
+                    pools.pack_uniform_staging[off..off + pack_elem_sz]
+                        .copy_from_slice(bytemuck::bytes_of(&pu));
+                }
+                for k in p_chunk.len()..NP_PACK_BATCH_TILES {
+                    let off = base + k * pack_elem_sz;
+                    pools.pack_uniform_staging[off..off + pack_elem_sz]
+                        .copy_from_slice(inactive_bytes);
+                }
             }
             queue.write_buffer(&pools.pack_uniform_buf, 0, &pools.pack_uniform_staging);
 
@@ -2498,8 +2926,7 @@ impl NaturalPaintTilePools {
                     },
                 );
             }
-            // 2. Single batched compute pass for all GPU Bayer-dithered Rgba16Float -> packed RGBA8
-            //    dispatches (reads color atlas, writes disjoint slices of rgba8_storage — zero UAV hazard!)
+            // 2. Single batched compute pass (16 tiles per dispatch, pure 2D) for GPU Bayer-dithered RGBA8 pack
             {
                 let pack_pipe = pools
                     .pack_pipe
@@ -2509,10 +2936,12 @@ impl NaturalPaintTilePools {
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(pack_pipe);
-                for i in 0..cn {
-                    let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+                for (b_idx, p_chunk) in chunk.chunks(NP_PACK_BATCH_TILES).enumerate() {
+                    let dyn_off = (b_idx as u32) * (NP_PACK_BATCH_BYTES as u32);
+                    let cols = p_chunk.len().min(4) as u32;
+                    let rows = p_chunk.len().div_ceil(4) as u32;
                     cpass.set_bind_group(0, pack_bg, &[dyn_off]);
-                    cpass.dispatch_workgroups(16, 16, 1);
+                    cpass.dispatch_workgroups(cols * 16, rows * 16, 1);
                 }
             }
 

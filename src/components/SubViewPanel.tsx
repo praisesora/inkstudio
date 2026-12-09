@@ -1453,11 +1453,15 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       const el = stageRef.current;
       if (!el) return;
       let persistTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingPersist: (() => void) | null = null;
       const schedulePersist = (fn: () => void) => {
         if (persistTimer !== null) clearTimeout(persistTimer);
+        pendingPersist = fn;
         persistTimer = setTimeout(() => {
           persistTimer = null;
-          fn();
+          const run = pendingPersist;
+          pendingPersist = null;
+          run?.();
         }, 250);
       };
       const handleWheel = (e: WheelEvent) => {
@@ -1545,6 +1549,9 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         if (persistTimer !== null) {
           clearTimeout(persistTimer);
           persistTimer = null;
+          const run = pendingPersist;
+          pendingPersist = null;
+          run?.();
         }
       };
     }, [renderDisplayCanvas]);

@@ -124,7 +124,9 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
   ({ colorMode, isTheater = false, onToggleTheater, onNotify, className = '' }, ref) => {
     const { t, td } = useI18n();
     const hostRef = useRef<HTMLDivElement | null>(null);
+    const canvasHostRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const [sceneReadyVersion, setSceneReadyVersion] = useState(0);
 
     const [webglError, setWebglError] = useState<string | null>(null);
     const [loadingProgress, setLoadingProgress] = useState<{ label: string; progress: number } | null>(
@@ -660,18 +662,22 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
     // =========================================================================
     useEffect(() => {
       const host = hostRef.current;
-      const canvas = canvasRef.current;
-      if (!host || !canvas) return;
+      const canvasHost = canvasHostRef.current;
+      if (!host || !canvasHost) return;
+
+      while (canvasHost.firstChild) {
+        canvasHost.removeChild(canvasHost.firstChild);
+      }
 
       let renderer: THREE.WebGLRenderer;
       try {
         renderer = createSafeWebGLRenderer({
-          canvas,
           alpha: true,
           antialias: true,
           preserveDrawingBuffer: true,
         });
       } catch (err) {
+        setLoadingProgress(null);
         setWebglError(
           err instanceof Error
             ? td(err.message)
@@ -679,6 +685,12 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
         );
         return;
       }
+
+      const canvas = renderer.domElement ?? document.createElement('canvas');
+      canvas.setAttribute('data-testid', 'studio3d-canvas');
+      canvas.className = 'block w-full h-full';
+      canvasHost.appendChild(canvas);
+      canvasRef.current = canvas;
 
       renderer.autoClear = false;
       renderer.shadowMap.enabled = true;
@@ -850,6 +862,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
       );
 
       setWebglError(null);
+      setSceneReadyVersion((v) => v + 1);
 
       const mountedModels = mountedModelsRef.current;
       const mountedLights = mountedLightsRef.current;
@@ -927,6 +940,10 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
         renderer.dispose();
         canvas.width = 0;
         canvas.height = 0;
+        if (canvas.parentNode) {
+          canvas.parentNode.removeChild(canvas);
+        }
+        canvasRef.current = null;
 
         colorRTRef.current = null;
         normalDepthRTRef.current = null;
@@ -1239,7 +1256,10 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
 
     useEffect(() => {
       const modelsRoot = modelsRootRef.current;
-      if (!modelsRoot) return;
+      if (!modelsRoot) {
+        setLoadingProgress(null);
+        return;
+      }
 
       const mounted = mountedModelsRef.current;
       const activeIds = new Set(items.map((i) => i.id));
@@ -1352,8 +1372,9 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
 
       return () => {
         controller.abort();
+        setLoadingProgress(null);
       };
-    }, [items, applyMaterialToEntry, requestRender, syncGizmoAttachment, syncLightRig]);
+    }, [items, sceneReadyVersion, applyMaterialToEntry, requestRender, syncGizmoAttachment, syncLightRig]);
 
     // Sync gizmo whenever selection/mode/space/snap/eyedropper changes
     useEffect(() => {
@@ -1863,11 +1884,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
           eyedropperActive ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
         } ${className}`}
       >
-        <canvas
-          ref={canvasRef}
-          data-testid="studio3d-canvas"
-          className="block w-full h-full"
-        />
+        <div ref={canvasHostRef} className="w-full h-full" />
 
         {/* Interactive Viewport Light Rays & Draggable Handles (Reference Images 1 & 3) */}
         {lighting.interactiveLights && !eyedropperActive && projectedHandles.length > 0 && (

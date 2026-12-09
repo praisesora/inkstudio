@@ -346,49 +346,49 @@ pub fn composite_pigment_over_pixel(
 /// WGSL library implementing exact 8-band Kubelka-Munk + Saunderson + Linear sRGB <-> OKLab
 /// matching the Rust CPU reference functions above.
 pub const PIGMENT_WGSL: &str = r#"
-const KM_WR: array<f32, 8> = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.34, 0.48, 0.18);
-const KM_WG: array<f32, 8> = array<f32, 8>(0.0, 0.0, 0.06, 0.56, 0.38, 0.0, 0.0, 0.0);
-const KM_WB: array<f32, 8> = array<f32, 8>(0.26, 0.66, 0.08, 0.0, 0.0, 0.0, 0.0, 0.0);
-
-const KM_BR: array<f32, 8> = array<f32, 8>(0.240, 0.014, 0.001, 0.001, 0.130, 0.960, 1.000, 1.000);
-const KM_BG: array<f32, 8> = array<f32, 8>(0.001, 0.001, 0.080, 0.995, 1.000, 0.650, 0.015, 0.001);
-const KM_BB: array<f32, 8> = array<f32, 8>(1.000, 1.000, 0.960, 0.520, 0.028, 0.001, 0.001, 0.060);
-const KM_BC: array<f32, 8> = array<f32, 8>(0.850, 0.995, 1.000, 0.995, 0.620, 0.002, 0.001, 0.001);
-const KM_BM: array<f32, 8> = array<f32, 8>(1.000, 0.995, 0.080, 0.001, 0.003, 0.850, 1.000, 1.000);
-const KM_BY: array<f32, 8> = array<f32, 8>(0.004, 0.004, 0.020, 0.980, 1.000, 1.000, 1.000, 1.000);
-
-fn srgb_to_lin_ch(c: f32) -> f32 {
-    let v = clamp(c, 0.0, 1.0);
-    if (v <= 0.04045) { return v / 12.92; }
-    return pow((v + 0.055) / 1.055, 2.4);
-}
-
-fn lin_to_srgb_ch(c: f32) -> f32 {
-    let v = clamp(c, 0.0, 1.0);
-    if (v <= 0.0031308) { return v * 12.92; }
-    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
-}
+// Vectorized 8-band Kubelka-Munk spectral basis curves split into lo (bands 0..3) & hi (bands 4..7):
+// eliminates FXC dynamic const-array indexing & 16 per-band branches while computing the exact same
+// 8-band spectral model as the Rust CPU reference.
+const KM_BR_LO: vec4<f32> = vec4<f32>(0.240, 0.014, 0.001, 0.001);
+const KM_BR_HI: vec4<f32> = vec4<f32>(0.130, 0.960, 1.000, 1.000);
+const KM_BG_LO: vec4<f32> = vec4<f32>(0.001, 0.001, 0.080, 0.995);
+const KM_BG_HI: vec4<f32> = vec4<f32>(1.000, 0.650, 0.015, 0.001);
+const KM_BB_LO: vec4<f32> = vec4<f32>(1.000, 1.000, 0.960, 0.520);
+const KM_BB_HI: vec4<f32> = vec4<f32>(0.028, 0.001, 0.001, 0.060);
+const KM_BC_LO: vec4<f32> = vec4<f32>(0.850, 0.995, 1.000, 0.995);
+const KM_BC_HI: vec4<f32> = vec4<f32>(0.620, 0.002, 0.001, 0.001);
+const KM_BM_LO: vec4<f32> = vec4<f32>(1.000, 0.995, 0.080, 0.001);
+const KM_BM_HI: vec4<f32> = vec4<f32>(0.003, 0.850, 1.000, 1.000);
+const KM_BY_LO: vec4<f32> = vec4<f32>(0.004, 0.004, 0.020, 0.980);
+const KM_BY_HI: vec4<f32> = vec4<f32>(1.000, 1.000, 1.000, 1.000);
 
 fn srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(srgb_to_lin_ch(c.r), srgb_to_lin_ch(c.g), srgb_to_lin_ch(c.b));
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let hi = pow((v + vec3<f32>(0.055)) * (1.0 / 1.055), vec3<f32>(2.4));
+    return select(hi, v * (1.0 / 12.92), v <= vec3<f32>(0.04045));
 }
 
 fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(lin_to_srgb_ch(c.r), lin_to_srgb_ch(c.g), lin_to_srgb_ch(c.b));
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let hi = 1.055 * pow(max(v, vec3<f32>(1e-12)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, v * 12.92, v <= vec3<f32>(0.0031308));
 }
 
 fn cbrt_pos(x: f32) -> f32 {
-    return select(0.0, pow(x, 1.0 / 3.0), x > 1e-12);
+    return select(0.0, pow(max(x, 1e-12), 1.0 / 3.0), x > 1e-12);
 }
 
 fn lin_rgb_to_oklab(c: vec3<f32>) -> vec3<f32> {
-    let l = cbrt_pos(0.41222147 * c.r + 0.53633255 * c.g + 0.05144599 * c.b);
-    let m = cbrt_pos(0.21190350 * c.r + 0.68069955 * c.g + 0.10739696 * c.b);
-    let s = cbrt_pos(0.08830246 * c.r + 0.28171884 * c.g + 0.62997870 * c.b);
+    let lms = vec3<f32>(
+        0.41222147 * c.r + 0.53633255 * c.g + 0.05144599 * c.b,
+        0.21190350 * c.r + 0.68069955 * c.g + 0.10739696 * c.b,
+        0.08830246 * c.r + 0.28171884 * c.g + 0.62997870 * c.b,
+    );
+    let r = select(vec3<f32>(0.0), pow(max(lms, vec3<f32>(1e-12)), vec3<f32>(1.0 / 3.0)), lms > vec3<f32>(1e-12));
     return vec3<f32>(
-        0.21045426 * l + 0.79361778 * m - 0.00407205 * s,
-        1.97799850 * l - 2.42859220 * m + 0.45059370 * s,
-        0.02590404 * l + 0.78277177 * m - 0.80867577 * s,
+        0.21045426 * r.x + 0.79361778 * r.y - 0.00407205 * r.z,
+        1.97799850 * r.x - 2.42859220 * r.y + 0.45059370 * r.z,
+        0.02590404 * r.x + 0.78277177 * r.y - 0.80867577 * r.z,
     );
 }
 
@@ -413,56 +413,67 @@ fn mix_oklab_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32) -> vec3<f32> {
     return lin_to_srgb(oklab_to_lin_rgb(mix(lab1, lab2, f)));
 }
 
-fn km_measured_to_internal(rm: f32) -> f32 {
-    let x = max(0.0, (rm - 0.0052) * 1.00522718);
-    let ri = x / (0.62 + 0.38 * x);
-    return 0.0004 + ri * 0.9986;
+fn km_measured_to_internal_v3(rm: vec3<f32>) -> vec3<f32> {
+    let x = max(vec3<f32>(0.0), (rm - vec3<f32>(0.0052)) * 1.00522718);
+    let ri = x / (vec3<f32>(0.62) + 0.38 * x);
+    return vec3<f32>(0.0004) + ri * 0.9986;
 }
 
-fn km_internal_to_measured(ri: f32) -> f32 {
-    let r = clamp((ri - 0.0004) * 1.00140196, 0.0, 1.0);
-    let x = (0.62 * r) / max(0.0001, 1.0 - 0.38 * r);
-    return 0.0052 + 0.9948 * x;
+fn km_internal_to_measured_v4(ri: vec4<f32>) -> vec4<f32> {
+    let r = clamp((ri - vec4<f32>(0.0004)) * 1.00140196, vec4<f32>(0.0), vec4<f32>(1.0));
+    let x = (0.62 * r) / max(vec4<f32>(0.0001), vec4<f32>(1.0) - 0.38 * r);
+    return vec4<f32>(0.0052) + 0.9948 * x;
 }
 
-fn km_band_refl(ir: vec3<f32>, i: u32) -> f32 {
-    if (ir.r <= ir.g && ir.r <= ir.b) {
-        if (ir.g <= ir.b) {
-            return ir.r + (ir.g - ir.r) * KM_BC[i] + (ir.b - ir.g) * KM_BB[i];
-        }
-        return ir.r + (ir.b - ir.r) * KM_BC[i] + (ir.g - ir.b) * KM_BG[i];
-    } else if (ir.g <= ir.r && ir.g <= ir.b) {
-        if (ir.r <= ir.b) {
-            return ir.g + (ir.r - ir.g) * KM_BM[i] + (ir.b - ir.r) * KM_BB[i];
-        }
-        return ir.g + (ir.b - ir.g) * KM_BM[i] + (ir.r - ir.b) * KM_BR[i];
-    } else {
-        if (ir.r <= ir.g) {
-            return ir.b + (ir.r - ir.b) * KM_BY[i] + (ir.g - ir.r) * KM_BG[i];
-        }
-        return ir.b + (ir.g - ir.b) * KM_BY[i] + (ir.r - ir.g) * KM_BR[i];
-    }
+struct KmSpec8 {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+};
+
+// Branchless 8-band spectral decomposition: 100% identical to the 6-sector RGB ordering in the
+// Rust reference, with ZERO branches (fast FXC compilation + zero SIMD warp divergence).
+fn km_spectral_refl_8(ir: vec3<f32>) -> KmSpec8 {
+    let lo_c = min(min(ir.r, ir.g), ir.b);
+    let hi_c = max(max(ir.r, ir.g), ir.b);
+    let mid_c = ir.r + ir.g + ir.b - lo_c - hi_c;
+    let d1 = max(0.0, mid_c - lo_c);
+    let d2 = max(0.0, hi_c - mid_c);
+
+    let is_lo_r = (ir.r <= ir.g) && (ir.r <= ir.b);
+    let is_lo_g = !is_lo_r && (ir.g <= ir.b);
+    let sec_lo = select(select(KM_BY_LO, KM_BM_LO, is_lo_g), KM_BC_LO, is_lo_r);
+    let sec_hi = select(select(KM_BY_HI, KM_BM_HI, is_lo_g), KM_BC_HI, is_lo_r);
+
+    let is_hi_r = (ir.r >= ir.g) && (ir.r >= ir.b);
+    let is_hi_g = !is_hi_r && (ir.g >= ir.b);
+    let pri_lo = select(select(KM_BB_LO, KM_BG_LO, is_hi_g), KM_BR_LO, is_hi_r);
+    let pri_hi = select(select(KM_BB_HI, KM_BG_HI, is_hi_g), KM_BR_HI, is_hi_r);
+
+    let lo = clamp(vec4<f32>(lo_c) + d1 * sec_lo + d2 * pri_lo, vec4<f32>(0.0004), vec4<f32>(0.9995));
+    let hi = clamp(vec4<f32>(lo_c) + d1 * sec_hi + d2 * pri_hi, vec4<f32>(0.0004), vec4<f32>(0.9995));
+    return KmSpec8(lo, hi);
 }
 
-// Inverse KM in cancellation-free form (`1 + k - sqrt(k^2 + 2k)` loses ~25% precision for
-// near-black pigments in f32, which showed up as banding & speckle in dark mixes).
-fn km_reflectance(ks: f32) -> f32 {
-    let k = max(ks, 0.0);
-    return 1.0 / (1.0 + k + sqrt(k * k + 2.0 * k));
-}
-
-fn km_mix_band_val(r1: f32, r2: f32, w1: f32, w2: f32) -> f32 {
-    let c1 = clamp(r1, 0.0004, 0.9995);
-    let c2 = clamp(r2, 0.0004, 0.9995);
-    let d1 = 1.0 - c1;
-    let d2 = 1.0 - c2;
-    let ks1 = (d1 * d1) / (2.0 * c1);
-    let ks2 = (d2 * d2) / (2.0 * c2);
-    let u1 = cbrt_pos(ks1);
-    let u2 = cbrt_pos(ks2);
-    let um = max(0.0, u1 * w1 + u2 * w2);
+// Inverse KM in cancellation-free vectorized form (`1 / (1 + k + sqrt(k^2 + 2k))`).
+fn km_mix_band_v4(r1: vec4<f32>, r2: vec4<f32>, w1: f32, w2: f32) -> vec4<f32> {
+    let d1 = vec4<f32>(1.0) - r1;
+    let d2 = vec4<f32>(1.0) - r2;
+    let ks1 = (d1 * d1) / (2.0 * r1);
+    let ks2 = (d2 * d2) / (2.0 * r2);
+    let u1 = select(vec4<f32>(0.0), pow(max(ks1, vec4<f32>(1e-12)), vec4<f32>(1.0 / 3.0)), ks1 > vec4<f32>(1e-12));
+    let u2 = select(vec4<f32>(0.0), pow(max(ks2, vec4<f32>(1e-12)), vec4<f32>(1.0 / 3.0)), ks2 > vec4<f32>(1e-12));
+    let um = max(vec4<f32>(0.0), u1 * w1 + u2 * w2);
     let ks = um * um * um;
-    return km_internal_to_measured(km_reflectance(ks));
+    let refl = vec4<f32>(1.0) / (vec4<f32>(1.0) + ks + sqrt(ks * ks + 2.0 * ks));
+    return km_internal_to_measured_v4(refl);
+}
+
+fn km_project_rgb(lo: vec4<f32>, hi: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        hi.y * 0.34 + hi.z * 0.48 + hi.w * 0.18,
+        lo.z * 0.06 + lo.w * 0.56 + hi.x * 0.38,
+        lo.x * 0.26 + lo.y * 0.66 + lo.z * 0.08,
+    );
 }
 
 fn mix_pigments_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec3<f32> {
@@ -480,8 +491,8 @@ fn mix_pigments_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec
 
     let l1 = srgb_to_lin(c1);
     let l2 = srgb_to_lin(c2);
-    let ir1 = vec3<f32>(km_measured_to_internal(l1.r), km_measured_to_internal(l1.g), km_measured_to_internal(l1.b));
-    let ir2 = vec3<f32>(km_measured_to_internal(l2.r), km_measured_to_internal(l2.g), km_measured_to_internal(l2.b));
+    let ir1 = km_measured_to_internal_v3(l1);
+    let ir2 = km_measured_to_internal_v3(l2);
 
     let lum1 = dot(l1, vec3<f32>(0.2126, 0.7152, 0.0722));
     let lum2 = dot(l2, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -495,20 +506,13 @@ fn mix_pigments_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec
     let w1 = (inv_t * sc1) / max(0.000001, inv_t * sc1 + ct * sc2);
     let w2 = 1.0 - w1;
 
-    var b1 = vec3<f32>(0.0);
-    var b2 = vec3<f32>(0.0);
-    var m_base = vec3<f32>(0.0);
-    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        let r1 = clamp(km_band_refl(ir1, i), 0.0004, 0.9995);
-        let r2 = clamp(km_band_refl(ir2, i), 0.0004, 0.9995);
-        let rm1 = km_internal_to_measured(r1);
-        let rm2 = km_internal_to_measured(r2);
-        let rm_m = km_mix_band_val(r1, r2, w1, w2);
-        let w_rgb = vec3<f32>(KM_WR[i], KM_WG[i], KM_WB[i]);
-        b1 = b1 + w_rgb * rm1;
-        b2 = b2 + w_rgb * rm2;
-        m_base = m_base + w_rgb * rm_m;
-    }
+    let s1 = km_spectral_refl_8(ir1);
+    let s2 = km_spectral_refl_8(ir2);
+    let b1 = km_project_rgb(km_internal_to_measured_v4(s1.lo), km_internal_to_measured_v4(s1.hi));
+    let b2 = km_project_rgb(km_internal_to_measured_v4(s2.lo), km_internal_to_measured_v4(s2.hi));
+    let m_lo = km_mix_band_v4(s1.lo, s2.lo, w1, w2);
+    let m_hi = km_mix_band_v4(s1.hi, s2.hi, w1, w2);
+    let m_base = km_project_rgb(m_lo, m_hi);
 
     let res1 = l1 - b1;
     let res2 = l2 - b2;

@@ -916,9 +916,44 @@ fn spawn_memory_pager_worker(
     let worker = std::thread::Builder::new()
         .name("inkstudio-memory-pager".to_string())
         .spawn(move || {
-            const IDLE_LZ4_INTERVAL: Duration = Duration::from_secs(4);
-            const IDLE_LZ4_BATCH_TILES: usize = 64;
-            const IDLE_LZ4_MAX_BATCHES_PER_WAKE: usize = 4;
+            const IDLE_LZ4_INTERVAL: Duration = Duration::from_millis(1500);
+            const IDLE_LZ4_BATCH_TILES: usize = 128;
+            const IDLE_LZ4_MAX_BATCHES_PER_WAKE: usize = 8;
+
+            let run_idle_lz4 = |max_batches: usize| {
+                for _ in 0..max_batches {
+                    if stroke_active.load(Ordering::Acquire) || !rx.is_empty() {
+                        break;
+                    }
+                    let idle_plan = {
+                        let mgr = documents.read();
+                        mgr.plan_idle_lz4_demotions(IDLE_LZ4_BATCH_TILES)
+                    };
+                    let Some(plan) = idle_plan else {
+                        break;
+                    };
+                    match TieredMemoryManager::execute_demotion_plan(plan) {
+                        Ok(batch) => {
+                            let newly_incompressible =
+                                documents.read().finalize_executed_demotions(&batch);
+                            if batch.replacements.is_empty() {
+                                if newly_incompressible == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if !stroke_active.load(Ordering::Acquire) {
+                                let mut mgr = documents.write();
+                                let _ = mgr.apply_executed_demotions(batch);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[ink-engine] idle LZ4 compression failed: {err}");
+                            break;
+                        }
+                    }
+                }
+            };
 
             loop {
                 let is_idle_tick = match rx.recv_timeout(IDLE_LZ4_INTERVAL) {
@@ -936,43 +971,9 @@ fn spawn_memory_pager_worker(
 
                 if is_idle_tick {
                     // Proactive idle L2 LZ4 compression of cold unshared history / hidden /
-                    // inactive-tab raw tiles in bounded off-lock batches (reclaims 8x-12x RAM
-                    // even when well below 80% of a 16-32 GB budget, yielding instantly on stroke).
-                    for _ in 0..IDLE_LZ4_MAX_BATCHES_PER_WAKE {
-                        if stroke_active.load(Ordering::Acquire) || !rx.is_empty() {
-                            break;
-                        }
-                        let idle_plan = {
-                            let mgr = documents.read();
-                            mgr.plan_idle_lz4_demotions(IDLE_LZ4_BATCH_TILES)
-                        };
-                        let Some(plan) = idle_plan else {
-                            break;
-                        };
-                        match TieredMemoryManager::execute_demotion_plan(plan) {
-                            Ok(batch) => {
-                                let newly_incompressible =
-                                    documents.read().finalize_executed_demotions(&batch);
-                                if batch.replacements.is_empty() {
-                                    // Nothing shrank: skip the write lock entirely. Stop this
-                                    // wake unless new incompressible tiles were just recorded
-                                    // (then the next plan picks different candidates).
-                                    if newly_incompressible == 0 {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                if !stroke_active.load(Ordering::Acquire) {
-                                    let mut mgr = documents.write();
-                                    let _ = mgr.apply_executed_demotions(batch);
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("[ink-engine] idle LZ4 compression failed: {err}");
-                                break;
-                            }
-                        }
-                    }
+                    // inactive-tab / excess non-active raw tiles in bounded parallel off-lock
+                    // batches (reclaims 8x-12x RAM even well below 80% of a 16-32 GB budget).
+                    run_idle_lz4(IDLE_LZ4_MAX_BATCHES_PER_WAKE);
                     continue;
                 }
 
@@ -983,7 +984,7 @@ fn spawn_memory_pager_worker(
                 };
 
                 // Phase 2: ZERO locks held during LZ4 compression and L3 arena disk I/O!
-                if let Some(plan) = plan {
+                let ran_budget_plan = if let Some(plan) = plan {
                     match TieredMemoryManager::execute_demotion_plan(plan) {
                         Ok(batch) => {
                             documents.read().finalize_executed_demotions(&batch);
@@ -997,7 +998,10 @@ fn spawn_memory_pager_worker(
                             eprintln!("[ink-engine] background memory pager failed: {err}");
                         }
                     }
-                }
+                    true
+                } else {
+                    false
+                };
 
                 // Phase 4: Reclaim dead/orphaned L3 scratch arena blocks off-lock
                 let (live_paged, scratch) = {
@@ -1006,6 +1010,13 @@ fn spawn_memory_pager_worker(
                 };
                 for (session_id, live_keys) in live_paged {
                     let _ = scratch.retain_session_tiles(&session_id, &live_keys);
+                }
+
+                // Don't starve cold history LZ4 compression during continuous drawing!
+                // When below the 80% hard budget, still compress 2 fast parallel batches (~10 ms)
+                // of newly-cold history tiles if the user isn't mid-stroke.
+                if !ran_budget_plan && !stroke_active.load(Ordering::Acquire) {
+                    run_idle_lz4(2);
                 }
             }
         })
@@ -1172,6 +1183,8 @@ struct EngineThreadState {
     camera_settle_warmup_deadline_ms: Option<f64>,
     skipped_retry_after_ms: f64,
     compositor_trimmed_since_last_present: bool,
+    deep_idle_trimmed_since_last_present: bool,
+    needs_idle_gpu_poll: bool,
     last_camera_emit_ms: f64,
     last_diag_emit_ms: f64,
     last_pointer_stat_ms: f64,
@@ -1331,6 +1344,8 @@ impl EngineThreadState {
             camera_settle_warmup_deadline_ms: None,
             skipped_retry_after_ms: 0.0,
             compositor_trimmed_since_last_present: false,
+            deep_idle_trimmed_since_last_present: false,
+            needs_idle_gpu_poll: false,
             last_camera_emit_ms: 0.0,
             last_diag_emit_ms: now,
             last_pointer_stat_ms: 0.0,
@@ -1734,10 +1749,15 @@ impl EngineThreadState {
         });
     }
 
-    fn sample_segments_to_points(segs: &[CubicBezierSegment], out: &mut Vec<StrokePoint>) {
+    fn sample_segments_to_points(
+        segs: &[CubicBezierSegment],
+        brush_size: f32,
+        out: &mut Vec<StrokePoint>,
+    ) {
+        let target_step = (brush_size as f64 * 0.04).clamp(3.5, 24.0);
         for seg in segs {
             let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
-            let steps = ((chord / 3.5).ceil() as usize).clamp(2, 16);
+            let steps = ((chord / target_step).ceil() as usize).clamp(2, 16);
             for s in 1..=steps {
                 let t = s as f64 / steps as f64;
                 let (x, y, _, _) = seg.eval_pos_tangent(t);
@@ -1766,7 +1786,8 @@ impl EngineThreadState {
         brush_size: f32,
         out: &mut Vec<StrokePoint>,
     ) {
-        let target_step = (brush_size as f64 * 0.16).clamp(3.0, 12.0);
+        let max_step = (brush_size as f64 * 0.14).clamp(12.0, 96.0);
+        let target_step = (brush_size as f64 * 0.16).clamp(3.0, max_step);
         for seg in segs {
             let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
             let steps = ((chord / target_step).ceil() as usize).clamp(2, 24);
@@ -2244,7 +2265,11 @@ impl EngineThreadState {
                 if let Some(pt) = initial_point {
                     self.pending_ribbon_pts.push(pt);
                 }
-                Self::sample_segments_to_points(sealed_segments, &mut self.pending_ribbon_pts);
+                Self::sample_segments_to_points(
+                    sealed_segments,
+                    active.brush.size,
+                    &mut self.pending_ribbon_pts,
+                );
             }
             ActiveStrokeKind::NaturalPaint { .. } => {
                 if let Some(pt) = initial_point {
@@ -2801,7 +2826,7 @@ impl EngineThreadState {
                     if let Some(&first_pt) = finalized_points.first() {
                         pts.push(first_pt);
                     }
-                    Self::sample_segments_to_points(&segs, &mut pts);
+                    Self::sample_segments_to_points(&segs, active.brush.size, &mut pts);
                     self.renderer.begin_gpu_stroke(
                         doc_w,
                         doc_h,
@@ -3397,12 +3422,16 @@ impl EngineThreadState {
                     if let Some(layer) = doc.layer(&work.layer_id) {
                         let mono_thresh =
                             crate::memory::layer_mono_mipmap_threshold(layer, doc.color_mode);
-                        self.renderer.regenerate_layer_mipmaps_from_dirty_with_mono(
+                        let active_lod = crate::compositor::select_lod_for_zoom(
+                            self.camera.zoom * self.viewport.dpr.max(0.5),
+                        );
+                        self.renderer.update_layer_mipmaps_for_active_lod(
                             &work.doc_id,
                             &work.layer_id,
                             &layer.grid,
                             &work.dirty_lods,
                             &work.cleared_coords,
+                            active_lod,
                             mono_thresh,
                             Some(work.scratch.as_ref()),
                         );
@@ -4034,12 +4063,14 @@ impl EngineThreadState {
                             // transient VRAM immediately while hidden/minimized.
                             self.renderer.commit_surface_viewport_unconditional();
                             self.viewport_commit_pending = false;
-                            self.renderer.trim_compositor_on_idle();
+                            self.renderer.trim_deep_idle();
                             let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                             if !evicted.is_empty() {
                                 self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
                             }
                             self.compositor_trimmed_since_last_present = true;
+                            self.deep_idle_trimmed_since_last_present = true;
+                            self.needs_idle_gpu_poll = true;
                             *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
                         } else {
                             self.viewport_commit_pending = true;
@@ -5234,6 +5265,8 @@ impl EngineThreadState {
                 self.dirty = false;
                 self.skipped_retry_after_ms = 0.0;
                 self.compositor_trimmed_since_last_present = false;
+                self.deep_idle_trimmed_since_last_present = false;
+                self.needs_idle_gpu_poll = true;
 
                 let after_ms = clock::now_ms();
                 if self.has_selection_cache.load(Ordering::Relaxed) {
@@ -5581,26 +5614,50 @@ impl EngineThreadState {
             || (self.last_present_ms > 0.0 && idle_elapsed_ms >= IDLE_DISPLAY_TIMEOUT_MS);
         let idle_changed = is_idle != self.was_idle_diag;
 
-        // Separate lightweight idle power sleep (350 ms) from aggressive VRAM trimming (20 s
-        // hysteresis or >= 90% GPU VRAM pressure) so short pauses between strokes NEVER evict
-        // warm compositor stack caches or stutter on next pen-down!
-        if !self.compositor_trimmed_since_last_present
-            && self.total_frames > 0
-            && !self.is_any_stroke_active()
-            && !self.navigator.is_active()
-        {
-            let pool_stats = self.renderer.gpu_pool_stats();
-            let vram_high = pool_stats.capacity_bytes > 0
-                && pool_stats.used_bytes.saturating_mul(10)
-                    >= pool_stats.capacity_bytes.saturating_mul(9);
-            if idle_elapsed_ms >= IDLE_VRAM_TRIM_HYSTERESIS_MS || (is_idle && vram_high) {
-                self.renderer.trim_compositor_on_idle();
+        // Tier 1 (350 ms idle + >= 90% VRAM): trim transient brush/compositor caches without
+        // evicting warm document tiles. Tier 2 (20 s deep idle): ALSO compact an oversized
+        // GpuTilePool (> 128 MiB) back to baseline so idle UMA/RAM footprint stays minimal.
+        if self.total_frames > 0 && !self.is_any_stroke_active() && !self.navigator.is_active() {
+            if !self.deep_idle_trimmed_since_last_present
+                && idle_elapsed_ms >= IDLE_VRAM_TRIM_HYSTERESIS_MS
+            {
+                self.renderer.trim_deep_idle();
                 let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                 if !evicted.is_empty() {
                     self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
                 }
                 *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
                 self.compositor_trimmed_since_last_present = true;
+                self.deep_idle_trimmed_since_last_present = true;
+                self.needs_idle_gpu_poll = true;
+            } else if !self.compositor_trimmed_since_last_present && is_idle {
+                let pool_stats = self.renderer.gpu_pool_stats();
+                let vram_high = pool_stats.capacity_bytes > 0
+                    && pool_stats.used_bytes.saturating_mul(10)
+                        >= pool_stats.capacity_bytes.saturating_mul(9);
+                if vram_high {
+                    self.renderer.trim_compositor_on_idle();
+                    let evicted = self.renderer.drain_evicted_brush_texture_hashes();
+                    if !evicted.is_empty() {
+                        self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
+                    }
+                    *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+                    self.compositor_trimmed_since_last_present = true;
+                    self.needs_idle_gpu_poll = true;
+                }
+            }
+        }
+
+        // Reclaim completed GPU submissions & dropped textures while idle so OS private bytes
+        // drop promptly after strokes/renders without stalling active drawing frames!
+        if self.needs_idle_gpu_poll
+            && !self.dirty
+            && !self.is_any_stroke_active()
+            && !self.navigator.is_active()
+            && idle_elapsed_ms >= 200.0
+        {
+            if self.renderer.poll_reclaim_idle() {
+                self.needs_idle_gpu_poll = false;
             }
         }
 

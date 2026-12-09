@@ -641,6 +641,10 @@ struct DabComputeUniforms {{
     range: vec4<i32>,
 }};
 
+struct DabComputeBatch {{
+    jobs: array<DabComputeUniforms, 16>,
+}};
+
 struct GpuBrushDab {{
     pos_size: vec4<f32>,
     rot_tip: vec4<f32>,
@@ -649,7 +653,7 @@ struct GpuBrushDab {{
     extra: vec4<f32>,
 }};
 
-@group(0) @binding(0) var<uniform> u: DabComputeUniforms;
+@group(0) @binding(0) var<uniform> batch: DabComputeBatch;
 @group(0) @binding(1) var<storage, read> dabs: array<GpuBrushDab>;
 @group(0) @binding(2) var acc_pool: texture_2d_array<f32>;
 @group(0) @binding(3) var tip_tex_array: texture_2d_array<f32>;
@@ -669,6 +673,7 @@ var<workgroup> wg_mask: array<atomic<u32>, 8>;
 var<workgroup> wg_dab_count: u32;
 
 fn composite_dab(
+    u: DabComputeUniforms,
     acc_in: vec4<f32>,
     dab: GpuBrushDab,
     doc_coord: vec2<f32>,
@@ -845,8 +850,20 @@ fn cs_stamp(
     @builtin(local_invocation_index) lidx: u32,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {{
-    let px = wid.xy * 16u + lid.xy;
+    let tile_col = wid.x >> 4u;
+    let tile_row = wid.y >> 4u;
+    if (tile_col >= 4u || tile_row >= 4u) {{
+        return;
+    }}
+    let tile_idx = tile_row * 4u + tile_col;
+    let u = batch.jobs[tile_idx];
+    if (u.range.z < 0) {{
+        return;
+    }}
+    let local_wg = vec2<u32>(wid.x & 15u, wid.y & 15u);
+    let px = local_wg * 16u + lid.xy;
     let xy = vec2<i32>(px);
+    let out_xy = vec2<i32>(i32(tile_col * 256u + px.x), i32(tile_row * 256u + px.y));
     let tile_origin = u.tile_origin_doc;
     let doc_coord = tile_origin + vec2<f32>(px) + vec2<f32>(0.5);
 
@@ -869,7 +886,7 @@ fn cs_stamp(
     );
     let tip_dims = vec2<f32>(textureDimensions(tip_tex_array, 0));
     let max_layer = max(1u, u.flags2.y) - 1u;
-    let wg_min = tile_origin + vec2<f32>(wid.xy * 16u);
+    let wg_min = tile_origin + vec2<f32>(local_wg * 16u);
     let wg_max = wg_min + vec2<f32>(16.0);
     let dab_start = u32(max(0, u.range.y));
     let dab_count_u = u32(max(0, u.range.z));
@@ -913,6 +930,7 @@ fn cs_stamp(
                     let b = firstTrailingBit(bits);
                     bits = bits & (bits - 1u);
                     acc = composite_dab(
+                        u,
                         acc,
                         dabs[dab_start + base + w * 32u + b],
                         doc_coord,
@@ -927,7 +945,7 @@ fn cs_stamp(
         workgroupBarrier();
     }}
 
-    textureStore(out_tile, xy, acc);
+    textureStore(out_tile, out_xy, acc);
 }}
 "#
     )
@@ -1072,7 +1090,11 @@ struct StrokePostUniforms {{
     extra_flags: vec4<u32>,
 }};
 
-@group(0) @binding(0) var<uniform> u: StrokePostUniforms;
+struct StrokePostBatch {{
+    jobs: array<StrokePostUniforms, 16>,
+}};
+
+@group(0) @binding(0) var<uniform> batch: StrokePostBatch;
 @group(0) @binding(1) var primary_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var secondary_pool: texture_2d_array<f32>;
 @group(0) @binding(3) var paper_tex: texture_2d<f32>;
@@ -1085,10 +1107,20 @@ struct StrokePostUniforms {{
 
 @compute @workgroup_size(16, 16, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 256u || gid.y >= 256u) {{
+    let tile_col = gid.x >> 8u;
+    let tile_row = gid.y >> 8u;
+    if (tile_col >= 4u || tile_row >= 4u) {{
         return;
     }}
-    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
+    let tile_idx = tile_row * 4u + tile_col;
+    let u = batch.jobs[tile_idx];
+    if (u.extra_flags.w != 0u) {{
+        return;
+    }}
+    let local_x = gid.x & 255u;
+    let local_y = gid.y & 255u;
+    let xy = vec2<i32>(i32(local_x), i32(local_y));
+    let out_xy = vec2<i32>(i32(gid.x), i32(gid.y));
     let p_px = select(vec4<f32>(0.0), textureLoad(primary_pool, xy, u.slots.x, 0), u.slots.x >= 0);
     let s_px = select(vec4<f32>(0.0), textureLoad(secondary_pool, xy, u.slots.y, 0), u.slots.y >= 0);
 
@@ -1111,7 +1143,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     // and frozen `stroke_angle_rad` (eliminating 256px tile seams & mid-stroke grain swimming!),
     // and drives `emphasize_density` from per-pixel `out_a` rather than drifting global `avg_pressure`.
     if (u.paper_flags.x != 0u && u.grain_strength > 0.001 && out_a > 0.0005) {{
-        let doc_coord = u.tile_origin_doc + vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5);
+        let doc_coord = u.tile_origin_doc + vec2<f32>(f32(local_x) + 0.5, f32(local_y) + 0.5);
         let rel = doc_coord - u.stroke_origin_doc;
         let cs = cos(-u.stroke_angle_rad);
         let sn = sin(-u.stroke_angle_rad);
@@ -1148,9 +1180,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
     out_a = clamp(out_a, 0.0, 1.0);
     if (out_a <= 0.0005) {{
-        textureStore(out_tile, xy, vec4<f32>(0.0));
+        textureStore(out_tile, out_xy, vec4<f32>(0.0));
     }} else {{
-        textureStore(out_tile, xy, vec4<f32>(rgb * out_a, out_a));
+        textureStore(out_tile, out_xy, vec4<f32>(rgb * out_a, out_a));
     }}
 }}
 "#
@@ -1188,14 +1220,21 @@ struct WetEdgeUniforms {{
     params: vec4<f32>,
 }};
 
-@group(0) @binding(0) var<uniform> u: WetEdgeUniforms;
+struct WetEdgeBatch {{
+    jobs: array<WetEdgeUniforms, 4>,
+}};
+
+@group(0) @binding(0) var<uniform> batch: WetEdgeBatch;
 @group(0) @binding(1) var src_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var padded_in: texture_2d<f32>;
 @group(0) @binding(3) var out_tex: texture_storage_2d<rgba16float, write>;
 
+var<workgroup> sh_w: array<f32, 31>;
+var<workgroup> sh_strip: array<f32, 512>;
+
 {OKLAB_WET_EDGE_WGSL}
 
-fn neighbor_slot(ox: i32, oy: i32) -> i32 {{
+fn neighbor_slot(u: WetEdgeUniforms, ox: i32, oy: i32) -> i32 {{
     let idx = (oy + 1) * 3 + (ox + 1);
     switch (idx) {{
         case 0: {{ return u.n0.x; }}
@@ -1210,7 +1249,7 @@ fn neighbor_slot(ox: i32, oy: i32) -> i32 {{
     }}
 }}
 
-fn load_src_with_neighbors(px: i32, py: i32) -> vec4<f32> {{
+fn load_src_alpha(u: WetEdgeUniforms, px: i32, py: i32) -> f32 {{
     var ox = 0;
     var lx = px;
     if (lx < 0) {{
@@ -1231,69 +1270,130 @@ fn load_src_with_neighbors(px: i32, py: i32) -> vec4<f32> {{
         ly -= 256;
     }}
 
-    let slot = neighbor_slot(ox, oy);
+    let slot = neighbor_slot(u, ox, oy);
     if (slot < 0) {{
-        return vec4<f32>(0.0);
+        return 0.0;
     }}
-    return textureLoad(src_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), slot, 0);
+    return textureLoad(src_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), slot, 0).a;
 }}
 
-// Pass 1: Horizontal separable Gaussian alpha blur over 320×320 padded window (pad = 32 px, r <= 30).
-@compute @workgroup_size(16, 16, 1)
-fn cs_wet_horiz(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 320u || gid.y >= 320u) {{
+// Pass 1: Batched (up to 4 tiles horizontally in 1024x320) SLM-accelerated horizontal Gaussian
+// alpha blur over exact `256 x (256 + 2*r)` active strip (zero wasted X-padding columns,
+// 30x fewer texture loads, 256x fewer exp() calls!).
+@compute @workgroup_size(64, 4, 1)
+fn cs_wet_horiz(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let tile_idx = wid.x >> 2u;
+    if (tile_idx >= 4u) {{
         return;
     }}
-    let px = i32(gid.x) - 32;
-    let py = i32(gid.y) - 32;
+    let u = batch.jobs[tile_idx];
+    if (u.n2.z != 0) {{
+        return;
+    }}
     let r = clamp(u.n2.y, 1, 30);
     let sigma = max(0.8, f32(r) * 0.5);
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-
-    var sum_a = 0.0;
-    var sum_w = 0.0;
-    for (var dx = -r; dx <= r; dx += 1) {{
-        let w = exp(-f32(dx * dx) * inv_2s2);
-        let s = load_src_with_neighbors(px + dx, py);
-        sum_a += s.a * w;
-        sum_w += w;
+    if (lidx <= u32(r)) {{
+        sh_w[lidx] = exp(-f32(lidx * lidx) * inv_2s2);
     }}
-    let blur_a = sum_a / max(1e-5, sum_w);
-    textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(blur_a, 0.0, 0.0, 1.0));
-}}
 
-// Pass 2: Vertical separable Gaussian alpha blur + OKLab watercolor inner-rim darkening & alpha boost.
-@compute @workgroup_size(16, 16, 1)
-fn cs_wet_vert(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 256u || gid.y >= 256u) {{
+    let local_x0 = (wid.x & 3u) * 64u;
+    let py_row = wid.y * 4u + lid.y;
+    let py = i32(py_row) - r;
+    let row_valid = py_row < (256u + u32(2 * r));
+    let span = 64u + u32(2 * r);
+    let row_base = lid.y * 128u;
+    if (row_valid) {{
+        sh_strip[row_base + lid.x] = load_src_alpha(u, i32(local_x0) - r + i32(lid.x), py);
+        let s2 = lid.x + 64u;
+        if (s2 < span) {{
+            sh_strip[row_base + s2] = load_src_alpha(u, i32(local_x0) - r + i32(s2), py);
+        }}
+    }}
+    workgroupBarrier();
+
+    if (!row_valid) {{
         return;
     }}
-    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
+
+    let center = i32(lid.x) + r;
+    var sum_a = sh_strip[row_base + u32(center)] * sh_w[0u];
+    var sum_w = sh_w[0u];
+    for (var d = 1; d <= r; d += 1) {{
+        let w = sh_w[u32(d)];
+        sum_a += (sh_strip[row_base + u32(center - d)] + sh_strip[row_base + u32(center + d)]) * w;
+        sum_w += 2.0 * w;
+    }}
+    let blur_a = sum_a / max(1e-5, sum_w);
+    let out_x = i32(tile_idx * 256u + local_x0 + lid.x);
+    let out_y = py + 32;
+    textureStore(out_tex, vec2<i32>(out_x, out_y), vec4<f32>(blur_a, 0.0, 0.0, 1.0));
+}}
+
+// Pass 2: Batched (up to 4 tiles horizontally in 1024x256) SLM-accelerated vertical Gaussian
+// alpha blur + OKLab watercolor inner-rim darkening & alpha boost.
+@compute @workgroup_size(4, 64, 1)
+fn cs_wet_vert(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let tile_idx = wid.x >> 6u;
+    if (tile_idx >= 4u) {{
+        return;
+    }}
+    let u = batch.jobs[tile_idx];
+    if (u.n2.z != 0) {{
+        return;
+    }}
+    let r = clamp(u.n2.y, 1, 30);
+    let sigma = max(0.8, f32(r) * 0.5);
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    if (lidx <= u32(r)) {{
+        sh_w[lidx] = exp(-f32(lidx * lidx) * inv_2s2);
+    }}
+
+    let local_x = (wid.x & 63u) * 4u + lid.x;
+    let local_y0 = wid.y * 64u;
+    let local_y = local_y0 + lid.y;
+    let pad_x = i32(tile_idx * 256u + local_x);
+    let span = 64u + u32(2 * r);
+    let col_base = lid.x * 128u;
+
+    let py1 = i32(local_y0) - r + i32(lid.y) + 32;
+    sh_strip[col_base + lid.y] = textureLoad(padded_in, vec2<i32>(pad_x, py1), 0).r;
+    let s2 = lid.y + 64u;
+    if (s2 < span) {{
+        let py2 = i32(local_y0) - r + i32(s2) + 32;
+        sh_strip[col_base + s2] = textureLoad(padded_in, vec2<i32>(pad_x, py2), 0).r;
+    }}
+    workgroupBarrier();
+
+    let xy = vec2<i32>(i32(local_x), i32(local_y));
+    let out_xy = vec2<i32>(pad_x, i32(local_y));
     let center_slot = u.n1.x;
     if (center_slot < 0) {{
-        textureStore(out_tex, xy, vec4<f32>(0.0));
+        textureStore(out_tex, out_xy, vec4<f32>(0.0));
         return;
     }}
     let src = textureLoad(src_pool, xy, center_slot, 0);
     if (src.a <= 0.001) {{
         // Strictly preserve transparent exterior (zero outer halo!)
-        textureStore(out_tex, xy, vec4<f32>(0.0));
+        textureStore(out_tex, out_xy, vec4<f32>(0.0));
         return;
     }}
 
-    let r = clamp(u.n2.y, 1, 30);
-    let sigma = max(0.8, f32(r) * 0.5);
-    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    let cx = i32(gid.x) + 32;
-    let cy = i32(gid.y) + 32;
-
-    var sum_a = 0.0;
-    var sum_w = 0.0;
-    for (var dy = -r; dy <= r; dy += 1) {{
-        let w = exp(-f32(dy * dy) * inv_2s2);
-        let h_val = textureLoad(padded_in, vec2<i32>(cx, cy + dy), 0).r;
-        sum_a += h_val * w;
-        sum_w += w;
+    let center = i32(lid.y) + r;
+    var sum_a = sh_strip[col_base + u32(center)] * sh_w[0u];
+    var sum_w = sh_w[0u];
+    for (var d = 1; d <= r; d += 1) {{
+        let w = sh_w[u32(d)];
+        sum_a += (sh_strip[col_base + u32(center - d)] + sh_strip[col_base + u32(center + d)]) * w;
+        sum_w += 2.0 * w;
     }}
     let blur_a = sum_a / max(1e-5, sum_w);
 
@@ -1307,7 +1407,7 @@ fn cs_wet_vert(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let rim_rgb = apply_watercolor_wet_edge_color(orig_rgb, wet * value_pow * rim * 0.58);
     let rim_a = clamp(src.a + wet * alpha_pow * rim * 0.42 * (1.0 - src.a * 0.35), 0.0, 1.0);
 
-    textureStore(out_tex, xy, vec4<f32>(rim_rgb * rim_a, rim_a));
+    textureStore(out_tex, out_xy, vec4<f32>(rim_rgb * rim_a, rim_a));
 }}
 "#
     )
@@ -1336,9 +1436,12 @@ struct TileCommitUniforms {{
     params: vec4<f32>,
 }};
 
-// Flat dynamic-offset uniform (no `gid.z` array indexing, avoiding an Intel Iris Xe cold DX12
-// shader-cache driver bug where `SV_DispatchThreadID.z` array loads read zeros).
-@group(0) @binding(0) var<uniform> u: TileCommitUniforms;
+struct TileCommitBatch {{
+    jobs: array<TileCommitUniforms, 16>,
+}};
+
+// Batched 4x4 (up to 16 tiles/ComputePass) dynamic-offset uniform (pure 2D `gid.xy`, zero `gid.z`).
+@group(0) @binding(0) var<uniform> batch: TileCommitBatch;
 @group(0) @binding(1) var base_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var stroke_atlas: texture_2d_array<f32>;
 @group(0) @binding(3) var sel_mask_atlas: texture_2d_array<f32>;
@@ -1377,10 +1480,20 @@ fn pack_rgba8_dithered(c: vec4<f32>, xy: vec2<u32>, enable_dither: bool) -> u32 
 
 @compute @workgroup_size(16, 16, 1)
 fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 256u || gid.y >= 256u) {{
+    let tile_col = gid.x >> 8u;
+    let tile_row = gid.y >> 8u;
+    if (tile_col >= 4u || tile_row >= 4u) {{
         return;
     }}
-    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
+    let batch_slot = tile_row * 4u + tile_col;
+    let u = batch.jobs[batch_slot];
+    if (u.slots.w < 0) {{
+        return;
+    }}
+    let local_x = gid.x & 255u;
+    let local_y = gid.y & 255u;
+    let xy = vec2<i32>(i32(local_x), i32(local_y));
+    let out_xy = vec2<i32>(i32(gid.x), i32(gid.y));
     var dst = vec4<f32>(0.0);
     if (u.slots.x >= 0) {{
         dst = textureLoad(base_atlas, xy, u.slots.x, 0);
@@ -1489,11 +1602,11 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
         out_straight = select(vec4<f32>(0.0), vec4<f32>(out_straight.rgb, 1.0), bin_a > 0.5);
     }}
 
-    textureStore(out_tile_16f, xy, out_straight);
+    textureStore(out_tile_16f, out_xy, out_straight);
 
     let tile_idx = u32(max(0, u.slots.w));
-    let flat = tile_idx * 65536u + gid.y * 256u + gid.x;
-    out_rgba8_buf[flat] = pack_rgba8_dithered(out_straight, gid.xy, u.flags.w == 0u);
+    let flat = tile_idx * 65536u + local_y * 256u + local_x;
+    out_rgba8_buf[flat] = pack_rgba8_dithered(out_straight, vec2<u32>(local_x, local_y), u.flags.w == 0u);
 }}
 "#
     )

@@ -9,6 +9,7 @@ use crate::tiles::{
     SparseLayerGrid, TileCoord, TileData, TileFormat, BYTES_16F, BYTES_R16F, TILE_SIZE,
 };
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -403,6 +404,11 @@ pub struct GpuTilePool {
     upload_rgba8_scratch: Vec<u8>,
     upload_r16f_scratch: Vec<u8>,
     upload_mask8_scratch: Vec<u8>,
+    // Lazily-allocated reusable double-buffered staging ring (8 tiles = 4 MiB each) so batch tile
+    // uploads NEVER create hundreds of per-tile `CreateCommittedResource` D3D12 upload buffers!
+    upload_staging_bufs: [Option<wgpu::Buffer>; 2],
+    upload_staging_inflight: [Option<wgpu::SubmissionIndex>; 2],
+    upload_staging_next: usize,
 
     // Compact string interners so tile lookups on the render thread perform ZERO heap allocations
     doc_intern: HashMap<String, u32>,
@@ -545,6 +551,9 @@ impl GpuTilePool {
             upload_rgba8_scratch: Vec::new(),
             upload_r16f_scratch: Vec::new(),
             upload_mask8_scratch: Vec::new(),
+            upload_staging_bufs: [None, None],
+            upload_staging_inflight: [None, None],
+            upload_staging_next: 0,
             doc_intern: HashMap::with_capacity(8),
             next_doc_id: 1,
             layer_intern: HashMap::with_capacity(64),
@@ -1289,20 +1298,27 @@ impl GpuTilePool {
         }
 
         let _ = crate::gpu_sync::wait_idle(device);
+        self.release_transient_upload_buffers();
 
         if can_drop_mask {
-            self.mask_atlas = None;
+            if let Some(old) = self.mask_atlas.take() {
+                old.texture.destroy();
+            }
             self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         }
         if can_drop_impasto {
-            self.impasto_atlas = None;
+            if let Some(old) = self.impasto_atlas.take() {
+                old.texture.destroy();
+            }
             self.impasto_atlas_id = 0;
         }
         if can_shrink_color {
             self.key_to_slot.clear();
             self.solid_color_to_slot.clear();
             self.mipmap_bind_group = None;
-            self.color_atlas = None;
+            if let Some(old) = self.color_atlas.take() {
+                old.texture.destroy();
+            }
             // Flush wgpu-core deferred resource destruction so D3D12 frees the oversized texture
             // BEFORE allocating the compact initial replacement.
             let _ = device.poll(wgpu::PollType::Poll);
@@ -1327,6 +1343,123 @@ impl GpuTilePool {
         self.prune_unreferenced_layer_interns();
 
         true
+    }
+
+    /// Deep-idle VRAM compaction (called after 20 s of total inactivity or when the window is
+    /// hidden/minimized): if the color atlas expanded well past baseline (`> 256` slots = 128 MiB),
+    /// evicts cached tiles and shrinks the atlas back to `initial_capacity()` (32 MiB) so idle
+    /// system RAM / UMA footprint stays lean. Visible tiles re-upload cleanly in <30 ms on resume.
+    pub fn shrink_oversized_deep_idle(&mut self, device: &wgpu::Device) -> bool {
+        if self.pinned_slots_count > 0 || self.in_flight_gen != 0 {
+            return false;
+        }
+        let target_cap = self.initial_capacity();
+        let deep_threshold = target_cap.max(256);
+        let can_shrink_color = self.capacity > deep_threshold;
+        let can_drop_mask = self
+            .mask_atlas
+            .as_ref()
+            .is_some_and(|a| a.slots.iter().all(|s| s.pin_count == 0));
+        let can_drop_impasto = self
+            .impasto_atlas
+            .as_ref()
+            .is_some_and(|a| a.slots.iter().all(|s| s.pin_count == 0));
+        if !can_shrink_color && !can_drop_mask && !can_drop_impasto {
+            return false;
+        }
+        let _ = crate::gpu_sync::wait_idle(device);
+        self.release_transient_upload_buffers();
+        if can_drop_mask {
+            if let Some(old) = self.mask_atlas.take() {
+                old.texture.destroy();
+            }
+            self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        if can_drop_impasto {
+            if let Some(old) = self.impasto_atlas.take() {
+                old.texture.destroy();
+            }
+            self.impasto_atlas_id = 0;
+        }
+        if can_shrink_color {
+            self.key_to_slot.clear();
+            self.solid_color_to_slot.clear();
+            self.mipmap_bind_group = None;
+            if let Some(old) = self.color_atlas.take() {
+                old.texture.destroy();
+            }
+            let _ = device.poll(wgpu::PollType::Poll);
+
+            let (texture, view) = Self::create_atlas_texture(device, target_cap);
+            self.mipmap_bind_group = Some(Self::create_mipmap_bind_group(
+                device,
+                &self.mipmap_bgl,
+                &self.mipmap_uniform_buf,
+                &view,
+                &self.mipmap_scratch_view,
+            ));
+            self.color_atlas = Some(ColorGpuAtlas { texture, view });
+            self.capacity = target_cap;
+            self.slots = (0..target_cap).map(|_| SlotRecord::empty()).collect();
+            self.free_slots = (0..target_cap).rev().collect();
+            self.clock_hand = 0;
+            self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+        self.prune_unreferenced_layer_interns();
+        true
+    }
+
+    /// Releases the lazily-allocated reusable upload staging ring buffers (8 MiB max) when idle.
+    pub fn release_transient_upload_buffers(&mut self) {
+        for slot in &mut self.upload_staging_bufs {
+            if let Some(buf) = slot.take() {
+                buf.destroy();
+            }
+        }
+        self.upload_staging_inflight = [None, None];
+        self.upload_staging_next = 0;
+    }
+
+    /// Lightweight O(k) check whether `key` is already resident in VRAM with `expected_version`,
+    /// without mutating LRU state or uploading anything.
+    #[inline]
+    pub fn has_slot_with_version(&self, key: &GpuTileKey, expected_version: u64) -> bool {
+        self.key_to_slot
+            .get(key)
+            .is_some_and(|&slot| self.slots[slot as usize].version == expected_version)
+    }
+
+    /// Evicts stale LOD 1..=3 tiles in `dirty_lods` for `(doc_id, layer_id)` without regenerating
+    /// them (used on pen-up when non-visible LODs can be rebuilt lazily on demand).
+    pub fn evict_dirty_lods(
+        &mut self,
+        doc_id: &str,
+        layer_id: &str,
+        dirty_lods: &[Vec<TileCoord>; 3],
+        skip_lod: Option<u8>,
+    ) {
+        let Some(&doc_key) = self.doc_intern.get(doc_id) else {
+            return;
+        };
+        let Some(&layer_key) = self.layer_intern.get(layer_id) else {
+            return;
+        };
+        for (lod_idx, coords) in dirty_lods.iter().enumerate() {
+            let target_lod = (lod_idx + 1) as u8;
+            if skip_lod == Some(target_lod) || coords.is_empty() {
+                continue;
+            }
+            for &coord in coords {
+                self.evict_key(&GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
+                    lod: target_lod,
+                    coord,
+                });
+            }
+        }
     }
 
     /// Drops interned layer ids that no resident key (color, mask or impasto) references any
@@ -1548,14 +1681,21 @@ impl GpuTilePool {
                 depth_or_array_layers: old_cap,
             },
         );
-        queue.submit(Some(encoder.finish()));
+        let submission_idx = queue.submit(Some(encoder.finish()));
 
         atlas.view = new_atlas_tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some("ink-l1-impasto-atlas-r16f-view"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        atlas.texture = new_atlas_tex;
+        let old_tex = std::mem::replace(&mut atlas.texture, new_atlas_tex);
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission_idx),
+            timeout: Some(std::time::Duration::from_millis(500)),
+        });
+        old_tex.destroy();
+        drop(old_tex);
+        let _ = device.poll(wgpu::PollType::Poll);
         atlas.capacity = new_cap;
         atlas.slots.resize_with(new_cap as usize, SlotRecord::empty);
         for s in (old_cap..new_cap).rev() {
@@ -1607,10 +1747,17 @@ impl GpuTilePool {
                 depth_or_array_layers: old_cap,
             },
         );
-        queue.submit(Some(encoder.finish()));
+        let submission_idx = queue.submit(Some(encoder.finish()));
 
-        atlas.texture = new_tex;
+        let old_tex = std::mem::replace(&mut atlas.texture, new_tex);
         atlas.view = new_view;
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission_idx),
+            timeout: Some(std::time::Duration::from_millis(500)),
+        });
+        old_tex.destroy();
+        drop(old_tex);
+        let _ = device.poll(wgpu::PollType::Poll);
         atlas.capacity = new_cap;
         atlas.slots.resize_with(new_cap as usize, SlotRecord::empty);
         for s in (old_cap..new_cap).rev() {
@@ -1712,16 +1859,21 @@ impl GpuTilePool {
             &new_view,
             &self.mipmap_scratch_view,
         ));
-        self.color_atlas = Some(ColorGpuAtlas {
+        let old_atlas = self.color_atlas.replace(ColorGpuAtlas {
             texture: new_tex,
             view: new_view,
         });
-        // Retire the copy submission promptly so the dropped old D3D12 atlas resource frees VRAM
-        // instead of stacking multiple intermediate atlases in flight!
+        // Retire the copy submission promptly and explicitly destroy the old D3D12 atlas so
+        // VRAM / UMA private bytes are reclaimed immediately instead of stacking in flight!
         let _ = device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission_idx),
             timeout: Some(std::time::Duration::from_millis(500)),
         });
+        if let Some(old) = old_atlas {
+            old.texture.destroy();
+            drop(old);
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
         self.capacity = new_cap;
         self.slots
             .resize_with(new_cap as usize, SlotRecord::empty);
@@ -2105,24 +2257,89 @@ impl GpuTilePool {
         if tile.format == TileFormat::Rgba16Float {
             if let crate::tiles::TileStorage::Raw(ref raw_16f) = tile.storage {
                 let slot = self.acquire_slot_inner(grow, key, tile.version);
-                Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, raw_16f);
+                if let Some(dev) = device {
+                    self.upload_rgba16f_batch(dev, queue, &[(slot, raw_16f.as_slice())]);
+                } else {
+                    Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, raw_16f);
+                }
                 return Ok(slot);
             }
         }
 
-        tile.write_rgba16f_into(
-            scratch,
-            &mut self.upload_rgba16f_scratch,
-            &mut self.upload_rgba8_scratch,
-        )?;
+        let mut buf16 = std::mem::take(&mut self.upload_rgba16f_scratch);
+        let mut buf8 = std::mem::take(&mut self.upload_rgba8_scratch);
+        let conv_res = tile.write_rgba16f_into(scratch, &mut buf16, &mut buf8);
+        self.upload_rgba8_scratch = buf8;
+        if let Err(e) = conv_res {
+            self.upload_rgba16f_scratch = buf16;
+            return Err(e);
+        }
         let slot = self.acquire_slot_inner(grow, key, tile.version);
-        Self::write_rgba16f_slice(
-            &self.color_atlas().texture,
-            queue,
-            slot,
-            &self.upload_rgba16f_scratch,
-        );
+        if let Some(dev) = device {
+            self.upload_rgba16f_batch(dev, queue, &[(slot, buf16.as_slice())]);
+        } else {
+            Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, &buf16);
+        }
+        self.upload_rgba16f_scratch = buf16;
         Ok(slot)
+    }
+
+    /// Batch-uploads any missing/outdated tiles in `items` into the color atlas using the
+    /// reusable 8-tile staging ring (and returns each item's pinned slot in input order).
+    /// Much faster than per-tile `ensure_tile_uploaded_growable` when uploading 4..64 base tiles
+    /// during large-brush commits or NaturalPaint/ColorMixing tile init.
+    pub fn preupload_missing_tiles_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        items: &[(GpuTileKey, &TileData)],
+        scratch: Option<&dyn ScratchBackend>,
+    ) {
+        if items.len() < 2 {
+            return;
+        }
+        let mut missing_idx: Vec<usize> = Vec::new();
+        for (i, &(key, tile)) in items.iter().enumerate() {
+            if tile.solid_rgba16f().is_some() {
+                continue;
+            }
+            if !self.has_slot_with_version(&key, tile.version) {
+                missing_idx.push(i);
+            }
+        }
+        if missing_idx.len() < 2 {
+            return;
+        }
+        // Reserve capacity once to avoid cascading grows mid-batch
+        let needed = self
+            .stats()
+            .slots_used
+            .saturating_add(missing_idx.len() as u32);
+        self.reserve_color_capacity(device, queue, needed);
+
+        let mut converted: Vec<(u32, Vec<u8>)> = Vec::with_capacity(missing_idx.len());
+        let mut pinned: Vec<u32> = Vec::with_capacity(missing_idx.len());
+        let mut tmp8: Vec<u8> = Vec::new();
+        for idx in missing_idx {
+            let (key, tile) = items[idx];
+            let mut buf16 = Vec::new();
+            if tile.write_rgba16f_into(scratch, &mut buf16, &mut tmp8).is_ok() {
+                let slot = self.acquire_slot_growable(device, queue, key, tile.version);
+                self.pin_slot(slot);
+                pinned.push(slot);
+                converted.push((slot, buf16));
+            }
+        }
+        if !converted.is_empty() {
+            let refs: Vec<(u32, &[u8])> = converted
+                .iter()
+                .map(|(s, b)| (*s, b.as_slice()))
+                .collect();
+            self.upload_rgba16f_batch(device, queue, &refs);
+        }
+        for s in pinned {
+            self.unpin_slot(s);
+        }
     }
 
     fn write_rgba16f_slice(
@@ -2160,6 +2377,125 @@ impl GpuTilePool {
     /// Directly writes 524,288 bytes of `Rgba16Float` pixel data into `slot`.
     pub fn upload_rgba16f_slot(&self, queue: &wgpu::Queue, slot: u32, rgba16f: &[u8]) {
         Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, rgba16f);
+    }
+
+    /// Uploads a batch of `(slot, rgba16f_bytes)` tiles into the color atlas using a lazily
+    /// allocated double-buffered 4 MiB reusable `MAP_WRITE | COPY_SRC` staging ring (8 tiles per
+    /// chunk), completely eliminating transient `CreateCommittedResource` D3D12 staging allocations
+    /// on Intel Iris Xe UMA GPUs!
+    pub fn upload_rgba16f_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        jobs: &[(u32, &[u8])],
+    ) {
+        if jobs.is_empty() {
+            return;
+        }
+
+        const CHUNK_TILES: usize = 8;
+        let ring_bytes = (CHUNK_TILES * BYTES_16F) as u64;
+
+        for chunk in jobs.chunks(CHUNK_TILES) {
+            let idx = self.upload_staging_next;
+            self.upload_staging_next ^= 1;
+
+            if let Some(prev_sub) = self.upload_staging_inflight[idx].take() {
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(prev_sub),
+                    timeout: Some(std::time::Duration::from_secs(2)),
+                });
+            }
+
+            let staging = self.upload_staging_bufs[idx].get_or_insert_with(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-l1-tile-upload-staging"),
+                    size: ring_bytes,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
+                    mapped_at_creation: false,
+                })
+            });
+
+            let chunk_bytes = (chunk.len() * BYTES_16F) as u64;
+            let slice = staging.slice(0..chunk_bytes);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Write, move |res| {
+                let _ = tx.send(res);
+            });
+            let mapped_ok = crate::gpu_sync::wait_for_buffer_map(
+                device,
+                staging,
+                None,
+                &rx,
+                "tile upload staging",
+            )
+            .is_ok();
+            if !mapped_ok {
+                // Fallback to direct queue.write_texture if map timed out / failed
+                let tex = &self.color_atlas().texture;
+                for &(slot, data) in chunk {
+                    Self::write_rgba16f_slice(tex, queue, slot, data);
+                }
+                continue;
+            }
+            {
+                let Ok(mut view) = slice.get_mapped_range_mut() else {
+                    staging.unmap();
+                    let tex = &self.color_atlas().texture;
+                    for &(slot, data) in chunk {
+                        Self::write_rgba16f_slice(tex, queue, slot, data);
+                    }
+                    continue;
+                };
+                for (i, &(_, data)) in chunk.iter().enumerate() {
+                    debug_assert_eq!(data.len(), BYTES_16F);
+                    let off = i * BYTES_16F;
+                    view.slice(off..off + BYTES_16F).copy_from_slice(data);
+                }
+            }
+            staging.unmap();
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ink-l1-tile-batch-upload-enc"),
+            });
+            let staging_ref = self.upload_staging_bufs[idx]
+                .as_ref()
+                .expect("upload staging buffer initialized");
+            let atlas_tex = &self
+                .color_atlas
+                .as_ref()
+                .expect("GpuTilePool color atlas must be present")
+                .texture;
+            for (i, &(slot, _)) in chunk.iter().enumerate() {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: staging_ref,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: (i * BYTES_16F) as u64,
+                            bytes_per_row: Some((TILE_SIZE * 8) as u32),
+                            rows_per_image: Some(TILE_SIZE as u32),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: atlas_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let sub_idx = queue.submit(Some(encoder.finish()));
+            self.upload_staging_inflight[idx] = Some(sub_idx);
+        }
     }
 
     /// Uploads an 8-bit mask tile (`65,536` bytes) into the lazily-allocated `R8Unorm` mask atlas,
@@ -2312,10 +2648,6 @@ impl GpuTilePool {
         }
         queue.write_buffer(&self.mipmap_uniform_buf, 0, &self.mipmap_uniform_staging);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-mipmap-batch-compute-encoder"),
-        });
-
         let mipmap_pipeline = self
             .mipmap_pipeline
             .get_or_init(|| Self::compile_mipmap_pipeline(device, &self.mipmap_bgl));
@@ -2326,47 +2658,58 @@ impl GpuTilePool {
             .expect("mipmap bind group must be present");
         let atlas_tex = &self.color_atlas().texture;
 
-        for (i, &(_, dst_slot)) in dispatches.iter().enumerate() {
-            let dyn_off = (i as u32) * (MIPMAP_UNIFORM_STRIDE as u32);
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ink-mipmap-compute-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(mipmap_pipeline);
-                pass.set_bind_group(0, mipmap_bg, &[dyn_off]);
-                pass.dispatch_workgroups(16, 16, 1);
-            }
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.mipmap_scratch_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: atlas_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: dst_slot,
+        // Chunk CommandEncoders every 32 mipmap passes so large 8K mipmap refreshes never grow a
+        // pooled DX12 ID3D12CommandAllocator to a huge permanent high-water-mark allocation!
+        const MAX_MIPMAP_PASSES_PER_ENCODER: usize = 32;
+        let mut submits = 0u64;
+        for (chunk_idx, chunk) in dispatches.chunks(MAX_MIPMAP_PASSES_PER_ENCODER).enumerate() {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ink-mipmap-batch-compute-encoder"),
+            });
+            let base_idx = chunk_idx * MAX_MIPMAP_PASSES_PER_ENCODER;
+            for (local_i, &(_, dst_slot)) in chunk.iter().enumerate() {
+                let dyn_off = ((base_idx + local_i) as u32) * (MIPMAP_UNIFORM_STRIDE as u32);
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("ink-mipmap-compute-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(mipmap_pipeline);
+                    pass.set_bind_group(0, mipmap_bg, &[dyn_off]);
+                    pass.dispatch_workgroups(16, 16, 1);
+                }
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.mipmap_scratch_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: TILE_SIZE as u32,
-                    height: TILE_SIZE as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    wgpu::TexelCopyTextureInfo {
+                        texture: atlas_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: dst_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            queue.submit(Some(encoder.finish()));
+            submits += 1;
         }
 
-        queue.submit(Some(encoder.finish()));
         self.mipmaps_generated = self
             .mipmaps_generated
             .saturating_add(dispatches.len() as u64);
-        self.mipmap_submits = self.mipmap_submits.saturating_add(1);
+        self.mipmap_submits = self.mipmap_submits.saturating_add(submits);
     }
 
     /// Generates a batch of parent mipmap tiles (LOD `1..=3`) on the GPU using the
@@ -3225,6 +3568,238 @@ pub fn regenerate_grid_lods_batched(
     );
 }
 
+#[inline]
+fn binarize_mono_rgba16f(rgba16f: [u16; 4], thresh: u8) -> [u16; 4] {
+    let a = half::f16::from_bits(rgba16f[3]).to_f32();
+    if a < 0.5 {
+        return [0, 0, 0, 0];
+    }
+    let r = half::f16::from_bits(rgba16f[0]).to_f32();
+    let g = half::f16::from_bits(rgba16f[1]).to_f32();
+    let b = half::f16::from_bits(rgba16f[2]).to_f32();
+    let lum = r * 0.299 + g * 0.587 + b * 0.114;
+    let one = half::f16::from_f32(1.0).to_bits();
+    if lum < f32::from(thresh) / 255.0 {
+        [0, 0, 0, one]
+    } else {
+        [one, one, one, one]
+    }
+}
+
+/// Computes one LOD `1..=3` `Rgba16Float` tile (`256×256×8 = 524,288` bytes) directly from CPU
+/// LOD-0 `grid.tiles` using exact premultiplied-alpha area averaging matching `cs_downsample`
+/// (including optional `mono_thresh` binarization before downsampling).
+///
+/// Eliminates uploading hundreds/thousands of throwaway LOD-0 tiles into `GpuTilePool` when
+/// opening large canvases zoomed out or changing zoom LOD!
+fn build_lod_tile_cpu_rgba16f(
+    grid: &SparseLayerGrid,
+    lod: u8,
+    coord: TileCoord,
+    mono_thresh: Option<u8>,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Vec<u8> {
+    let scale = 1usize << lod; // 2, 4, or 8
+    let sub = TILE_SIZE / scale; // 128, 64, or 32
+    let inv_area_255 = 1.0f32 / (255.0 * (scale * scale) as f32);
+    let mut out_u16 = vec![0u16; TILE_SIZE * TILE_SIZE * 4];
+
+    let mut tmp_rgba8: Vec<u8> = Vec::new();
+    let mut tmp_rgba16f: Vec<u8> = Vec::new();
+
+    for qy in 0..scale {
+        for qx in 0..scale {
+            let src_coord = TileCoord::new(
+                coord.tx * scale as i32 + qx as i32,
+                coord.ty * scale as i32 + qy as i32,
+            );
+            let Some(tile) = grid.tiles.get(&src_coord) else {
+                continue;
+            };
+            let dx0 = qx * sub;
+            let dy0 = qy * sub;
+
+            if let Some(solid_16f) = tile.solid_rgba16f() {
+                let px = match mono_thresh {
+                    Some(t) => binarize_mono_rgba16f(solid_16f, t),
+                    None => solid_16f,
+                };
+                if px != [0, 0, 0, 0] {
+                    for by in 0..sub {
+                        let row_off = ((dy0 + by) * TILE_SIZE + dx0) * 4;
+                        let row = &mut out_u16[row_off..row_off + sub * 4];
+                        for dst in row.chunks_exact_mut(4) {
+                            dst.copy_from_slice(&px);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Fast exact integer-accumulated path for standard 8-bit RGBA tiles
+            if tile.format == TileFormat::Color32Bit {
+                let borrowed_raw: Option<&[u8]> = match &tile.storage {
+                    crate::tiles::TileStorage::Raw(v) => Some(v.as_slice()),
+                    _ => None,
+                };
+                let src_rgba8: &[u8] = if let Some(raw) = borrowed_raw {
+                    raw
+                } else {
+                    match tile.to_rgba8(scratch, false) {
+                        Ok(v) => {
+                            tmp_rgba8 = v;
+                            tmp_rgba8.as_slice()
+                        }
+                        Err(_) => continue,
+                    }
+                };
+                if src_rgba8.len() < TILE_SIZE * TILE_SIZE * 4 {
+                    continue;
+                }
+
+                if let Some(thresh) = mono_thresh {
+                    let thresh_f = f32::from(thresh);
+                    for by in 0..sub {
+                        let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
+                        for bx in 0..sub {
+                            let mut sum_rgb = 0u32;
+                            let mut sum_a = 0u32;
+                            for oy in 0..scale {
+                                let sy = by * scale + oy;
+                                let s_off = (sy * TILE_SIZE + bx * scale) * 4;
+                                for ox in 0..scale {
+                                    let p = s_off + ox * 4;
+                                    let a = src_rgba8[p + 3];
+                                    if a >= 128 {
+                                        sum_a += 255;
+                                        let lum = 0.299 * f32::from(src_rgba8[p])
+                                            + 0.587 * f32::from(src_rgba8[p + 1])
+                                            + 0.114 * f32::from(src_rgba8[p + 2]);
+                                        if lum >= thresh_f {
+                                            sum_rgb += 255 * 255;
+                                        }
+                                    }
+                                }
+                            }
+                            if sum_a > 0 {
+                                let c = (sum_rgb as f32 / (sum_a as f32 * 255.0)).clamp(0.0, 1.0);
+                                let a = (sum_a as f32 * inv_area_255).clamp(0.0, 1.0);
+                                let cb = half::f16::from_f32(c).to_bits();
+                                let ab = half::f16::from_f32(a).to_bits();
+                                let d = out_row_base + bx * 4;
+                                out_u16[d] = cb;
+                                out_u16[d + 1] = cb;
+                                out_u16[d + 2] = cb;
+                                out_u16[d + 3] = ab;
+                            }
+                        }
+                    }
+                } else {
+                    for by in 0..sub {
+                        let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
+                        for bx in 0..sub {
+                            let mut sum_r = 0u32;
+                            let mut sum_g = 0u32;
+                            let mut sum_b = 0u32;
+                            let mut sum_a = 0u32;
+                            for oy in 0..scale {
+                                let sy = by * scale + oy;
+                                let s_off = (sy * TILE_SIZE + bx * scale) * 4;
+                                for ox in 0..scale {
+                                    let p = s_off + ox * 4;
+                                    let a = u32::from(src_rgba8[p + 3]);
+                                    if a > 0 {
+                                        sum_r += u32::from(src_rgba8[p]) * a;
+                                        sum_g += u32::from(src_rgba8[p + 1]) * a;
+                                        sum_b += u32::from(src_rgba8[p + 2]) * a;
+                                        sum_a += a;
+                                    }
+                                }
+                            }
+                            if sum_a > 0 {
+                                let inv_sa = 1.0f32 / (sum_a as f32 * 255.0);
+                                let r = (sum_r as f32 * inv_sa).clamp(0.0, 1.0);
+                                let g = (sum_g as f32 * inv_sa).clamp(0.0, 1.0);
+                                let b = (sum_b as f32 * inv_sa).clamp(0.0, 1.0);
+                                let a = (sum_a as f32 * inv_area_255).clamp(0.0, 1.0);
+                                let d = out_row_base + bx * 4;
+                                out_u16[d] = half::f16::from_f32(r).to_bits();
+                                out_u16[d + 1] = half::f16::from_f32(g).to_bits();
+                                out_u16[d + 2] = half::f16::from_f32(b).to_bits();
+                                out_u16[d + 3] = half::f16::from_f32(a).to_bits();
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // General fallback for Rgba16Float, Grayscale8Bit, Monochrome1Bit tiles
+            if tile
+                .write_rgba16f_into(scratch, &mut tmp_rgba16f, &mut tmp_rgba8)
+                .is_err()
+            {
+                continue;
+            }
+            let src_u16: &[u16] = bytemuck::cast_slice(&tmp_rgba16f);
+            let inv_area = 1.0f32 / (scale * scale) as f32;
+            let thresh_f = mono_thresh.map(|t| f32::from(t) / 255.0);
+            for by in 0..sub {
+                let out_row_base = ((dy0 + by) * TILE_SIZE + dx0) * 4;
+                for bx in 0..sub {
+                    let mut sum_r = 0.0f32;
+                    let mut sum_g = 0.0f32;
+                    let mut sum_b = 0.0f32;
+                    let mut sum_a = 0.0f32;
+                    for oy in 0..scale {
+                        let sy = by * scale + oy;
+                        let s_off = (sy * TILE_SIZE + bx * scale) * 4;
+                        for ox in 0..scale {
+                            let p = s_off + ox * 4;
+                            let mut r = half::f16::from_bits(src_u16[p]).to_f32();
+                            let mut g = half::f16::from_bits(src_u16[p + 1]).to_f32();
+                            let mut b = half::f16::from_bits(src_u16[p + 2]).to_f32();
+                            let mut a = half::f16::from_bits(src_u16[p + 3]).to_f32();
+                            if let Some(tf) = thresh_f {
+                                if a < 0.5 {
+                                    r = 0.0;
+                                    g = 0.0;
+                                    b = 0.0;
+                                    a = 0.0;
+                                } else {
+                                    let lum = r * 0.299 + g * 0.587 + b * 0.114;
+                                    let v = if lum < tf { 0.0 } else { 1.0 };
+                                    r = v;
+                                    g = v;
+                                    b = v;
+                                    a = 1.0;
+                                }
+                            }
+                            sum_r += r * a;
+                            sum_g += g * a;
+                            sum_b += b * a;
+                            sum_a += a;
+                        }
+                    }
+                    if sum_a > 1e-5 {
+                        let inv_sa = 1.0 / sum_a;
+                        let d = out_row_base + bx * 4;
+                        out_u16[d] = half::f16::from_f32((sum_r * inv_sa).clamp(0.0, 1.0)).to_bits();
+                        out_u16[d + 1] =
+                            half::f16::from_f32((sum_g * inv_sa).clamp(0.0, 1.0)).to_bits();
+                        out_u16[d + 2] =
+                            half::f16::from_f32((sum_b * inv_sa).clamp(0.0, 1.0)).to_bits();
+                        out_u16[d + 3] =
+                            half::f16::from_f32((sum_a * inv_area).clamp(0.0, 1.0)).to_bits();
+                    }
+                }
+            }
+        }
+    }
+
+    bytemuck::cast_slice(&out_u16).to_vec()
+}
+
 /// Monochrome-aware variant of [`regenerate_grid_lods_batched`] that binarizes LOD-0 texels
 /// at `mono_thresh` BEFORE 2×2 box downsampling into LOD 1 so zoomed-out monochrome layers
 /// (including black+white ink and non-destructive Color/Gray layers in Monochrome expression)
@@ -3263,6 +3838,133 @@ pub fn regenerate_grid_lods_batched_with_mono(
                     coord,
                 });
             }
+        }
+    }
+
+    // 1b. Direct parallel CPU LOD fast-path whenever requested LOD 1..=3 tiles do NOT already
+    //     have their source LOD-0 children resident in VRAM (e.g. opening/zooming out an 8K–16K
+    //     multi-layer canvas). Builds ONLY the requested LOD tiles in parallel via Rayon and
+    //     uploads them through the reusable staging ring — ZERO throwaway LOD-0 GPU uploads and
+    //     ZERO GpuTilePool atlas bloat!
+    {
+        let mut cpu_req: Vec<(u8, TileCoord, u64)> = Vec::new();
+        let mut missing_lod0_count = 0usize;
+        let mut total_req_lod0_needed = 0usize;
+        for (lod_idx, coords) in dirty_lods.iter().enumerate() {
+            let lod = (lod_idx + 1) as u8;
+            for &coord in coords {
+                let key = GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
+                    lod,
+                    coord,
+                };
+                if let Some(solid_16f) = uniform_solid_color_for_lod_tile_with_mono(
+                    grid,
+                    lod,
+                    coord,
+                    doc_w,
+                    doc_h,
+                    mono_thresh,
+                ) {
+                    tile_pool.evict_key(&key);
+                    let _ = tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f);
+                    continue;
+                }
+                let expected_ver = compute_lod_tile_version_with_mono(grid, lod, coord, mono_thresh);
+                if expected_ver == 0 {
+                    tile_pool.evict_key(&key);
+                    continue;
+                }
+                if tile_pool.get_slot_if_version(&key, expected_ver).is_some() {
+                    continue;
+                }
+                cpu_req.push((lod, coord, expected_ver));
+                if missing_lod0_count <= 4 {
+                    let scale = 1i32 << lod;
+                    let bx = coord.tx * scale;
+                    let by = coord.ty * scale;
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let cc = TileCoord::new(bx + dx, by + dy);
+                            if let Some(t) = grid.tiles.get(&cc) {
+                                total_req_lod0_needed += 1;
+                                if t.solid_rgba16f().is_none() {
+                                    let ckey = GpuTileKey {
+                                        doc_id: doc_key,
+                                        layer_id: layer_key,
+                                        lod: 0,
+                                        coord: cc,
+                                    };
+                                    if !tile_pool.has_slot_with_version(&ckey, t.version) {
+                                        missing_lod0_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cpu_req.is_empty() {
+            return;
+        }
+        // If > 4 LOD-0 tiles would have to be uploaded just as throwaway mipmap inputs (or we
+        // are building LOD >= 2 tiles without LOD 1 requested), compute directly on CPU in parallel!
+        let only_higher_lods = dirty_lods[0].is_empty();
+        if missing_lod0_count > 4 || (only_higher_lods && missing_lod0_count > 0 && total_req_lod0_needed > 4) {
+            // Deduplicate `(lod, coord)` in case caller passed duplicate coords
+            cpu_req.sort_unstable_by_key(|&(lod, c, _)| (lod, c.ty, c.tx));
+            cpu_req.dedup_by_key(|item| (item.0, item.1));
+
+            let built: Vec<(u8, TileCoord, u64, Vec<u8>)> = if cpu_req.len() > 2 {
+                cpu_req
+                    .par_iter()
+                    .map(|&(lod, coord, ver)| {
+                        let bytes =
+                            build_lod_tile_cpu_rgba16f(grid, lod, coord, mono_thresh, scratch);
+                        (lod, coord, ver, bytes)
+                    })
+                    .collect()
+            } else {
+                cpu_req
+                    .iter()
+                    .map(|&(lod, coord, ver)| {
+                        let bytes =
+                            build_lod_tile_cpu_rgba16f(grid, lod, coord, mono_thresh, scratch);
+                        (lod, coord, ver, bytes)
+                    })
+                    .collect()
+            };
+
+            let mut pinned: Vec<u32> = Vec::with_capacity(built.len());
+            let mut upload_slots: Vec<u32> = Vec::with_capacity(built.len());
+            for &(lod, coord, ver, _) in &built {
+                let key = GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
+                    lod,
+                    coord,
+                };
+                let slot = tile_pool.acquire_slot_growable(device, queue, key, ver);
+                tile_pool.pin_slot(slot);
+                pinned.push(slot);
+                upload_slots.push(slot);
+            }
+            let upload_jobs: Vec<(u32, &[u8])> = upload_slots
+                .iter()
+                .zip(built.iter())
+                .map(|(&slot, (_, _, _, bytes))| (slot, bytes.as_slice()))
+                .collect();
+            tile_pool.upload_rgba16f_batch(device, queue, &upload_jobs);
+            tile_pool.mipmaps_generated = tile_pool
+                .mipmaps_generated
+                .saturating_add(built.len() as u64);
+            tile_pool.mipmap_submits = tile_pool.mipmap_submits.saturating_add(1);
+            for s in pinned {
+                tile_pool.unpin_slot(s);
+            }
+            return;
         }
     }
 

@@ -532,12 +532,41 @@ export function hydrateMissingBrushImages(settings: BrushSettings): void {
     if (Object.keys(patch).length === 0 && Object.keys(dualPatch).length === 0) return;
     const cur = useToolStore.getState();
     if (cur.brushSettings.preset !== presetId) return;
+    const safePatch: Partial<BrushSettings> = {};
+    if (patch.customTipImage && cur.brushSettings.customTipDataUrl === missingTipUrl) {
+      safePatch.customTipImage = patch.customTipImage;
+    }
+    if (
+      patch.dualTipImage &&
+      (cur.brushSettings.dualTipDataUrl || cur.brushSettings.dualBrushConfig?.tipDataUrl) ===
+        missingDualTipUrl
+    ) {
+      safePatch.dualTipImage = patch.dualTipImage;
+    }
+    if (patch.paperTextureImage && cur.brushSettings.paperTexture === missingPaperUrl) {
+      safePatch.paperTextureImage = patch.paperTextureImage;
+    }
+    if (patch.subTipImages && cur.brushSettings.subTips === settings.subTips) {
+      safePatch.subTipImages = patch.subTipImages;
+    }
+    const safeDualPatch: Partial<NonNullable<BrushSettings['dualBrushConfig']>> = {};
+    if (
+      dualPatch.tipImage &&
+      (cur.brushSettings.dualTipDataUrl || cur.brushSettings.dualBrushConfig?.tipDataUrl) ===
+        missingDualTipUrl
+    ) {
+      safeDualPatch.tipImage = dualPatch.tipImage;
+    }
+    if (dualPatch.subTipImages && cur.brushSettings.dualBrushConfig?.subTips === dualSubTips) {
+      safeDualPatch.subTipImages = dualPatch.subTipImages;
+    }
+    if (Object.keys(safePatch).length === 0 && Object.keys(safeDualPatch).length === 0) return;
     const mergedDual =
-      Object.keys(dualPatch).length > 0 && cur.brushSettings.dualBrushConfig
-        ? { ...cur.brushSettings.dualBrushConfig, ...dualPatch }
+      Object.keys(safeDualPatch).length > 0 && cur.brushSettings.dualBrushConfig
+        ? { ...cur.brushSettings.dualBrushConfig, ...safeDualPatch }
         : cur.brushSettings.dualBrushConfig;
     toolStoreActions.updateBrushSettings({
-      ...patch,
+      ...safePatch,
       ...(mergedDual ? { dualBrushConfig: mergedDual } : {}),
     });
   })();
