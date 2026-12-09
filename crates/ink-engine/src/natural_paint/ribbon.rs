@@ -183,7 +183,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let tex = textureSampleLevel(tip_array, lin_sampler, uv, slice, tip_lod);
         // flags.z == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags.z == 1u indicates a premultiplied Rgba8Unorm tip (unpremultiplied for color/dual-tone).
-        let is_r8_tip = (u.flags.z == 2u);
+        let is_r8_tip = (u.flags.z >= 2u);
         let tip_alpha = select(tex.a, tex.r, is_r8_tip);
         let straight = select(
             select(
@@ -191,7 +191,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
                 tex.a > 1e-5,
             ),
-            vec3<f32>(1.0),
+            select(vec3<f32>(1.0), vec3<f32>(0.0), u.flags.z == 3u),
             is_r8_tip,
         );
         if (u.flags.x != 0u) {
@@ -1513,7 +1513,7 @@ impl GpuRibbonPipeline {
             Some(t) => (
                 &t.view,
                 t.id,
-                if t.is_r8_alpha { 2u32 } else { 1u32 },
+                t.tip_mode(),
                 t.width as f32,
                 t.height as f32,
             ),

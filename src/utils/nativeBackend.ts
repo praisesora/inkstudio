@@ -7,15 +7,18 @@
  */
 
 import { isTauriEnvironment } from './tauriEnv';
-import { performanceManager } from './performanceManager';
 
 type TauriInvoke = typeof import('@tauri-apps/api/core').invoke;
 
 let cachedInvokePromise: Promise<TauriInvoke> | null = null;
 const utf8Decoder = new TextDecoder('utf-8');
 
+/**
+ * Native Rust helpers (`.sut` brush import, LZ4) exist in every desktop build. This no longer
+ * follows the old "Native Rust Acceleration" setting: turning it off only broke brush import.
+ */
 export function isNativeRustAvailable(): boolean {
-  return isTauriEnvironment() && performanceManager.getConfig().useNativeRustAcceleration;
+  return isTauriEnvironment();
 }
 
 function getInvoke(): Promise<TauriInvoke> {

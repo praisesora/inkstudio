@@ -968,7 +968,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Always Smooth': '常に滑らか（バイリニア）',
   'Always Sharp (Nearest)': '常にシャープ（ニアレスト）',
   'Desktop Graphics API': 'デスクトップ描画API',
-  'Desktop Graphics API (ANGLE)': 'デスクトップ描画API (ANGLE)',
+  'Interface Graphics API (ANGLE)': 'インターフェース描画API (ANGLE)',
   'Auto (OS Default)': '自動（OS標準）',
   'WARP (Software)': 'WARP（ソフトウェア）',
   'Undo & Multi-Document Memory': '取り消し履歴・マルチドキュメントメモリ',

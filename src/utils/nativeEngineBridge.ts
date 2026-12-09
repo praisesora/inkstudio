@@ -475,6 +475,8 @@ export interface NativeMemoryStats {
   totalTileCount: number;
   historyEntryCount: number;
   openDocumentCount: number;
+  /** Only on `native_engine_purge_memory`: RAM the purge freed. */
+  freedBytes?: number;
 }
 
 export interface NativeMemoryBudgetInput {

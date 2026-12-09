@@ -1069,7 +1069,7 @@ fn cs_raster_natural_paint(
                     let tip_uv_c = clamp(tip_uv, half_px, vec2<f32>(1.0) - half_px);
                     let tip_lod = max(0.0, log2(max(tdims.x, tdims.y) / max(rad * 2.0, 1.0)));
                     let tip_tex = textureSampleLevel(tip_array, surface_sampler, tip_uv_c, 0, tip_lod);
-                    let tip_a = select(tip_tex.a, tip_tex.r, u.flags1.z == 2u);
+                    let tip_a = select(tip_tex.a, tip_tex.r, u.flags1.z >= 2u);
                     base_alpha = base_alpha * tip_a;
                 }} else {{
                     base_alpha = base_alpha * (1.0 - smoothstep(0.35, 1.0, norm_d));
@@ -1835,16 +1835,17 @@ fn cs_color_mix_stamp(
                 let dab_diam = max(safe_half * 2.0, vec2<f32>(1.0));
                 let tip_lod = max(0.0, log2(max(tdims.x / dab_diam.x, tdims.y / dab_diam.y)));
                 let tex = textureSampleLevel(tip_array, tip_sampler, tip_uv, layer_i, tip_lod);
-                let is_r8_tip = (u.flags0.x == 2u);
+                let is_r8_tip = (u.flags0.x >= 2u);
                 mask_a = select(tex.a, tex.r, is_r8_tip);
-                // Tips are stored premultiplied for bleed-free mipmapping (or R8 alpha mask with white RGB)
+                // Tips are stored premultiplied for bleed-free mipmapping (or R8 alpha mask with
+                // white ink, mode 2, or black ink, mode 3)
                 tip_tex_rgb = select(
                     select(
                         vec3<f32>(0.0),
                         clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
                         tex.a > 1e-5,
                     ),
-                    vec3<f32>(1.0),
+                    select(vec3<f32>(1.0), vec3<f32>(0.0), u.flags0.x == 3u),
                     is_r8_tip,
                 );
                 if (aa_level == 0u) {{
@@ -3517,7 +3518,7 @@ impl GpuNaturalPaintEngine {
             _ => (dummy_paper_view, 0u64, 0u32),
         };
         let (tip_view, tip_id, has_tip) = match tip_arr {
-            Some(t) => (&t.view, t.id, if t.is_r8_alpha { 2u32 } else { 1u32 }),
+            Some(t) => (&t.view, t.id, t.tip_mode()),
             None => (dummy_tip_view, 0u64, 0u32),
         };
         let grain_mode_u = config.grain_mapping_mode.as_u32();
@@ -4416,7 +4417,7 @@ impl GpuNaturalPaintEngine {
             Some(t) => (
                 &t.view,
                 t.id,
-                if t.is_r8_alpha { 2u32 } else { 1u32 },
+                t.tip_mode(),
                 t.layer_count.max(1),
             ),
             None => (dummy_tip_view, 0u64, 0u32, 1u32),

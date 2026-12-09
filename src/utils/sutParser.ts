@@ -1195,7 +1195,7 @@ function mapBlendTipsMode(val: unknown): CspBlendTipsMode {
   if (n === 0) return 'normal';
   if (n === 1) return 'compare';
   if (n === 2) return 'darken';
-  return 'darken';
+  return 'normal';
 }
 
 function mapPatternOrderType(val: unknown): CspSubTipOrder | undefined {
@@ -1588,7 +1588,9 @@ export async function parseSutExtractedData(
   let opacity = 1.0;
   let flow = 0.85;
   let adjustDensityByGap = false;
-  let blendTipsMode: CspBlendTipsMode = 'darken';
+  // A .sut without a tip-blend field blends tips normally, matching NEUTRAL_BRUSH_DEFAULTS. Darken
+  // also forces the slower compute dab path, so it must only come from an explicit field.
+  let blendTipsMode: CspBlendTipsMode = 'normal';
   let brushCombineMode: CspBrushCombineMode | undefined = undefined;
   let spacing = 0.08;
   let hardness = 1.0;

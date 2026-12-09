@@ -45,7 +45,10 @@ export interface ActiveWebGlInfo {
 
 export interface StartupPerformanceConfig {
   gpuPowerPreference: GpuPowerPreference;
+  /** WebView2 (interface and 3D preview) ANGLE backend. Does not affect the canvas engine. */
   desktopGraphicsApi: DesktopGraphicsApi;
+  /** Run the DX12 canvas engine on WARP (software, CPU). Missing in configs from older builds. */
+  engineSoftwareAdapter?: boolean;
   scratchDiskPath: string;
   scratchDiskCompression: ScratchDiskCompression;
   cpuWorkerThreads: number;
@@ -167,6 +170,8 @@ export interface AdobeMemoryLimits {
   idealMaxMb: number;
   idealMinPercent: number;
   idealMaxPercent: number;
+  /** Above this (70% of system RAM) the settings tab warns that other apps may slow down. */
+  warnAboveMb: number;
 }
 
 export function extractPerformanceConfig(settings: AppSettings): RuntimePerformanceConfig {
@@ -204,23 +209,39 @@ export function extractPerformanceConfig(settings: AppSettings): RuntimePerforma
 }
 
 /**
- * Computes Adobe Photoshop-style RAM allocation bounds based on detected system memory.
+ * RAM allocation bounds for the tile memory budget. Above the budget the engine compresses idle
+ * tiles (LZ4) and pages them to the scratch disk, so a modest budget keeps the app light without
+ * losing data. The ideal band is 20-40% of system RAM; Auto picks about 25%.
  */
 export function computeAdobeMemoryLimits(totalRamMb: number): AdobeMemoryLimits {
   const safeTotal = Math.max(2048, Math.round(totalRamMb || 8192));
   const minMb = 256;
   const maxMb = Math.min(32768, Math.max(1024, Math.floor((safeTotal * 0.85) / 128) * 128));
-  const idealMinMb = Math.max(minMb, Math.floor((safeTotal * 0.5) / 128) * 128);
-  const idealMaxMb = Math.min(maxMb, Math.max(idealMinMb + 128, Math.floor((safeTotal * 0.7) / 128) * 128));
+  const idealMinMb = Math.max(minMb, Math.floor((safeTotal * 0.2) / 128) * 128);
+  const idealMaxMb = Math.min(maxMb, Math.max(idealMinMb + 128, Math.floor((safeTotal * 0.4) / 128) * 128));
+  const warnAboveMb = Math.min(maxMb, Math.floor((safeTotal * 0.7) / 128) * 128);
   return {
     totalRamMb: safeTotal,
     minMb,
     maxMb,
     idealMinMb,
     idealMaxMb,
-    idealMinPercent: 50,
-    idealMaxPercent: 70,
+    idealMinPercent: 20,
+    idealMaxPercent: 40,
+    warnAboveMb,
   };
+}
+
+/**
+ * Tile RAM budget Auto picks: a quarter of system RAM, at least 1 GB (512 MB below 4 GB of RAM)
+ * and at most 4 GB.
+ */
+export function computeCompactRamBudgetMb(totalRamMb: number): number {
+  const limits = computeAdobeMemoryLimits(totalRamMb);
+  const floorMb = limits.totalRamMb >= 4096 ? 1024 : 512;
+  const quarterMb = Math.round((limits.totalRamMb * 0.25) / 128) * 128;
+  const budgetMb = Math.max(floorMb, Math.min(4096, quarterMb));
+  return Math.max(limits.minMb, Math.min(limits.maxMb, budgetMb));
 }
 
 export function memoryPercentToMb(percent: number, totalRamMb: number): number {
@@ -263,6 +284,12 @@ export interface RecommendedPerformanceResult {
   summary: string;
 }
 
+/** The adapter the native DX12 canvas engine actually runs on (`native_engine_get_status`). */
+export interface NativeAdapterHint {
+  name: string;
+  isSoftware: boolean;
+}
+
 function isSoftwareRendererString(name: string): boolean {
   const lower = (name || '').toLowerCase();
   return (
@@ -274,49 +301,106 @@ function isSoftwareRendererString(name: string): boolean {
   );
 }
 
+/** Builds a {@link NativeAdapterHint} from native engine status; `null` until the engine is up. */
+export function nativeAdapterHintFromStatus(
+  status: { active?: boolean; adapterName?: string } | null | undefined
+): NativeAdapterHint | null {
+  const name = (status?.adapterName || '').trim();
+  if (!status?.active || !name) return null;
+  return { name, isSoftware: isSoftwareRendererString(name) };
+}
+
+function formatBudgetLabel(budgetMb: number): string {
+  return budgetMb >= 1024
+    ? `${(budgetMb / 1024).toFixed(budgetMb % 1024 === 0 ? 0 : 1)} GB`
+    : `${budgetMb} MB`;
+}
+
+/** VRAM tile pool for a dedicated GPU, from its real VRAM (0 = unknown). */
+function poolPresetForDedicatedVram(vramMb: number): GpuTexturePoolPreset {
+  if (!(vramMb > 0)) return 'high';
+  if (vramMb >= 6144) return 'ultra';
+  if (vramMb >= 3072) return 'high';
+  if (vramMb >= 1536) return 'balanced';
+  return 'low';
+}
+
+/**
+ * The GPU the canvas engine renders on: the one the engine reports, otherwise the adapter a
+ * high-performance request picks (dedicated first).
+ */
+function pickEngineGpu(
+  hardwareGpus: GpuAdapterInfo[],
+  nativeAdapter: NativeAdapterHint | null
+): GpuAdapterInfo | undefined {
+  if (nativeAdapter && !nativeAdapter.isSoftware) {
+    const engineName = nativeAdapter.name.toLowerCase();
+    const match = hardwareGpus.find((g) => {
+      const gpuName = (g.name || '').toLowerCase().trim();
+      return gpuName.length > 0 && (engineName.includes(gpuName) || gpuName.includes(engineName));
+    });
+    if (match) return match;
+  }
+  return (
+    hardwareGpus.find((g) => g.kind === 'discrete') ??
+    hardwareGpus.find((g) => g.kind === 'integrated') ??
+    hardwareGpus[0]
+  );
+}
+
 /**
  * Automatically calculates optimal Ink Studio performance settings from detected hardware
- * (System RAM, GPU class/VRAM, WebGL2 availability, and CPU cores) so users never have to tune manually.
+ * (system RAM, GPU class and VRAM, and the adapter the canvas engine really runs on) so users
+ * never have to tune manually. The goal is a light footprint: about a quarter of RAM for tiles,
+ * 1x viewport on integrated and software GPUs, and a VRAM pool sized from the card's real VRAM.
  */
 export function computeRecommendedSettings(
-  hw: Pick<SystemHardwareInfo, 'totalRamMb' | 'cpuLogicalCores' | 'gpus' | 'activeWebGl'>
+  hw: Pick<SystemHardwareInfo, 'totalRamMb' | 'cpuLogicalCores' | 'gpus' | 'activeWebGl'>,
+  nativeAdapter: NativeAdapterHint | null = null
 ): RecommendedPerformanceResult {
   const totalRamMb = Math.max(2048, Math.round(hw.totalRamMb || 8192));
   const gpus = Array.isArray(hw.gpus) ? hw.gpus : [];
-  const hasDiscreteGpu = gpus.some((g) => g.kind === 'discrete');
-  const maxDiscreteVramMb = gpus
-    .filter((g) => g.kind === 'discrete')
-    .reduce((max, g) => Math.max(max, g.vramMb || 0), 0);
+  const hardwareGpus = gpus.filter(
+    (g) => g.kind !== 'software' && !isSoftwareRendererString(g.name)
+  );
+  const hasDiscreteGpu = hardwareGpus.some((g) => g.kind === 'discrete');
 
   const webglAvailable = Boolean(hw.activeWebGl?.available);
   const webglIsSoftware =
     !webglAvailable || isSoftwareRendererString(hw.activeWebGl?.renderer || '');
-  const onlySoftwareGpu =
-    webglIsSoftware && (gpus.length === 0 || gpus.every((g) => g.kind === 'software'));
+  const noHardwareGpu = webglIsSoftware && hardwareGpus.length === 0;
+  // The engine falls back to WARP when no adapter supports its DX12 requirements (for example
+  // Haswell-era Intel iGPUs or pre-DX12 GeForce cards), even though the OS lists a hardware GPU.
+  const engineOnSoftware = nativeAdapter?.isSoftware === true;
 
-  // Software-only / no hardware GPU fallback
-  if (onlySoftwareGpu) {
-    const percent = totalRamMb <= 4096 ? 45 : 55;
-    const budgetMb = memoryPercentToMb(percent, totalRamMb);
-    const ramStr =
-      Math.round(budgetMb / 102.4) / 10 >= 1
-        ? `${(budgetMb / 1024).toFixed(1)} GB`
-        : `${budgetMb} MB`;
+  const budgetMb = computeCompactRamBudgetMb(totalRamMb);
+  const percent = memoryMbToPercent(budgetMb, totalRamMb);
+  const ramLabel = formatBudgetLabel(budgetMb);
+
+  if (noHardwareGpu || engineOnSoftware) {
     return {
       profileLabel: t('Auto (CPU Safe)'),
-      summary: t('{ram} RAM · Canvas 2D CPU · 1× Scale', { ram: ramStr }),
+      summary: t('{ram} RAM · {gpu} · {pool} Cache', {
+        ram: ramLabel,
+        gpu: t('WARP (Software)'),
+        pool: td(GPU_TEXTURE_POOL_CONFIGS.low.label),
+      }),
       settings: {
         autoOptimizePerformance: true,
         memoryAllocationPercent: percent,
         tileMemoryBudgetMb: budgetMb,
         undoRamSteps: totalRamMb <= 4096 ? 8 : 12,
         offloadInactiveTabs: true,
-        renderBackend: 'canvas2d',
-        gpuPowerPreference: 'default',
+        // Stay on 'auto': the engine already falls back to WARP by itself, and pinning software
+        // mode would keep the canvas on the CPU even after a driver update fixes DX12.
+        renderBackend: 'auto',
+        gpuPowerPreference: hasDiscreteGpu ? 'high-performance' : 'default',
         desktopGraphicsApi: 'auto',
         gpuBrushAcceleration: false,
         gpuTexturePoolPreset: 'low',
-        layerStackCaching: false,
+        // On a CPU rasterizer the 3-slice stack cache saves far more work per frame than the two
+        // viewport-sized textures it costs.
+        layerStackCaching: true,
         viewportResolutionScale: '1x',
         canvasFilteringQuality: 'auto',
         scratchDiskCompression: 'lz4',
@@ -328,68 +412,42 @@ export function computeRecommendedSettings(
     };
   }
 
-  // Tiered hardware calibration based on system RAM & GPU class
-  let percent = 60;
-  let undoRamSteps = 15;
-  let gpuTexturePoolPreset: GpuTexturePoolPreset = 'balanced';
-  let viewportResolutionScale: ViewportResolutionScale = 'capped-2x';
-  let preview3DMaxResolution: Preview3DMaxResolution = 1920;
-  let preview3DAntialias = true;
-  let profileLabel = t('Auto (Balanced)');
+  const engineGpu = pickEngineGpu(hardwareGpus, nativeAdapter);
+  const onDedicatedGpu = engineGpu?.kind === 'discrete';
 
+  // Integrated GPUs share system RAM, so their tile pool stays small; dedicated GPUs get a pool
+  // sized from their real VRAM.
+  const gpuTexturePoolPreset: GpuTexturePoolPreset = onDedicatedGpu
+    ? poolPresetForDedicatedVram(engineGpu?.vramMb ?? 0)
+    : totalRamMb <= 8192
+      ? 'low'
+      : 'balanced';
+  const viewportResolutionScale: ViewportResolutionScale = onDedicatedGpu ? 'capped-2x' : '1x';
+
+  let undoRamSteps = 18;
+  let preview3DMaxResolution: Preview3DMaxResolution = 1920;
+  let preview3DAntialias = onDedicatedGpu;
+  let profileLabel = onDedicatedGpu ? t('Auto (High GPU)') : t('Auto (Balanced)');
   if (totalRamMb <= 4096) {
-    percent = 50;
     undoRamSteps = 8;
-    gpuTexturePoolPreset = 'low';
-    viewportResolutionScale = '1x';
     preview3DMaxResolution = 1024;
     preview3DAntialias = false;
     profileLabel = t('Auto (Compact RAM)');
   } else if (totalRamMb <= 8192) {
-    percent = 55;
     undoRamSteps = 12;
-    gpuTexturePoolPreset = hasDiscreteGpu ? 'high' : 'balanced';
-    viewportResolutionScale = 'capped-2x';
-    preview3DMaxResolution = 1920;
-    preview3DAntialias = true;
     profileLabel = t('Auto (Standard)');
-  } else if (totalRamMb >= 24576 && (hasDiscreteGpu || (hw.activeWebGl?.maxArrayLayers ?? 0) >= 1024)) {
-    percent = 65;
+  } else if (totalRamMb >= 24576 && onDedicatedGpu) {
     undoRamSteps = 25;
-    // Unknown VRAM (0) must not be treated as "plenty": only a confirmed >= 4 GB dGPU gets
-    // the 1 GiB 'ultra' pool; everything else stays on 'high'.
-    gpuTexturePoolPreset = hasDiscreteGpu && maxDiscreteVramMb >= 4096 ? 'ultra' : 'high';
-    viewportResolutionScale = 'capped-2x';
     preview3DMaxResolution = 2560;
-    preview3DAntialias = true;
     profileLabel = t('Auto (Workstation)');
-  } else {
-    // 16 GB class — use 'high' (512 slices) when WebGL2 supports >=512 array layers so
-    // multi-layer 600 DPI manga canvases don't thrash TEXTURE_2D_ARRAY LRU eviction mid-frame!
-    percent = 60;
-    undoRamSteps = 18;
-    const supportsHighPool = (hw.activeWebGl?.maxArrayLayers ?? 0) >= 512;
-    gpuTexturePoolPreset = hasDiscreteGpu || supportsHighPool ? 'high' : 'balanced';
-    viewportResolutionScale = 'capped-2x';
-    preview3DMaxResolution = 1920;
-    preview3DAntialias = true;
-    profileLabel = hasDiscreteGpu ? t('Auto (High GPU)') : t('Auto (Balanced)');
   }
-
-  const budgetMb = memoryPercentToMb(percent, totalRamMb);
-  const ramLabel =
-    budgetMb >= 1024
-      ? `${(budgetMb / 1024).toFixed(budgetMb % 1024 === 0 ? 0 : 1)} GB`
-      : `${budgetMb} MB`;
-  const gpuLabel = hasDiscreteGpu ? t('Dedicated GPU') : t('WebGL2 GPU');
-  const poolLabel = td(GPU_TEXTURE_POOL_CONFIGS[gpuTexturePoolPreset].label);
 
   return {
     profileLabel,
     summary: t('{ram} RAM · {gpu} · {pool} Cache', {
       ram: ramLabel,
-      gpu: gpuLabel,
-      pool: poolLabel,
+      gpu: onDedicatedGpu ? t('Dedicated GPU') : t('Integrated'),
+      pool: td(GPU_TEXTURE_POOL_CONFIGS[gpuTexturePoolPreset].label),
     }),
     settings: {
       autoOptimizePerformance: true,
@@ -423,7 +481,7 @@ export function buildPerformancePreset(
 ): Partial<AppSettings> {
   switch (preset) {
     case 'battery': {
-      const percent = 40;
+      const percent = 25;
       return {
         autoOptimizePerformance: false,
         memoryAllocationPercent: percent,
@@ -431,6 +489,7 @@ export function buildPerformancePreset(
         undoRamSteps: 8,
         offloadInactiveTabs: true,
         renderBackend: 'auto',
+        desktopGraphicsApi: 'auto',
         gpuPowerPreference: 'low-power',
         gpuBrushAcceleration: true,
         gpuTexturePoolPreset: 'low',
@@ -443,14 +502,15 @@ export function buildPerformancePreset(
       };
     }
     case 'maximum': {
-      const percent = 70;
+      const percent = 50;
       return {
         autoOptimizePerformance: false,
         memoryAllocationPercent: percent,
         tileMemoryBudgetMb: memoryPercentToMb(percent, totalRamMb),
         undoRamSteps: 25,
         offloadInactiveTabs: true,
-        renderBackend: 'webgl2',
+        renderBackend: 'auto',
+        desktopGraphicsApi: 'auto',
         gpuPowerPreference: 'high-performance',
         gpuBrushAcceleration: true,
         gpuTexturePoolPreset: totalRamMb >= 16384 ? 'ultra' : 'high',
@@ -465,7 +525,8 @@ export function buildPerformancePreset(
       };
     }
     case 'compatibility': {
-      const percent = 50;
+      // Canvas engine on WARP (CPU). The interface keeps its own graphics API setting.
+      const percent = 25;
       return {
         autoOptimizePerformance: false,
         memoryAllocationPercent: percent,
@@ -476,7 +537,7 @@ export function buildPerformancePreset(
         gpuPowerPreference: 'default',
         gpuBrushAcceleration: false,
         gpuTexturePoolPreset: 'low',
-        layerStackCaching: false,
+        layerStackCaching: true,
         viewportResolutionScale: '1x',
         canvasFilteringQuality: 'auto',
         scratchDiskCompression: 'lz4',
@@ -486,14 +547,15 @@ export function buildPerformancePreset(
     }
     case 'balanced':
     default: {
-      const percent = 60;
+      const budgetMb = computeCompactRamBudgetMb(totalRamMb);
       return {
         autoOptimizePerformance: false,
-        memoryAllocationPercent: percent,
-        tileMemoryBudgetMb: memoryPercentToMb(percent, totalRamMb),
+        memoryAllocationPercent: memoryMbToPercent(budgetMb, totalRamMb),
+        tileMemoryBudgetMb: budgetMb,
         undoRamSteps: 15,
         offloadInactiveTabs: true,
         renderBackend: 'auto',
+        desktopGraphicsApi: 'auto',
         gpuPowerPreference: 'high-performance',
         gpuBrushAcceleration: true,
         gpuTexturePoolPreset: 'balanced',
@@ -674,13 +736,20 @@ export interface RegisteredCompositorHooks {
   flushGpuCaches: () => void;
 }
 
+/** Result of a tile purge: freed bytes, plus whether it already dropped the GPU tile pool. */
+export interface PurgeTilesOutcome {
+  freedBytes: number;
+  flushedGpu: boolean;
+}
+
 export interface RegisteredMemoryHooks {
   getActiveTileBytes: () => number;
   getTileBudgetBytes: () => number;
   getUndoStats: () => { ramSteps: number; diskSteps: number; compressedRamBytes: number };
   getActiveSessionIds: () => string[];
-  purgeTiles: () => Promise<number>;
+  purgeTiles: () => Promise<number | PurgeTilesOutcome>;
   purgeUndo: () => Promise<number>;
+  /** Fallback GPU flush when no compositor hooks are registered (no canvas mounted). */
   flushBrushGpuCaches?: () => void;
   refreshNativeMemoryStats?: () => Promise<{
     ramTotalBytes: number;
@@ -688,23 +757,28 @@ export interface RegisteredMemoryHooks {
     vramUsedBytes: number;
     vramSlotsUsed: number;
     vramSlotsCapacity: number;
+    /** Undo history entries across all open documents. */
+    historyEntryCount?: number;
   } | null>;
 }
 
 type PerfListener = (config: RuntimePerformanceConfig) => void;
 
 /**
- * Resolves the effective desktop graphics API flag persisted to Rust `performance.json`.
- * Choosing `Canvas 2D (CPU)` / Compatibility Mode on Windows desktop maps `auto` to `warp`
- * so the native DX12 `ink-engine` restarts cleanly on Microsoft Basic Render Driver (WARP).
+ * Builds the startup config persisted to Rust `performance.json` (applied on next launch).
+ * The canvas engine and the WebView2 interface are configured separately: software mode
+ * (`renderBackend: 'canvas2d'`) puts only the DX12 canvas engine on WARP, while
+ * `desktopGraphicsApi` picks the interface's ANGLE backend.
  */
-export function resolveEffectiveDesktopGraphicsApi(
-  settings: Pick<AppSettings, 'renderBackend' | 'desktopGraphicsApi'>
-): DesktopGraphicsApi {
-  if (settings.renderBackend === 'canvas2d' && settings.desktopGraphicsApi === 'auto') {
-    return 'warp';
-  }
-  return settings.desktopGraphicsApi;
+export function buildStartupPerformanceConfig(settings: AppSettings): StartupPerformanceConfig {
+  return {
+    gpuPowerPreference: settings.gpuPowerPreference,
+    desktopGraphicsApi: settings.desktopGraphicsApi,
+    engineSoftwareAdapter: settings.renderBackend === 'canvas2d',
+    scratchDiskPath: settings.scratchDiskPath || '',
+    scratchDiskCompression: settings.scratchDiskCompression,
+    cpuWorkerThreads: settings.cpuWorkerThreads,
+  };
 }
 
 class PerformanceManager {
@@ -715,6 +789,7 @@ class PerformanceManager {
   private memoryHooks: RegisteredMemoryHooks | null = null;
   private invokePromise: Promise<typeof import('@tauri-apps/api/core').invoke> | null = null;
   private lastAppliedStartupConfig: StartupPerformanceConfig | null = null;
+  private nativeAdapterHint: NativeAdapterHint | null = null;
 
   private getInvoke(): Promise<typeof import('@tauri-apps/api/core').invoke> {
     if (!this.invokePromise) {
@@ -747,6 +822,25 @@ class PerformanceManager {
     return next;
   }
 
+  /**
+   * The adapter the native canvas engine runs on (from `native_engine_get_status`), or `null`
+   * on the web and before the engine has started. The last known value is kept.
+   */
+  public async getNativeAdapterHint(): Promise<NativeAdapterHint | null> {
+    if (!isTauriEnvironment()) return null;
+    try {
+      const invoke = await this.getInvoke();
+      const status = await invoke<{ active?: boolean; adapterName?: string }>(
+        'native_engine_get_status'
+      );
+      const hint = nativeAdapterHintFromStatus(status);
+      if (hint) this.nativeAdapterHint = hint;
+    } catch {
+      // Engine unavailable: keep the last known adapter.
+    }
+    return this.nativeAdapterHint;
+  }
+
   public registerCompositorHooks(hooks: RegisteredCompositorHooks | null): void {
     this.compositorHooks = hooks;
   }
@@ -757,10 +851,19 @@ class PerformanceManager {
 
   public needsRestartForDesktopGpuFlags(settings: AppSettings): boolean {
     if (!isTauriEnvironment() || !this.lastAppliedStartupConfig) return false;
-    const effectiveApi = resolveEffectiveDesktopGraphicsApi(settings);
+    const applied = this.lastAppliedStartupConfig;
+    const next = buildStartupPerformanceConfig(settings);
+    // The power preference only chooses between GPUs: with one (or no) hardware adapter, as on
+    // most iGPU laptops, changing it changes nothing, so it must not ask for a restart.
+    const hardwareGpuCount = (this.cachedHardwareInfo?.gpus ?? []).filter(
+      (g) => g.kind !== 'software'
+    ).length;
+    const powerPreferenceChanged =
+      hardwareGpuCount > 1 && applied.gpuPowerPreference !== next.gpuPowerPreference;
     return (
-      this.lastAppliedStartupConfig.gpuPowerPreference !== settings.gpuPowerPreference ||
-      this.lastAppliedStartupConfig.desktopGraphicsApi !== effectiveApi
+      powerPreferenceChanged ||
+      applied.desktopGraphicsApi !== next.desktopGraphicsApi ||
+      Boolean(applied.engineSoftwareAdapter) !== Boolean(next.engineSoftwareAdapter)
     );
   }
 
@@ -903,13 +1006,7 @@ class PerformanceManager {
     }
     try {
       const invoke = await this.getInvoke();
-      const payload: StartupPerformanceConfig = {
-        gpuPowerPreference: settings.gpuPowerPreference,
-        desktopGraphicsApi: resolveEffectiveDesktopGraphicsApi(settings),
-        scratchDiskPath: settings.scratchDiskPath || '',
-        scratchDiskCompression: settings.scratchDiskCompression,
-        cpuWorkerThreads: settings.cpuWorkerThreads,
-      };
+      const payload = buildStartupPerformanceConfig(settings);
       const native = await invoke<{
         totalRamMb: number;
         availableRamMb: number;
@@ -956,6 +1053,7 @@ class PerformanceManager {
       vramUsedBytes: number;
       vramSlotsUsed: number;
       vramSlotsCapacity: number;
+      historyEntryCount?: number;
     } | null = null;
     if (this.memoryHooks?.refreshNativeMemoryStats) {
       try {
@@ -1045,7 +1143,10 @@ class PerformanceManager {
       activeTileMb,
       tileBudgetMb,
       tilePercent: Math.min(100, Math.round((activeTileMb / tileBudgetMb) * 100)),
-      ramUndoSteps: undoStats.ramSteps,
+      ramUndoSteps:
+        typeof nativeStats?.historyEntryCount === 'number'
+          ? nativeStats.historyEntryCount
+          : undoStats.ramSteps,
       diskUndoSteps: undoStats.diskSteps,
       compressedRamUndoMb: Math.round((undoStats.compressedRamBytes / (1024 * 1024)) * 10) / 10,
       scratchDiskUsedMb: Math.round((scratchDiskUsedBytes / (1024 * 1024)) * 10) / 10,
@@ -1062,8 +1163,15 @@ class PerformanceManager {
     let flushedGpuTextures = false;
     let freedScratchBytes = 0;
 
+    let gpuFlushedByTilePurge = false;
     if ((scope === 'tiles' || scope === 'all') && this.memoryHooks) {
-      freedTileBytes = await this.memoryHooks.purgeTiles();
+      const outcome = await this.memoryHooks.purgeTiles();
+      if (typeof outcome === 'number') {
+        freedTileBytes = outcome;
+      } else {
+        freedTileBytes = outcome.freedBytes;
+        gpuFlushedByTilePurge = outcome.flushedGpu;
+      }
     }
 
     if ((scope === 'undo' || scope === 'all') && this.memoryHooks) {
@@ -1071,11 +1179,14 @@ class PerformanceManager {
     }
 
     if (scope === 'gpu' || scope === 'all') {
-      if (this.compositorHooks) {
+      // One flush only: each flush evicts every resident GPU tile, and the next frames re-upload
+      // the visible ones. The native tile purge already flushed when it ran.
+      if (gpuFlushedByTilePurge) {
+        flushedGpuTextures = true;
+      } else if (this.compositorHooks) {
         this.compositorHooks.flushGpuCaches();
         flushedGpuTextures = true;
-      }
-      if (this.memoryHooks?.flushBrushGpuCaches) {
+      } else if (this.memoryHooks?.flushBrushGpuCaches) {
         this.memoryHooks.flushBrushGpuCaches();
         flushedGpuTextures = true;
       }

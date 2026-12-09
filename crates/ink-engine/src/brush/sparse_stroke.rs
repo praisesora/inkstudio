@@ -2759,10 +2759,8 @@ impl GpuBrushEngine {
         );
         let tip_mode = if !is_tex {
             0u32
-        } else if tip_arr.is_r8_alpha {
-            2u32
         } else {
-            1u32
+            tip_arr.tip_mode()
         };
         let tip_layers = tip_arr.layer_count;
         let paper_size = [paper.width as f32, paper.height as f32];
@@ -3183,10 +3181,8 @@ impl GpuBrushEngine {
         );
         let tip_mode = if !is_tex {
             0u32
-        } else if tip_arr.is_r8_alpha {
-            2u32
         } else {
-            1u32
+            tip_arr.tip_mode()
         };
         let key = (self.dab_uniform_buf_gen, tip_arr.id, paper.id);
         let tip_layers = tip_arr.layer_count;

@@ -505,7 +505,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
         // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
-        let is_r8_tip = (u.flags0.x == 2u);
+        // flags0.x == 3u is the same R8 alpha mask with black ink (Clip Studio alpha-only tips).
+        let is_r8_tip = (u.flags0.x >= 2u);
         shape_a = select(tex.a, tex.r, is_r8_tip);
         let straight_rgb = select(
             select(
@@ -513,7 +514,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
                 clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
                 tex.a > 1e-5,
             ),
-            vec3<f32>(1.0),
+            select(vec3<f32>(1.0), vec3<f32>(0.0), u.flags0.x == 3u),
             is_r8_tip,
         );
         if (u.flags0.y != 0u) {{
@@ -721,7 +722,8 @@ fn composite_dab(
         let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
         // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
-        let is_r8_tip = (u.flags0.x == 2u);
+        // flags0.x == 3u is the same R8 alpha mask with black ink (Clip Studio alpha-only tips).
+        let is_r8_tip = (u.flags0.x >= 2u);
         shape_a = select(tex.a, tex.r, is_r8_tip);
         let straight_rgb = select(
             select(
@@ -729,7 +731,7 @@ fn composite_dab(
                 clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
                 tex.a > 1e-5,
             ),
-            vec3<f32>(1.0),
+            select(vec3<f32>(1.0), vec3<f32>(0.0), u.flags0.x == 3u),
             is_r8_tip,
         );
         if (u.flags0.y != 0u) {{

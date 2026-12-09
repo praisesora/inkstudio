@@ -75,6 +75,8 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
   }
 
   const isCrash = crashMessage !== null;
+  // Already on WARP: "switch to WARP and restart" would only replay the same failure.
+  const alreadySoftware = /basic render|warp|software/i.test(status.adapterName || '');
 
   if (status.initializing && !isCrash) {
     return (
@@ -98,9 +100,9 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
       const current = loadAppSettings();
       const updated = {
         ...current,
-        performanceAutoMode: false,
+        autoOptimizePerformance: false,
+        // Moves only the canvas engine to WARP; the interface keeps its graphics API.
         renderBackend: 'canvas2d' as const,
-        desktopGraphicsApi: 'warp' as const,
       };
       saveAppSettings(updated);
       const syncRes = await performanceManager.syncDesktopBackendConfig(updated);
@@ -224,6 +226,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
               <span>{isRestarting ? t('Restarting...') : t('Restart Ink Studio')}</span>
             </button>
           )}
+          {!alreadySoftware && (
           <button
             type="button"
             disabled={isRestarting}
@@ -241,6 +244,7 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
                 : t('Switch to Software Mode (WARP) & Restart')}
             </span>
           </button>
+          )}
         </div>
       </div>
     </div>

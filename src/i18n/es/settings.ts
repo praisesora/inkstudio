@@ -968,7 +968,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Always Smooth': 'Siempre suave (bilineal)',
   'Always Sharp (Nearest)': 'Siempre nítido (vecino más cercano)',
   'Desktop Graphics API': 'API gráfica de escritorio',
-  'Desktop Graphics API (ANGLE)': 'API gráfica de escritorio (ANGLE)',
+  'Interface Graphics API (ANGLE)': 'API gráfica de la interfaz (ANGLE)',
   'Auto (OS Default)': 'Automático (predeterminado del sistema)',
   'WARP (Software)': 'WARP (software)',
   'Undo & Multi-Document Memory': 'Deshacer y memoria de varios documentos',

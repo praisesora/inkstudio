@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import {
   AppSettings,
-  CanvasFilteringQuality,
   DEFAULT_APP_SETTINGS,
   DesktopGraphicsApi,
   GpuPowerPreference,
@@ -29,6 +28,7 @@ import {
 import {
   GPU_TEXTURE_POOL_CONFIGS,
   LiveMemoryTelemetry,
+  NativeAdapterHint,
   PurgeScope,
   SystemHardwareInfo,
   buildPerformancePreset,
@@ -84,6 +84,7 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
   );
 
   const [hwInfo, setHwInfo] = useState<SystemHardwareInfo | null>(null);
+  const [nativeAdapter, setNativeAdapter] = useState<NativeAdapterHint | null>(null);
   const [telemetry, setTelemetry] = useState<LiveMemoryTelemetry | null>(null);
   const [isRefreshingHw, setIsRefreshingHw] = useState(false);
   const [isPurging, setIsPurging] = useState(false);
@@ -101,6 +102,7 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
     try {
       const info = await performanceManager.detectHardwareInfo(force);
       setHwInfo(info);
+      setNativeAdapter(await performanceManager.getNativeAdapterHint());
       return info;
     } finally {
       setIsRefreshingHw(false);
@@ -140,9 +142,10 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
             maxTextureSize: 4096,
             maxArrayLayers: 256,
           },
-        }
+        },
+        nativeAdapter
       ),
-    [hwInfo, totalRamMb, cpuCores, lang]
+    [hwInfo, nativeAdapter, totalRamMb, cpuCores, lang]
   );
 
   const currentBudgetMb = Math.max(
@@ -162,7 +165,7 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
 
   const handleEnableAuto = async (showFeedback = true) => {
     const info = hwInfo ?? (await refreshHardware(false));
-    const rec = computeRecommendedSettings(info);
+    const rec = computeRecommendedSettings(info, await performanceManager.getNativeAdapterHint());
     onUpdateSettings({
       ...settings,
       ...rec.settings,
@@ -274,8 +277,17 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
   };
 
   const needsRestart = performanceManager.needsRestartForDesktopGpuFlags(settings);
+  // Without a mounted canvas (Home screen) telemetry only has the generic 'Native DX12 Engine'
+  // label, so show the adapter the engine reported instead.
+  const telemetryRendererName = telemetry?.compositor?.rendererName;
   const activeRendererName =
-    telemetry?.compositor?.rendererName || hwInfo?.activeWebGl?.renderer || t('Detecting...');
+    (telemetryRendererName && telemetryRendererName !== 'Native DX12 Engine'
+      ? telemetryRendererName
+      : null) ||
+    nativeAdapter?.name ||
+    telemetryRendererName ||
+    hwInfo?.activeWebGl?.renderer ||
+    t('Detecting...');
   const activeRendererLower = activeRendererName.toLowerCase();
   const activePoolSpec =
     GPU_TEXTURE_POOL_CONFIGS[settings.gpuTexturePoolPreset] ?? GPU_TEXTURE_POOL_CONFIGS.high;
@@ -290,7 +302,8 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
     4,
     ((memLimits.idealMaxMb - memLimits.idealMinMb) / barScaleMax) * 100
   );
-  const isOverIdeal = currentBudgetMb > memLimits.idealMaxMb;
+  // Warn only above 70% of system RAM; the ideal band itself is 20-40%.
+  const isOverIdeal = currentBudgetMb > memLimits.warnAboveMb;
 
   return (
     <div className="space-y-4" data-testid="performance-settings-tab">
@@ -345,7 +358,10 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
             type="button"
             onClick={() => handleApplyPreset('maximum', 'Max Performance')}
             className={`py-1.5 px-2 rounded-ui-sm text-[11px] transition-colors cursor-pointer border ${
-              !isAutoMode && settings.renderBackend === 'webgl2' && settings.gpuPowerPreference === 'high-performance'
+              !isAutoMode &&
+              settings.renderBackend !== 'canvas2d' &&
+              settings.gpuPowerPreference === 'high-performance' &&
+              settings.viewportResolutionScale === 'native'
                 ? 'bg-ui-control-active text-ui-primary font-medium border-ui-accent-border'
                 : 'bg-ui-input text-ui-secondary border-ui-subtle hover:text-ui-primary hover:bg-ui-control-hover'
             }`}
@@ -506,28 +522,25 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
           <h3 className="text-xs font-medium text-ui-primary">{t('Graphics & Rendering')}</h3>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
+        {/* Canvas engine: hardware DX12 (falls back to WARP by itself) or forced WARP software mode.
+            Only the desktop canvas engine reads this; the interface API is set separately below. */}
+        {isDesktopTauri && (
+        <div className="grid grid-cols-2 gap-1.5">
           {(
             [
               { id: 'auto', label: 'Auto (GPU)' },
-              { id: 'webgl2', label: 'WebGL2 GPU' },
-              { id: 'canvas2d', label: 'Canvas 2D (CPU)' },
+              { id: 'canvas2d', label: 'WARP (Software)' },
             ] as Array<{ id: RenderBackend; label: string }>
           ).map((opt) => {
-            const selected = settings.renderBackend === opt.id;
+            // 'webgl2' is a legacy value from the WebGL renderer; it behaves exactly like 'auto'.
+            const selected =
+              settings.renderBackend === opt.id ||
+              (opt.id === 'auto' && settings.renderBackend === 'webgl2');
             return (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => {
-                  if (isDesktopTauri && opt.id === 'canvas2d') {
-                    patchManual({ renderBackend: opt.id, desktopGraphicsApi: 'warp' });
-                  } else if (isDesktopTauri && settings.desktopGraphicsApi === 'warp') {
-                    patchManual({ renderBackend: opt.id, desktopGraphicsApi: 'auto' });
-                  } else {
-                    patchManual({ renderBackend: opt.id });
-                  }
-                }}
+                onClick={() => patchManual({ renderBackend: opt.id })}
                 className={`py-1.5 px-2 rounded-ui-sm text-[11px] transition-colors cursor-pointer border ${
                   selected
                     ? 'bg-ui-control-active text-ui-primary font-medium border-ui-accent-border'
@@ -539,6 +552,7 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
             );
           })}
         </div>
+        )}
 
         <div className="flex items-center justify-between gap-3 pt-2 border-t border-ui-subtle">
           <span className="text-xs text-ui-primary">{t('Graphics Card')}</span>
@@ -693,27 +707,9 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
                 </select>
               </div>
 
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-xs text-ui-primary">{t('Zoom Texture Filtering')}</span>
-                <select
-                  aria-label={t('Canvas Texture Filtering')}
-                  value={settings.canvasFilteringQuality}
-                  onChange={(e) =>
-                    patchManual({
-                      canvasFilteringQuality: e.target.value as CanvasFilteringQuality,
-                    })
-                  }
-                  className="bg-ui-input text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default cursor-pointer"
-                >
-                  <option value="auto">{t('Auto (Crisp ≥200%)')}</option>
-                  <option value="smooth">{t('Always Smooth')}</option>
-                  <option value="pixelated">{t('Always Sharp (Nearest)')}</option>
-                </select>
-              </div>
-
               {isDesktopTauri && (
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs text-ui-primary">{t('Desktop Graphics API (ANGLE)')}</span>
+                  <span className="text-xs text-ui-primary">{t('Interface Graphics API (ANGLE)')}</span>
                   <select
                     aria-label={t('Desktop Graphics API')}
                     value={settings.desktopGraphicsApi}
@@ -732,20 +728,9 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
               )}
 
               <label className="flex items-center justify-between py-0.5 cursor-pointer">
-                <span className="text-xs text-ui-primary">{t('GPU Brush Acceleration')}</span>
-                <input
-                  type="checkbox"
-                  disabled={settings.renderBackend === 'canvas2d'}
-                  checked={settings.gpuBrushAcceleration}
-                  onChange={(e) => patchManual({ gpuBrushAcceleration: e.target.checked })}
-                />
-              </label>
-
-              <label className="flex items-center justify-between py-0.5 cursor-pointer">
                 <span className="text-xs text-ui-primary">{t('Baked Layer Stack Cache')}</span>
                 <input
                   type="checkbox"
-                  disabled={settings.renderBackend === 'canvas2d'}
                   checked={settings.layerStackCaching}
                   onChange={(e) => patchManual({ layerStackCaching: e.target.checked })}
                 />
@@ -783,25 +768,6 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs text-ui-primary">{t('In-RAM Undo Steps')}</span>
-                  <span className="font-ui-mono tabular-nums text-[11px] text-ui-primary">
-                    {t('{n} steps', { n: settings.undoRamSteps })}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  aria-label={t('In-RAM undo steps')}
-                  min={4}
-                  max={50}
-                  step={1}
-                  value={settings.undoRamSteps}
-                  onChange={(e) => patchManual({ undoRamSteps: Number(e.target.value) })}
-                  className="w-full"
-                />
-              </div>
-
               <label className="flex items-center justify-between py-0.5 cursor-pointer">
                 <span className="text-xs text-ui-primary">{t('Offload Inactive Document Tabs')}</span>
                 <input
@@ -821,14 +787,6 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
                     className="px-2 py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary cursor-pointer disabled:opacity-50 transition-colors"
                   >
                     {t('Tiles')}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isPurging}
-                    onClick={() => void handlePurge('undo')}
-                    className="px-2 py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary cursor-pointer disabled:opacity-50 transition-colors"
-                  >
-                    {t('Undo')}
                   </button>
                   <button
                     type="button"
@@ -899,16 +857,6 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
                     />
                   </div>
 
-                  <label className="flex items-center justify-between py-0.5 cursor-pointer">
-                    <span className="text-xs text-ui-primary">{t('Native Rust Acceleration')}</span>
-                    <input
-                      type="checkbox"
-                      checked={settings.useNativeRustAcceleration}
-                      onChange={(e) =>
-                        patchManual({ useNativeRustAcceleration: e.target.checked })
-                      }
-                    />
-                  </label>
                 </>
               )}
             </div>

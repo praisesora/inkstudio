@@ -135,26 +135,24 @@ describe('Startup native document initialization (no blank transparent launch ca
     expect(bridge.isNativeCanvasActive()).toBe(true);
   });
 
-  it('maps Canvas 2D (CPU) desktop renderBackend to WARP software DX12 mode', async () => {
-    const { resolveEffectiveDesktopGraphicsApi } = await import('../performanceManager');
-    expect(
-      resolveEffectiveDesktopGraphicsApi({
-        renderBackend: 'canvas2d',
-        desktopGraphicsApi: 'auto',
-      })
-    ).toBe('warp');
-    expect(
-      resolveEffectiveDesktopGraphicsApi({
-        renderBackend: 'auto',
-        desktopGraphicsApi: 'auto',
-      })
-    ).toBe('auto');
-    expect(
-      resolveEffectiveDesktopGraphicsApi({
-        renderBackend: 'canvas2d',
-        desktopGraphicsApi: 'd3d11',
-      })
-    ).toBe('d3d11');
+  it('puts only the canvas engine on WARP in software mode, not the interface', async () => {
+    const { buildStartupPerformanceConfig } = await import('../performanceManager');
+    const { DEFAULT_APP_SETTINGS } = await import('../../types/settings');
+    const software = buildStartupPerformanceConfig({
+      ...DEFAULT_APP_SETTINGS,
+      renderBackend: 'canvas2d',
+      desktopGraphicsApi: 'auto',
+    });
+    expect(software.engineSoftwareAdapter).toBe(true);
+    expect(software.desktopGraphicsApi).toBe('auto');
+
+    const hardware = buildStartupPerformanceConfig({
+      ...DEFAULT_APP_SETTINGS,
+      renderBackend: 'auto',
+      desktopGraphicsApi: 'd3d11',
+    });
+    expect(hardware.engineSoftwareAdapter).toBe(false);
+    expect(hardware.desktopGraphicsApi).toBe('d3d11');
   });
 
   it('does not pin initPromise to false when DX12 is not yet active on the first probe', async () => {

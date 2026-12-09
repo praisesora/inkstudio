@@ -30,6 +30,10 @@ pub enum BrushTextureKind {
 enum CpuTipPixels {
     /// Single-channel `R8` alpha mask (`r == g == b == 255` wherever `a > 0`) — 4× smaller than RGBA8.
     AlphaMaskR8(Arc<Vec<u8>>),
+    /// Single-channel `R8` alpha mask with black ink (`r == g == b == 0` wherever `a > 0`). This is
+    /// how Clip Studio `.sut` alpha-only and 1-bit tip layers decode. Keeping the ink colour lets
+    /// dual-tone / colour tips still read black, while storing 1 byte per pixel instead of 4.
+    AlphaMaskR8Black(Arc<Vec<u8>>),
     /// Full 4-channel straight `RGBA8` (for color tips, dual-tone tips, and non-white custom tips).
     Rgba8(Arc<Vec<u8>>),
 }
@@ -38,7 +42,7 @@ impl CpuTipPixels {
     #[inline]
     fn byte_len(&self) -> usize {
         match self {
-            Self::AlphaMaskR8(buf) | Self::Rgba8(buf) => buf.len(),
+            Self::AlphaMaskR8(buf) | Self::AlphaMaskR8Black(buf) | Self::Rgba8(buf) => buf.len(),
         }
     }
 }
@@ -100,6 +104,21 @@ pub struct GpuTipArray {
     pub mip_level_count: u32,
     pub aspect_w_over_h: f32,
     pub is_r8_alpha: bool,
+    /// R8 sets only: the tip's ink RGB is black instead of white (see [`CpuTipPixels::AlphaMaskR8Black`]).
+    pub r8_ink_black: bool,
+}
+
+impl GpuTipArray {
+    /// Shader tip mode: `1` = premultiplied RGBA8, `2` = R8 alpha with white ink,
+    /// `3` = R8 alpha with black ink. (`0`, no texture, is decided by the caller.)
+    #[inline]
+    pub fn tip_mode(&self) -> u32 {
+        match (self.is_r8_alpha, self.r8_ink_black) {
+            (false, _) => 1,
+            (true, false) => 2,
+            (true, true) => 3,
+        }
+    }
 }
 
 /// GPU-resident seamless paper / surface heightfield texture (`texture_2d<f32>`, `R8Unorm` with full seamless mipmap chain).
@@ -651,17 +670,22 @@ impl TipTextureCache {
         // Target array dimensions = max width & max height across sub-tips (clamped to 1024).
         let target_w = images.iter().map(|i| i.width).max().unwrap_or(256).clamp(1, 1024);
         let target_h = images.iter().map(|i| i.height).max().unwrap_or(256).clamp(1, 1024);
-        let all_r8_alpha = images
+        let all_r8_white = images
             .iter()
             .all(|img| matches!(img.pixels, CpuTipPixels::AlphaMaskR8(_)));
+        let all_r8_black = images
+            .iter()
+            .all(|img| matches!(img.pixels, CpuTipPixels::AlphaMaskR8Black(_)));
 
         self.evict_lru_tip_arrays_if_needed();
         let tick = self.next_lru_tick();
-        let gpu = if all_r8_alpha {
+        let gpu = if all_r8_white || all_r8_black {
             let layers: Vec<Vec<u8>> = images
                 .iter()
                 .map(|img| {
-                    let CpuTipPixels::AlphaMaskR8(ref r8) = img.pixels else {
+                    let (CpuTipPixels::AlphaMaskR8(ref r8) | CpuTipPixels::AlphaMaskR8Black(ref r8)) =
+                        img.pixels
+                    else {
                         unreachable!();
                     };
                     if img.width == target_w && img.height == target_h {
@@ -671,7 +695,9 @@ impl TipTextureCache {
                     }
                 })
                 .collect();
-            Self::upload_tip_array_r8(device, queue, target_w, target_h, &layers)
+            let mut arr = Self::upload_tip_array_r8(device, queue, target_w, target_h, &layers);
+            arr.r8_ink_black = all_r8_black;
+            arr
         } else {
             // Premultiply every sub-tip before bilinear resize & mipmap generation so semi-transparent
             // edges never develop dark or white filtering halos!
@@ -680,6 +706,7 @@ impl TipTextureCache {
                 .map(|img| {
                     let premul = match &img.pixels {
                         CpuTipPixels::AlphaMaskR8(r8) => expand_r8_alpha_to_premul_rgba8(r8),
+                        CpuTipPixels::AlphaMaskR8Black(r8) => expand_r8_alpha_to_premul_black_rgba8(r8),
                         CpuTipPixels::Rgba8(rgba8) => premultiply_rgba8(rgba8),
                     };
                     if img.width == target_w && img.height == target_h {
@@ -1112,6 +1139,7 @@ impl TipTextureCache {
             mip_level_count,
             aspect_w_over_h: (width as f32 / height.max(1) as f32).clamp(0.05, 20.0),
             is_r8_alpha: true,
+            r8_ink_black: false,
         }
     }
 
@@ -1195,6 +1223,7 @@ impl TipTextureCache {
             mip_level_count,
             aspect_w_over_h: (width as f32 / height.max(1) as f32).clamp(0.05, 20.0),
             is_r8_alpha: false,
+            r8_ink_black: false,
         }
     }
 
@@ -1321,20 +1350,29 @@ impl TipTextureCache {
 
 fn classify_tip_rgba8(rgba8: Vec<u8>) -> CpuTipPixels {
     let mut is_pure_white_alpha = true;
+    let mut is_pure_black_alpha = true;
     for px in rgba8.chunks_exact(4) {
-        if px[3] > 0 && (px[0] != 255 || px[1] != 255 || px[2] != 255) {
+        if px[3] == 0 {
+            continue;
+        }
+        if px[0] != 255 || px[1] != 255 || px[2] != 255 {
             is_pure_white_alpha = false;
+        }
+        if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+            is_pure_black_alpha = false;
+        }
+        if !is_pure_white_alpha && !is_pure_black_alpha {
             break;
         }
     }
+    if !is_pure_white_alpha && !is_pure_black_alpha {
+        return CpuTipPixels::Rgba8(Arc::new(rgba8));
+    }
+    let r8: Vec<u8> = rgba8.chunks_exact(4).map(|px| px[3]).collect();
     if is_pure_white_alpha {
-        let mut r8 = Vec::with_capacity(rgba8.len() / 4);
-        for px in rgba8.chunks_exact(4) {
-            r8.push(px[3]);
-        }
         CpuTipPixels::AlphaMaskR8(Arc::new(r8))
     } else {
-        CpuTipPixels::Rgba8(Arc::new(rgba8))
+        CpuTipPixels::AlphaMaskR8Black(Arc::new(r8))
     }
 }
 
@@ -1350,6 +1388,14 @@ fn rgba8_to_paper_luma_r8(rgba8: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn expand_r8_alpha_to_premul_black_rgba8(r8: &[u8]) -> Vec<u8> {
+    let mut dst = vec![0u8; r8.len() * 4];
+    for (d, &a) in dst.chunks_exact_mut(4).zip(r8.iter()) {
+        d[3] = a;
+    }
+    dst
 }
 
 fn expand_r8_alpha_to_premul_rgba8(r8: &[u8]) -> Vec<u8> {
@@ -1423,6 +1469,66 @@ fn resize_r8_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8>
 fn compute_mip_levels(width: u32, height: u32) -> u32 {
     let max_dim = width.max(height).max(1);
     32 - max_dim.leading_zeros()
+}
+
+/// Largest tip side kept in the CPU tip cache. GPU tip arrays are clamped to 1024 anyway, so a
+/// bigger tip only costs RAM and a resize on the render thread every time its array is rebuilt.
+pub const MAX_TIP_UPLOAD_DIM: u32 = 1024;
+
+/// Shrinks a straight-alpha RGBA8 brush tip so its longest side is at most
+/// [`MAX_TIP_UPLOAD_DIM`]. Meant for the upload worker thread, before the tip reaches the engine.
+/// Box-halves in premultiplied space (no dark fringes, no aliasing on 4096 px tips), then a final
+/// bilinear step to the exact size. A white- or black-ink tip stays exactly white or black, so it
+/// still qualifies for the compact R8 path.
+pub fn downscale_tip_rgba8_for_upload(width: u32, height: u32, rgba8: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let max_side = width.max(height);
+    let expected = (width as usize) * (height as usize) * 4;
+    if max_side <= MAX_TIP_UPLOAD_DIM || width == 0 || height == 0 || rgba8.len() != expected {
+        return (width, height, rgba8);
+    }
+    let scale = MAX_TIP_UPLOAD_DIM as f64 / max_side as f64;
+    let dw = ((width as f64 * scale).round() as u32).clamp(1, MAX_TIP_UPLOAD_DIM);
+    let dh = ((height as f64 * scale).round() as u32).clamp(1, MAX_TIP_UPLOAD_DIM);
+
+    let mut cur = premultiply_rgba8(&rgba8);
+    drop(rgba8);
+    let (mut cw, mut ch) = (width, height);
+    while cw / 2 >= dw && ch / 2 >= dh {
+        let nw = cw / 2;
+        let nh = ch / 2;
+        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        for y in 0..nh as usize {
+            for x in 0..nw as usize {
+                for c in 0..4 {
+                    let at = |sx: usize, sy: usize| cur[(sy * cw as usize + sx) * 4 + c] as u32;
+                    let sum = at(2 * x, 2 * y)
+                        + at(2 * x + 1, 2 * y)
+                        + at(2 * x, 2 * y + 1)
+                        + at(2 * x + 1, 2 * y + 1);
+                    next[(y * nw as usize + x) * 4 + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        cur = next;
+        cw = nw;
+        ch = nh;
+    }
+    if cw != dw || ch != dh {
+        cur = resize_rgba8_bilinear(&cur, cw, ch, dw, dh);
+    }
+    for px in cur.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            for c in 0..3 {
+                px[c] = ((px[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    (dw, dh, cur)
 }
 
 fn premultiply_rgba8(src: &[u8]) -> Vec<u8> {
@@ -1651,6 +1757,91 @@ mod tests {
         assert!(has_color);
         assert!(!color_arr.is_r8_alpha);
         assert_eq!(color_arr.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+    }
+
+    #[test]
+    fn black_ink_alpha_tips_classify_as_r8_and_keep_their_ink() {
+        // Clip Studio alpha-only / 1-bit tips decode as black ink with varying alpha
+        let mut black = vec![0u8; 8 * 8 * 4];
+        for (i, px) in black.chunks_exact_mut(4).enumerate() {
+            px[3] = (i * 4) as u8;
+        }
+        match classify_tip_rgba8(black) {
+            CpuTipPixels::AlphaMaskR8Black(r8) => {
+                assert_eq!(r8.len(), 64);
+                assert_eq!(r8[10], 40);
+            }
+            other => panic!("black alpha tip must be R8 black, got {other:?}"),
+        }
+        assert!(matches!(
+            classify_tip_rgba8(vec![255u8; 4 * 4 * 4]),
+            CpuTipPixels::AlphaMaskR8(_)
+        ));
+        // Mixed black and white ink is a real dual-tone tip: keep RGBA8
+        let mut mixed = vec![255u8; 2 * 1 * 4];
+        mixed[0] = 0;
+        mixed[1] = 0;
+        mixed[2] = 0;
+        assert!(matches!(classify_tip_rgba8(mixed), CpuTipPixels::Rgba8(_)));
+        // Fully transparent pixels carry no ink and do not block the R8 path
+        let mut sparse = vec![0u8; 2 * 1 * 4];
+        sparse[0..4].copy_from_slice(&[0, 0, 0, 255]);
+        sparse[4..8].copy_from_slice(&[255, 0, 0, 0]);
+        assert!(matches!(classify_tip_rgba8(sparse), CpuTipPixels::AlphaMaskR8Black(_)));
+        assert_eq!(expand_r8_alpha_to_premul_black_rgba8(&[0, 128, 255]), vec![
+            0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 255
+        ]);
+    }
+
+    #[test]
+    fn upload_downscale_caps_tips_at_1024_and_keeps_r8_eligibility() {
+        // Small tips pass through untouched
+        let small = vec![7u8; 64 * 32 * 4];
+        let (w, h, out) = downscale_tip_rgba8_for_upload(64, 32, small.clone());
+        assert_eq!((w, h), (64, 32));
+        assert_eq!(out, small);
+
+        // 2048x1024 black-ink tip -> 1024x512, still exactly black ink
+        let mut big = vec![0u8; 2048 * 1024 * 4];
+        for px in big.chunks_exact_mut(4) {
+            px[3] = 200;
+        }
+        let (w, h, out) = downscale_tip_rgba8_for_upload(2048, 1024, big);
+        assert_eq!((w, h), (1024, 512));
+        assert_eq!(out.len(), 1024 * 512 * 4);
+        assert!(out.chunks_exact(4).all(|p| p == [0, 0, 0, 200]));
+        assert!(matches!(classify_tip_rgba8(out), CpuTipPixels::AlphaMaskR8Black(_)));
+
+        // Non power-of-two white tip: exact target size, still pure white where visible
+        let (w, h, out) = downscale_tip_rgba8_for_upload(3000, 1500, vec![255u8; 3000 * 1500 * 4]);
+        assert_eq!((w, h), (1024, 512));
+        assert!(matches!(classify_tip_rgba8(out), CpuTipPixels::AlphaMaskR8(_)));
+
+        // Wrong buffer length is passed through rather than misread
+        let (w, h, out) = downscale_tip_rgba8_for_upload(2048, 2048, vec![0u8; 16]);
+        assert_eq!((w, h, out.len()), (2048, 2048, 16));
+    }
+
+    #[test]
+    fn black_ink_tip_uploads_as_r8_with_black_tip_mode() {
+        let _guard = crate::lock_dx12_test();
+        let Some((device, queue)) = headless_device_queue() else {
+            return;
+        };
+        let mut cache = TipTextureCache::new(&device, &queue);
+        let mut black = vec![0u8; 32 * 32 * 4];
+        for px in black.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        cache
+            .upload_rgba8(&device, &queue, "csp-black-tip".into(), BrushTextureKind::Tip, 32, 32, black)
+            .unwrap();
+        let (has_tip, arr) = cache.resolve_tip_set(&device, &queue, Some("csp-black-tip"), &[]);
+        assert!(has_tip);
+        assert!(arr.is_r8_alpha);
+        assert!(arr.r8_ink_black);
+        assert_eq!(arr.tip_mode(), 3);
+        assert_eq!(arr.texture.format(), wgpu::TextureFormat::R8Unorm);
     }
 
     #[test]

@@ -339,14 +339,14 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
 
   autoOptimizePerformance: true,
   tileMemoryBudgetMb: 1024,
-  memoryAllocationPercent: 60,
+  memoryAllocationPercent: 25,
   undoRamSteps: 15,
   offloadInactiveTabs: true,
   renderBackend: 'auto',
   gpuPowerPreference: 'high-performance',
   desktopGraphicsApi: 'auto',
   gpuBrushAcceleration: true,
-  gpuTexturePoolPreset: 'high',
+  gpuTexturePoolPreset: 'balanced',
   layerStackCaching: true,
   viewportResolutionScale: 'capped-2x',
   canvasFilteringQuality: 'auto',
@@ -572,7 +572,8 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.offloadInactiveTabs === 'boolean'
           ? parsed.offloadInactiveTabs
           : DEFAULT_APP_SETTINGS.offloadInactiveTabs;
-      const validRenderBackend: RenderBackend = ['auto', 'webgl2', 'canvas2d'].includes(
+      // 'webgl2' is a legacy WebGL-renderer value; the DX12 engine treats it exactly like 'auto'.
+      const validRenderBackend: RenderBackend = ['auto', 'canvas2d'].includes(
         parsed.renderBackend
       )
         ? parsed.renderBackend
@@ -591,7 +592,11 @@ export function loadAppSettings(): AppSettings {
         'gl',
         'warp',
       ].includes(parsed.desktopGraphicsApi)
-        ? parsed.desktopGraphicsApi
+        ? // Older builds stored software mode as canvas2d + 'warp', which also forced the whole
+          // interface onto ANGLE WARP. Software mode now only moves the canvas engine to WARP.
+          validRenderBackend === 'canvas2d' && parsed.desktopGraphicsApi === 'warp'
+          ? 'auto'
+          : parsed.desktopGraphicsApi
         : DEFAULT_APP_SETTINGS.desktopGraphicsApi;
       const validGpuBrushAcceleration: boolean =
         typeof parsed.gpuBrushAcceleration === 'boolean'

@@ -30,7 +30,12 @@ import {
 import { enforceColorMode } from '../utils/colorUtils';
 import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
 import { documentStore } from '../utils/documentStore';
-import { computeRecommendedSettings, performanceManager } from '../utils/performanceManager';
+import {
+  computeRecommendedSettings,
+  NativeAdapterHint,
+  performanceManager,
+  SystemHardwareInfo,
+} from '../utils/performanceManager';
 import {
   artworkTimeTracker,
   sanitizeWorkTimeMs,
@@ -875,6 +880,7 @@ export function useDocumentLifecycle({
       documentStore.setOffloadInactiveUndoOnSwitch(newSettings.offloadInactiveTabs);
     }
     if (
+      prev.renderBackend !== newSettings.renderBackend ||
       prev.gpuPowerPreference !== newSettings.gpuPowerPreference ||
       prev.desktopGraphicsApi !== newSettings.desktopGraphicsApi ||
       prev.scratchDiskPath !== newSettings.scratchDiskPath ||
@@ -2385,14 +2391,21 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
             ? cachedNativeStats.ramBudgetBytes
             : null) ??
           (useUiStore.getState().appSettings.tileMemoryBudgetMb || 1024) * 1024 * 1024,
-        getUndoStats: () => documentStore.getUndoMemoryStats(),
+        getUndoStats: () => {
+          const fallback = documentStore.getUndoMemoryStats();
+          return cachedNativeStats
+            ? { ...fallback, ramSteps: cachedNativeStats.historyEntryCount }
+            : fallback;
+        },
         getActiveSessionIds: () => documentStore.getActiveSessionIds(),
         purgeTiles: async () => {
-          if (isNativeCanvasActive()) {
-            const stats = await purgeNativeMemory();
-            if (stats) cachedNativeStats = stats;
-          }
-          return documentStore.purgeTileMemory();
+          if (!isNativeCanvasActive()) return documentStore.purgeTileMemory();
+          const stats = await purgeNativeMemory();
+          if (!stats) return 0;
+          cachedNativeStats = stats;
+          // The native purge also drops the GPU tile pool: LZ4 re-allocates the tiles it
+          // compresses, so cached GPU copies would otherwise be stale.
+          return { freedBytes: stats.freedBytes ?? 0, flushedGpu: true };
         },
         purgeUndo: () => documentStore.purgeUndoMemory(),
         flushBrushGpuCaches: () => {
@@ -2405,25 +2418,55 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
 
       let cancelled = false;
       const current = useUiStore.getState().appSettings;
+      // Auto profile from hardware plus the adapter the canvas engine really runs on (an engine
+      // that fell back to WARP needs the compact software profile even with a GPU listed).
+      const applyAutoProfile = (
+        hw: SystemHardwareInfo,
+        nativeAdapter: NativeAdapterHint | null
+      ): AppSettings | null => {
+        const latest = useUiStore.getState().appSettings;
+        if (latest.autoOptimizePerformance === false) return null;
+        const rec = computeRecommendedSettings(hw, nativeAdapter);
+        const next: AppSettings = { ...latest, ...rec.settings };
+        const changed = (Object.keys(rec.settings) as Array<keyof AppSettings>).some(
+          (k) => latest[k] !== next[k]
+        );
+        if (changed) {
+          uiStoreActions.updateAppSettings(next);
+          documentStore.setTileBudgetMb(next.tileMemoryBudgetMb || 1024);
+          documentStore.setSharedUndoRamStepsBudget(next.undoRamSteps || 15);
+          documentStore.setOffloadInactiveUndoOnSwitch(next.offloadInactiveTabs);
+        }
+        return next;
+      };
+      let unsubscribeEngineActive: (() => void) | null = null;
       if (current.autoOptimizePerformance !== false) {
         performanceManager
           .detectHardwareInfo(false)
-          .then((hw) => {
+          .then(async (hw) => {
             if (cancelled) return;
-            const latest = useUiStore.getState().appSettings;
-            if (latest.autoOptimizePerformance === false) return;
-            const rec = computeRecommendedSettings(hw);
-            const next: AppSettings = { ...latest, ...rec.settings };
-            const changed = (
-              Object.keys(rec.settings) as Array<keyof AppSettings>
-            ).some((k) => latest[k] !== next[k]);
-            if (changed) {
-              uiStoreActions.updateAppSettings(next);
-              documentStore.setTileBudgetMb(next.tileMemoryBudgetMb || 1024);
-              documentStore.setSharedUndoRamStepsBudget(next.undoRamSteps || 15);
-              documentStore.setOffloadInactiveUndoOnSwitch(next.offloadInactiveTabs);
+            const nativeAdapter = await performanceManager.getNativeAdapterHint();
+            if (cancelled) return;
+            const next = applyAutoProfile(hw, nativeAdapter);
+            void performanceManager.syncDesktopBackendConfig(next ?? current);
+            if (nativeAdapter) return;
+            // The engine was not up yet: recalibrate once it reports its adapter.
+            const recalibrate = async (active: boolean) => {
+              if (!active || cancelled) return;
+              unsubscribeEngineActive?.();
+              unsubscribeEngineActive = null;
+              const hint = await performanceManager.getNativeAdapterHint();
+              if (!hint || cancelled) return;
+              const recalibrated = applyAutoProfile(hw, hint);
+              if (recalibrated) void performanceManager.syncDesktopBackendConfig(recalibrated);
+            };
+            if (isNativeCanvasActive()) {
+              void recalibrate(true);
+            } else {
+              unsubscribeEngineActive = subscribeNativeCanvasActive((active) => {
+                void recalibrate(active);
+              });
             }
-            void performanceManager.syncDesktopBackendConfig(next);
           })
           .catch(() => {
             void performanceManager.syncDesktopBackendConfig(current);
@@ -2434,6 +2477,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
 
       return () => {
         cancelled = true;
+        unsubscribeEngineActive?.();
         performanceManager.registerMemoryHooks(null);
       };
     }, []);

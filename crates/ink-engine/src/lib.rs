@@ -22,6 +22,7 @@ pub mod ring;
 pub mod selection;
 pub mod shaders;
 pub mod stroke;
+pub mod sysmem;
 pub mod tiles;
 pub mod tools;
 pub mod types;

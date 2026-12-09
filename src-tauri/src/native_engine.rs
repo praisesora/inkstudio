@@ -201,7 +201,10 @@ pub fn gpu_prefs_from_startup_config(
         "default" => GpuPowerPreference::Default,
         _ => GpuPowerPreference::HighPerformance,
     };
-    let force_software_adapter = cfg.desktop_graphics_api == "warp";
+    // `engine_software_adapter` is the software-mode switch; a "warp" interface API (older
+    // builds wrote it for software mode) still forces WARP so those users keep a working canvas.
+    let force_software_adapter =
+        cfg.engine_software_adapter || cfg.desktop_graphics_api == "warp";
     GpuInitPreferences {
         power_preference,
         force_software_adapter,

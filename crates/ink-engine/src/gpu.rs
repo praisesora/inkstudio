@@ -41,6 +41,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Tile-pool budget on WARP. Its "VRAM" is system RAM the CPU rasterizer walks every frame.
+pub(crate) const SOFTWARE_ADAPTER_VRAM_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ViewportUniforms {
@@ -347,6 +350,9 @@ pub struct GpuRenderer {
 
     adapter_name: String,
     is_intel_uma_adapter: bool,
+    /// WARP / Microsoft Basic Render Driver: a CPU emulating a GPU. Every budget and background
+    /// job on this adapter competes with the rasterizer for the same CPU cores and system RAM.
+    is_software_adapter: bool,
     uma_freed_bytes_since_flush: u64,
     present_mode_label: String,
     composition_mode_label: String,
@@ -638,6 +644,7 @@ impl GpuRenderer {
             surface_format: format,
             adapter_name: env.adapter_name.clone(),
             is_intel_uma_adapter,
+            is_software_adapter: env.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             uma_freed_bytes_since_flush: 0,
             present_mode_label: "Headless".to_string(),
             composition_mode_label: "Headless DX12".to_string(),
@@ -713,237 +720,260 @@ impl GpuRenderer {
         let mut attempt_errors: Vec<String> = Vec::new();
 
         let profile_init = std::env::var_os("INK_ENGINE_PROFILE_INIT").is_some();
-        for (compiler_label, compiler) in compiler_order {
-            let t_inst = std::time::Instant::now();
-            let instance = Self::create_dx12_instance_with_compiler(compiler);
-            if profile_init {
-                eprintln!("[gpu-init] create_instance({compiler_label}): {:.1} ms", t_inst.elapsed().as_secs_f64() * 1000.0);
-            }
-            let probe_surface = match &target {
-                SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
-                    match instance.create_surface_unsafe(
-                        wgpu::SurfaceTargetUnsafe::CompositionVisual(*visual_ptr as *mut c_void),
-                    ) {
-                        Ok(s) => Some(s),
-                        Err(e) => {
-                            attempt_errors.push(format!(
-                                "{compiler_label}: create_surface_unsafe failed: {e}"
-                            ));
-                            continue;
-                        }
-                    }
-                },
-                SurfaceTarget::Headless { .. } => None,
-            };
-
-            // Fast path: probe the single OS/user-preferred DX12 adapter first via `request_adapter`
-            // (avoids waking sleeping secondary GPUs or probing all DXGI adapters on cold launch).
-            // Fall back to full `enumerate_adapters` multi-adapter iteration only if this fails!
-            let t_enum = std::time::Instant::now();
-            let req_power = match preferences.power_preference {
-                GpuPowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
-                GpuPowerPreference::LowPower => wgpu::PowerPreference::LowPower,
-                GpuPowerPreference::Default => wgpu::PowerPreference::None,
-            };
-            let fast_adapter = pollster::block_on(instance.request_adapter(
-                &wgpu::RequestAdapterOptions {
-                    power_preference: req_power,
-                    force_fallback_adapter: preferences.force_software_adapter,
-                    compatible_surface: probe_surface.as_ref(),
-                    apply_limit_buckets: false,
-                },
-            ))
-            .ok();
-            if profile_init {
+        // Hardware adapters get every compiler first; WARP is only a last resort. Under DXC, wgpu
+        // drops hardware adapters whose driver lacks Shader Model 6 but still exposes WARP (which
+        // has SM 6), so a mixed pass would hand a real GPU's user a software renderer before FXC
+        // ever got to try that GPU.
+        let software_passes: &[bool] = if preferences.force_software_adapter {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for &software_pass in software_passes {
+            if software_pass && !preferences.force_software_adapter {
                 eprintln!(
-                    "[gpu-init] request_adapter(hit={}): {:.1} ms",
-                    fast_adapter.is_some(),
-                    t_enum.elapsed().as_secs_f64() * 1000.0
+                    "[ink-engine] No hardware DX12 adapter initialized ({}); falling back to WARP",
+                    attempt_errors.join(" | ")
                 );
             }
-            if let Some(adapter) = fast_adapter {
-                drop(probe_surface);
-                let info = adapter.get_info();
-                let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
-                let primary_vram = if is_cpu {
-                    vram_budget_bytes.min(64 * 1024 * 1024)
-                } else {
-                    vram_budget_bytes
-                };
-                match Self::try_build_on_adapter(
-                    instance.clone(),
-                    adapter.clone(),
-                    target.clone(),
-                    doc_width,
-                    doc_height,
-                    primary_vram,
-                    preferences,
-                    false,
-                ) {
-                    Ok(renderer) => {
-                        eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
-                        return Ok(renderer);
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "[ink-engine] DX12 fast-path init failed on '{}' ({:?}, {}): {err}",
-                            info.name, info.device_type, compiler_label
-                        );
-                        attempt_errors.push(format!(
-                            "{compiler_label}/fast/'{}' ({:?}): {err}",
-                            info.name, info.device_type
-                        ));
-                    }
+            let adapter_matches_pass =
+                |a: &wgpu::Adapter| (a.get_info().device_type == wgpu::DeviceType::Cpu) == software_pass;
+            for (compiler_label, compiler) in compiler_order.iter().cloned() {
+                let t_inst = std::time::Instant::now();
+                let instance = Self::create_dx12_instance_with_compiler(compiler);
+                if profile_init {
+                    eprintln!("[gpu-init] create_instance({compiler_label}): {:.1} ms", t_inst.elapsed().as_secs_f64() * 1000.0);
                 }
-                // Re-create probe_surface for multi-adapter fallback enumeration
-                let probe_surface_fb = match &target {
+                let probe_surface = match &target {
                     SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
-                        instance
-                            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                                *visual_ptr as *mut c_void,
-                            ))
-                            .ok()
+                        match instance.create_surface_unsafe(
+                            wgpu::SurfaceTargetUnsafe::CompositionVisual(*visual_ptr as *mut c_void),
+                        ) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                attempt_errors.push(format!(
+                                    "{compiler_label}: create_surface_unsafe failed: {e}"
+                                ));
+                                continue;
+                            }
+                        }
                     },
                     SurfaceTarget::Headless { .. } => None,
                 };
-                let mut adapters =
-                    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
-                if let Some(ref surface) = probe_surface_fb {
-                    adapters.retain(|a| a.is_surface_supported(surface));
-                }
-                drop(probe_surface_fb);
-                adapters.sort_by_key(|a| {
-                    Self::adapter_priority_rank(a.get_info().device_type, preferences)
-                });
-                for fb_adapter in adapters {
-                    let fb_info = fb_adapter.get_info();
-                    let fb_is_cpu = fb_info.device_type == wgpu::DeviceType::Cpu;
-                    let fb_vram = if fb_is_cpu {
-                        vram_budget_bytes.min(64 * 1024 * 1024)
-                    } else {
-                        vram_budget_bytes
-                    };
-                    if let Ok(renderer) = Self::try_build_on_adapter(
-                        instance.clone(),
-                        fb_adapter.clone(),
-                        target.clone(),
-                        doc_width,
-                        doc_height,
-                        fb_vram,
-                        preferences,
-                        false,
-                    ) {
-                        return Ok(renderer);
-                    }
-                    if let Ok(renderer) = Self::try_build_on_adapter(
-                        instance.clone(),
-                        fb_adapter,
-                        target.clone(),
-                        doc_width,
-                        doc_height,
-                        fb_vram.min(64 * 1024 * 1024),
-                        preferences,
-                        true,
-                    ) {
-                        return Ok(renderer);
-                    }
-                }
-                continue;
-            }
 
-            let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
-            if profile_init {
-                eprintln!("[gpu-init] enumerate_adapters({}): {:.1} ms", adapters.len(), t_enum.elapsed().as_secs_f64() * 1000.0);
-            }
-            if let Some(ref surface) = probe_surface {
-                adapters.retain(|a| a.is_surface_supported(surface));
-            }
-            if adapters.is_empty() {
-                // Explicitly probe fallback/WARP adapter in case enumeration filtered it out.
-                if let Ok(fallback) = pollster::block_on(instance.request_adapter(
+                // Fast path: probe the single OS/user-preferred DX12 adapter first via `request_adapter`
+                // (avoids waking sleeping secondary GPUs or probing all DXGI adapters on cold launch).
+                // Fall back to full `enumerate_adapters` multi-adapter iteration only if this fails!
+                let t_enum = std::time::Instant::now();
+                let req_power = match preferences.power_preference {
+                    GpuPowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
+                    GpuPowerPreference::LowPower => wgpu::PowerPreference::LowPower,
+                    GpuPowerPreference::Default => wgpu::PowerPreference::None,
+                };
+                let fast_adapter = pollster::block_on(instance.request_adapter(
                     &wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::LowPower,
-                        force_fallback_adapter: true,
+                        power_preference: req_power,
+                        force_fallback_adapter: software_pass,
                         compatible_surface: probe_surface.as_ref(),
                         apply_limit_buckets: false,
                     },
-                )) {
-                    adapters.push(fallback);
+                ))
+                .ok()
+                .filter(|a| adapter_matches_pass(a));
+                if profile_init {
+                    eprintln!(
+                        "[gpu-init] request_adapter(hit={}): {:.1} ms",
+                        fast_adapter.is_some(),
+                        t_enum.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
-            }
-            drop(probe_surface);
-
-            if adapters.is_empty() {
-                attempt_errors.push(format!(
-                    "{compiler_label}: no compatible DX12 GPU adapters found"
-                ));
-                continue;
-            }
-
-            adapters.sort_by_key(|a| Self::adapter_priority_rank(a.get_info().device_type, preferences));
-
-            for adapter in adapters {
-                let info = adapter.get_info();
-                let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
-                let primary_vram = if is_cpu {
-                    vram_budget_bytes.min(64 * 1024 * 1024)
-                } else {
-                    vram_budget_bytes
-                };
-                let conservative_vram = primary_vram.min(64 * 1024 * 1024);
-
-                // Attempt 1: Full adapter resolution + array-layer limits with `MemoryUsage` hints.
-                match Self::try_build_on_adapter(
-                    instance.clone(),
-                    adapter.clone(),
-                    target.clone(),
-                    doc_width,
-                    doc_height,
-                    primary_vram,
-                    preferences,
-                    false,
-                ) {
-                    Ok(renderer) => {
-                        eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
-                        return Ok(renderer);
+                if let Some(adapter) = fast_adapter {
+                    drop(probe_surface);
+                    let info = adapter.get_info();
+                    let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
+                    let primary_vram = if is_cpu {
+                        vram_budget_bytes.min(SOFTWARE_ADAPTER_VRAM_CAP_BYTES)
+                    } else {
+                        vram_budget_bytes
+                    };
+                    match Self::try_build_on_adapter(
+                        instance.clone(),
+                        adapter.clone(),
+                        target.clone(),
+                        doc_width,
+                        doc_height,
+                        primary_vram,
+                        preferences,
+                        false,
+                    ) {
+                        Ok(renderer) => {
+                            eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                            return Ok(renderer);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[ink-engine] DX12 fast-path init failed on '{}' ({:?}, {}): {err}",
+                                info.name, info.device_type, compiler_label
+                            );
+                            attempt_errors.push(format!(
+                                "{compiler_label}/fast/'{}' ({:?}): {err}",
+                                info.name, info.device_type
+                            ));
+                        }
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "[ink-engine] DX12 init failed on '{}' ({:?}, {}): {err}",
-                            info.name, info.device_type, compiler_label
-                        );
-                        attempt_errors.push(format!(
-                            "{compiler_label}/'{}' ({:?}): {err}",
-                            info.name, info.device_type
-                        ));
+                    // Re-create probe_surface for multi-adapter fallback enumeration
+                    let probe_surface_fb = match &target {
+                        SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
+                            instance
+                                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                                    *visual_ptr as *mut c_void,
+                                ))
+                                .ok()
+                        },
+                        SurfaceTarget::Headless { .. } => None,
+                    };
+                    let mut adapters =
+                        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+                    adapters.retain(|a| adapter_matches_pass(a));
+                    if let Some(ref surface) = probe_surface_fb {
+                        adapters.retain(|a| a.is_surface_supported(surface));
                     }
+                    drop(probe_surface_fb);
+                    adapters.sort_by_key(|a| {
+                        Self::adapter_priority_rank(a.get_info().device_type, preferences)
+                    });
+                    for fb_adapter in adapters {
+                        let fb_info = fb_adapter.get_info();
+                        let fb_is_cpu = fb_info.device_type == wgpu::DeviceType::Cpu;
+                        let fb_vram = if fb_is_cpu {
+                            vram_budget_bytes.min(SOFTWARE_ADAPTER_VRAM_CAP_BYTES)
+                        } else {
+                            vram_budget_bytes
+                        };
+                        if let Ok(renderer) = Self::try_build_on_adapter(
+                            instance.clone(),
+                            fb_adapter.clone(),
+                            target.clone(),
+                            doc_width,
+                            doc_height,
+                            fb_vram,
+                            preferences,
+                            false,
+                        ) {
+                            return Ok(renderer);
+                        }
+                        if let Ok(renderer) = Self::try_build_on_adapter(
+                            instance.clone(),
+                            fb_adapter,
+                            target.clone(),
+                            doc_width,
+                            doc_height,
+                            fb_vram.min(64 * 1024 * 1024),
+                            preferences,
+                            true,
+                        ) {
+                            return Ok(renderer);
+                        }
+                    }
+                    continue;
                 }
 
-                // Attempt 2: Conservative `Limits::default()` + 64 MB tile pool on the same adapter
-                // (recovers from low-VRAM / ResourceHeapTier 1 OOM without dropping to software).
-                match Self::try_build_on_adapter(
-                    instance.clone(),
-                    adapter,
-                    target.clone(),
-                    doc_width,
-                    doc_height,
-                    conservative_vram,
-                    preferences,
-                    true,
-                ) {
-                    Ok(renderer) => {
-                        eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
-                        return Ok(renderer);
+                let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+                if profile_init {
+                    eprintln!("[gpu-init] enumerate_adapters({}): {:.1} ms", adapters.len(), t_enum.elapsed().as_secs_f64() * 1000.0);
+                }
+                adapters.retain(|a| adapter_matches_pass(a));
+                if let Some(ref surface) = probe_surface {
+                    adapters.retain(|a| a.is_surface_supported(surface));
+                }
+                if adapters.is_empty() && software_pass {
+                    // Explicitly probe fallback/WARP adapter in case enumeration filtered it out.
+                    if let Ok(fallback) = pollster::block_on(instance.request_adapter(
+                        &wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::LowPower,
+                            force_fallback_adapter: true,
+                            compatible_surface: probe_surface.as_ref(),
+                            apply_limit_buckets: false,
+                        },
+                    )) {
+                        adapters.push(fallback);
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "[ink-engine] DX12 conservative retry failed on '{}' ({:?}, {}): {err}",
-                            info.name, info.device_type, compiler_label
-                        );
-                        attempt_errors.push(format!(
-                            "{compiler_label}/'{}' conservative ({:?}): {err}",
-                            info.name, info.device_type
-                        ));
+                }
+                drop(probe_surface);
+
+                if adapters.is_empty() {
+                    attempt_errors.push(format!(
+                        "{compiler_label}: no compatible DX12 {} adapters found",
+                        if software_pass { "software (WARP)" } else { "hardware" }
+                    ));
+                    continue;
+                }
+
+                adapters.sort_by_key(|a| Self::adapter_priority_rank(a.get_info().device_type, preferences));
+
+                for adapter in adapters {
+                    let info = adapter.get_info();
+                    let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
+                    let primary_vram = if is_cpu {
+                        vram_budget_bytes.min(SOFTWARE_ADAPTER_VRAM_CAP_BYTES)
+                    } else {
+                        vram_budget_bytes
+                    };
+                    let conservative_vram = primary_vram.min(64 * 1024 * 1024);
+
+                    // Attempt 1: Full adapter resolution + array-layer limits with `MemoryUsage` hints.
+                    match Self::try_build_on_adapter(
+                        instance.clone(),
+                        adapter.clone(),
+                        target.clone(),
+                        doc_width,
+                        doc_height,
+                        primary_vram,
+                        preferences,
+                        false,
+                    ) {
+                        Ok(renderer) => {
+                            eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                            return Ok(renderer);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[ink-engine] DX12 init failed on '{}' ({:?}, {}): {err}",
+                                info.name, info.device_type, compiler_label
+                            );
+                            attempt_errors.push(format!(
+                                "{compiler_label}/'{}' ({:?}): {err}",
+                                info.name, info.device_type
+                            ));
+                        }
+                    }
+
+                    // Attempt 2: Conservative `Limits::default()` + 64 MB tile pool on the same adapter
+                    // (recovers from low-VRAM / ResourceHeapTier 1 OOM without dropping to software).
+                    match Self::try_build_on_adapter(
+                        instance.clone(),
+                        adapter,
+                        target.clone(),
+                        doc_width,
+                        doc_height,
+                        conservative_vram,
+                        preferences,
+                        true,
+                    ) {
+                        Ok(renderer) => {
+                            eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                            return Ok(renderer);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[ink-engine] DX12 conservative retry failed on '{}' ({:?}, {}): {err}",
+                                info.name, info.device_type, compiler_label
+                            );
+                            attempt_errors.push(format!(
+                                "{compiler_label}/'{}' conservative ({:?}): {err}",
+                                info.name, info.device_type
+                            ));
+                        }
                     }
                 }
             }
@@ -1412,6 +1442,7 @@ impl GpuRenderer {
             surface_format,
             adapter_name,
             is_intel_uma_adapter,
+            is_software_adapter,
             uma_freed_bytes_since_flush: 0,
             present_mode_label,
             composition_mode_label,
@@ -1724,6 +1755,11 @@ impl GpuRenderer {
         &self.adapter_name
     }
 
+    /// True on WARP (Microsoft Basic Render Driver), the DX12 software rasterizer.
+    pub fn is_software_adapter(&self) -> bool {
+        self.is_software_adapter
+    }
+
     pub fn present_mode_label(&self) -> &str {
         &self.present_mode_label
     }
@@ -1864,7 +1900,12 @@ impl GpuRenderer {
     }
 
     pub fn set_vram_budget(&mut self, budget_bytes: u64) {
-        let clamped = budget_bytes.max(16 * 512 * 1024);
+        let mut clamped = budget_bytes.max(16 * 512 * 1024);
+        if self.is_software_adapter {
+            // WARP "VRAM" is ordinary RAM the CPU rasterizer must touch every frame: the UI's
+            // GPU cache preset must never lift it past the 64 MiB chosen at initialization.
+            clamped = clamped.min(SOFTWARE_ADAPTER_VRAM_CAP_BYTES);
+        }
         if clamped == self.vram_budget_bytes {
             return;
         }
@@ -4001,6 +4042,13 @@ impl GpuRenderer {
         if self.device.limits().max_buffer_size < FLUSH_PROBE_BYTES {
             return;
         }
+        // On UMA the probe commits real system RAM. Skip it when the machine is already short on
+        // memory (4-8 GB laptops), and keep an allocation failure inside an error scope: an
+        // uncaptured out-of-memory here would be treated as a fatal device loss.
+        if !crate::sysmem::has_available_physical_memory(FLUSH_PROBE_BYTES.saturating_mul(4)) {
+            return;
+        }
+        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let probe = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-uma-driver-cache-flush-probe"),
             size: FLUSH_PROBE_BYTES,
@@ -4009,6 +4057,9 @@ impl GpuRenderer {
         });
         probe.destroy();
         drop(probe);
+        if let Some(err) = pollster::block_on(oom_scope.pop()) {
+            eprintln!("[ink-engine] UMA driver-cache flush probe skipped: {err}");
+        }
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.uma_freed_bytes_since_flush = 0;
     }

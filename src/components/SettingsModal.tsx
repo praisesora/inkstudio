@@ -1332,23 +1332,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) => handleChange('smoothingEnabled', e.target.checked)}
                     />
                   </label>
-                  <label className="flex items-start justify-between gap-3 py-1.5 pt-2 mt-1 border-t border-ui-subtle cursor-pointer">
-                    <div className="min-w-0">
-                      <div className="text-xs text-ui-primary">
-                        {t('QuickShape (Hold Pen to Snap Shape)')}
-                      </div>
-                      <p className="text-[10px] text-ui-muted leading-relaxed mt-0.5">
-                        {t('Hold the stylus still (~350 ms) at the end of a freehand stroke to snap it into a smooth line, arc, circle, ellipse, triangle, or rectangle, then drag handles or corners before lifting.')}
-                      </p>
-                    </div>
-                    <input
-                      type="checkbox"
-                      data-testid="settings-quick-shape-toggle"
-                      className="mt-0.5 shrink-0"
-                      checked={Boolean(localSettings.quickShapeEnabled)}
-                      onChange={(e) => handleChange('quickShapeEnabled', e.target.checked)}
-                    />
-                  </label>
+                  {/* QuickShape toggle hidden: hold-to-snap is not wired to the native brush
+                      path yet, so the switch changed nothing. Restore it with the feature. */}
                 </section>
 
                 <section className="space-y-2">

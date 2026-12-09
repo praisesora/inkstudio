@@ -18,7 +18,12 @@ pub struct GpuAdapterInfo {
 #[serde(rename_all = "camelCase")]
 pub struct StartupPerformanceConfig {
     pub gpu_power_preference: String, // "high-performance" | "low-power" | "default"
-    pub desktop_graphics_api: String, // "auto" | "d3d11" | "vulkan" | "gl" | "warp"
+    /// WebView2 (interface + 3D preview) ANGLE backend: "auto" | "d3d11" | "vulkan" | "gl" | "warp".
+    /// Legacy: "warp" also forces the canvas engine onto WARP (see `engine_software_adapter`).
+    pub desktop_graphics_api: String,
+    /// Runs the DX12 canvas engine on WARP (software) without touching the interface's GPU.
+    #[serde(default)]
+    pub engine_software_adapter: bool,
     pub scratch_disk_path: String,
     pub scratch_disk_compression: String, // "lz4" | "none"
     pub cpu_worker_threads: usize,        // 0 = auto
@@ -31,6 +36,7 @@ impl Default for StartupPerformanceConfig {
         Self {
             gpu_power_preference: "high-performance".to_string(),
             desktop_graphics_api: "auto".to_string(),
+            engine_software_adapter: false,
             scratch_disk_path: String::new(),
             scratch_disk_compression: "lz4".to_string(),
             cpu_worker_threads: 0,

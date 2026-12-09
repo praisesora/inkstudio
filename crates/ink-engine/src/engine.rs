@@ -297,7 +297,8 @@ impl EngineHandle {
 
                 // Pre-compile deferred shaders sequentially on a low-priority 8 MB-stack thread
                 // AFTER splash handoff & initial frame presentation have settled!
-                if spawn_prewarm {
+                set_render_thread_priority_for_adapter(renderer.is_software_adapter());
+                if spawn_prewarm && !renderer.is_software_adapter() {
                     renderer.spawn_background_prewarm(Arc::clone(&running_thread));
                 }
 
@@ -704,6 +705,27 @@ fn elevate_render_thread_priority() {
 
 #[cfg(not(target_os = "windows"))]
 fn elevate_render_thread_priority() {}
+
+/// Above-normal priority helps a hardware GPU get its command lists on time. On WARP the render
+/// thread IS the rasterizer's feeder and its worker threads, DWM and input all need those same
+/// cores, so give the CPU back.
+#[cfg(target_os = "windows")]
+fn set_render_thread_priority_for_adapter(is_software_adapter: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if is_software_adapter {
+        THREAD_PRIORITY_NORMAL
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_render_thread_priority_for_adapter(_is_software_adapter: bool) {}
 
 /// Wraps an angle in degrees into `(-180, 180]`.
 fn normalize_angle_deg(deg: f32) -> f32 {
@@ -1212,6 +1234,11 @@ struct EngineThreadState {
     recent_loop_panics_ms: VecDeque<f64>,
     /// Timestamps (ms) of recent DX12 device-lost recoveries (session-wide WARP fallback guard).
     recent_device_lost_ms: VecDeque<f64>,
+    /// Device rebuild attempts that failed in a row (reset by a successful rebuild).
+    consecutive_failed_rebuilds: u32,
+    /// Set when recovery is hopeless: `run_loop` reports it as `EngineCrashed` and stops, so the
+    /// UI shows the recovery banner instead of a silent black canvas or an endless reset loop.
+    fatal_stop_reason: Option<String>,
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1369,6 +1396,8 @@ impl EngineThreadState {
             pending_loss_panic: None,
             recent_loop_panics_ms: VecDeque::new(),
             recent_device_lost_ms: VecDeque::new(),
+            consecutive_failed_rebuilds: 0,
+            fatal_stop_reason: None,
         }
     }
 
@@ -3557,6 +3586,14 @@ impl EngineThreadState {
                     }
                 }
             }
+            if self.fatal_stop_reason.is_some() {
+                break;
+            }
+        }
+        if let Some(message) = self.fatal_stop_reason.take() {
+            eprintln!("[ink-engine] Render thread stopping: {message}");
+            self.stroke_active.store(false, Ordering::SeqCst);
+            self.send_reliable_event(EngineEvent::EngineCrashed { message });
         }
         self.stroke_active.store(false, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
@@ -3601,6 +3638,10 @@ impl EngineThreadState {
                 "[ink-engine] Render loop panicked {} times within 60 s — stopping: {panic_msg}",
                 self.recent_loop_panics_ms.len()
             );
+            self.fatal_stop_reason = Some(format!(
+                "render loop panicked {} times within 60 s: {panic_msg}",
+                self.recent_loop_panics_ms.len()
+            ));
             return false;
         }
         eprintln!("[ink-engine] Render loop panicked — rebuilding GPU device: {panic_msg}");
@@ -5186,6 +5227,22 @@ impl EngineThreadState {
             self.renderer.mark_viewport_commit_pending();
         }
 
+        // WARP rasterizes every compositor pixel on the CPU: cap it at 0.75x so the canvas stays
+        // interactive on the PCs that end up there.
+        const SOFTWARE_MAX_RENDER_SCALE: f32 = 0.75;
+        let software_display;
+        let display_for_frame = if self.renderer.is_software_adapter()
+            && !(self.display_config.render_scale <= SOFTWARE_MAX_RENDER_SCALE)
+        {
+            software_display = CompositorDisplayConfig {
+                render_scale: SOFTWARE_MAX_RENDER_SCALE,
+                ..self.display_config.clone()
+            };
+            &software_display
+        } else {
+            &self.display_config
+        };
+
         let t_render = std::time::Instant::now();
         let outcome = {
             let mgr = self.documents.read();
@@ -5195,7 +5252,7 @@ impl EngineThreadState {
                     acquired,
                     doc,
                     Some(scratch.as_ref()),
-                    &self.display_config,
+                    display_for_frame,
                     &self.viewport,
                     &self.camera,
                     &self.legacy_pending_dabs,
@@ -5409,7 +5466,9 @@ impl EngineThreadState {
         // prewarm thread and frees the old device, swapchain, tile pool, and compositor targets
         // BEFORE validating DirectComposition and constructing the replacement (eliminating 2×
         // peak VRAM spikes during recovery!).
+        let mut lost_on_software = self.gpu_preferences.force_software_adapter;
         let (doc_w, doc_h, mut vram_budget, mut target) = if let Some(mut old) = self.renderer.0.take() {
+            lost_on_software |= old.is_software_adapter();
             let (dw, dh) = old.doc_size();
             let vb = old.vram_budget_bytes();
             let tgt = old.surface_target_for_recovery();
@@ -5507,30 +5566,58 @@ impl EngineThreadState {
             self.gpu_preferences.force_software_adapter = true;
         }
 
+        // Already on WARP and still losing the device: there is no slower adapter left to fall
+        // back to, so another rebuild only repeats the same loss (issue #8 looped 4 times and then
+        // died inside wgpu-core). Stop and let the UI show the recovery banner.
+        if lost_on_software && !composition_only_loss && self.recent_device_lost_ms.len() >= 3 {
+            self.fatal_stop_reason = Some(format!(
+                "software renderer (WARP) lost the device {} times within 60 s: {}",
+                self.recent_device_lost_ms.len(),
+                self.last_device_lost_reason
+            ));
+            return;
+        }
+
         let target_retry = target.clone();
         let rebuild_prefs = self.gpu_preferences;
         let rebuild_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             GpuRenderer::new_with_options(target, doc_w, doc_h, vram_budget, rebuild_prefs)
         }));
         match rebuild_res {
-            Ok(Ok(mut fresh)) => {
-                if self.viewport.width_px > 0 && self.viewport.height_px > 0 {
-                    fresh.resize_surface(self.viewport.width_px, self.viewport.height_px);
-                }
-                if self.is_visual_target {
-                    fresh.spawn_background_prewarm(Arc::clone(&self.running));
-                }
+            Ok(Ok(fresh)) => {
+                self.consecutive_failed_rebuilds = 0;
+                set_render_thread_priority_for_adapter(fresh.is_software_adapter());
                 self.renderer.0 = Some(fresh);
-                if let Some(shape) = self.cursor_shape.as_deref() {
-                    self.renderer.set_cursor_shape(Some(shape));
-                }
-                self.renderer.set_cursor_dynamic_angle(self.cursor_dyn_angle_deg);
-                self.renderer.set_cursor_pro_options(self.cursor_pro_options);
+                // These calls upload textures through the new queue. If that device is already
+                // gone, wgpu-core can panic; treat that as another loss instead of killing the thread.
+                let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if self.viewport.width_px > 0 && self.viewport.height_px > 0 {
+                        self.renderer
+                            .resize_surface(self.viewport.width_px, self.viewport.height_px);
+                    }
+                    // Background shader prewarm compiles every deferred pipeline (15+ s of CPU
+                    // on WARP) while the same cores are rasterizing: compile on demand there.
+                    if self.is_visual_target && !self.renderer.is_software_adapter() {
+                        self.renderer.spawn_background_prewarm(Arc::clone(&self.running));
+                    }
+                    if let Some(shape) = self.cursor_shape.as_deref() {
+                        self.renderer.set_cursor_shape(Some(shape));
+                    }
+                    self.renderer.set_cursor_dynamic_angle(self.cursor_dyn_angle_deg);
+                    self.renderer.set_cursor_pro_options(self.cursor_pro_options);
 
-                // Restore custom brush tips & paper textures moved out of the old TipTextureCache
-                // (zero duplicate RAM during normal operation!).
-                if let Some(brush_snap) = self.pending_recovery_brush_cache.take() {
-                    self.renderer.restore_brush_texture_cpu_cache(brush_snap);
+                    // Restore custom brush tips & paper textures moved out of the old
+                    // TipTextureCache (zero duplicate RAM during normal operation!).
+                    if let Some(brush_snap) = self.pending_recovery_brush_cache.take() {
+                        self.renderer.restore_brush_texture_cpu_cache(brush_snap);
+                    }
+                }));
+                if let Err(payload) = setup {
+                    let msg = panic_payload_message(&*payload);
+                    eprintln!("[ink-engine] post-recovery setup panicked: {msg}");
+                    self.renderer.mark_device_error(&format!("post-recovery setup panicked: {msg}"));
+                    self.pending_loss_panic = Some(msg);
+                    return;
                 }
 
                 *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
@@ -5550,14 +5637,39 @@ impl EngineThreadState {
             }
             Ok(Err(err)) => {
                 eprintln!("[ink-engine] device-lost rebuild failed: {err}");
+                self.note_failed_rebuild(&err);
                 self.pending_recovery = Some((doc_w, doc_h, vram_budget, target_retry));
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => {
-                eprintln!("[ink-engine] device-lost rebuild panicked");
+            Err(payload) => {
+                let msg = panic_payload_message(&*payload);
+                eprintln!("[ink-engine] device-lost rebuild panicked: {msg}");
+                self.note_failed_rebuild(&format!("rebuild panicked: {msg}"));
                 self.pending_recovery = Some((doc_w, doc_h, vram_budget, target_retry));
                 std::thread::sleep(Duration::from_millis(100));
             }
+        }
+    }
+
+    /// After repeated failed device rebuilds, move to WARP; if WARP cannot be built either, stop
+    /// with a reported crash instead of retrying every 100 ms forever behind a black canvas.
+    fn note_failed_rebuild(&mut self, err: &str) {
+        const REBUILDS_BEFORE_WARP: u32 = 5;
+        const REBUILDS_BEFORE_STOP: u32 = 10;
+        self.consecutive_failed_rebuilds = self.consecutive_failed_rebuilds.saturating_add(1);
+        if self.consecutive_failed_rebuilds >= REBUILDS_BEFORE_STOP {
+            self.fatal_stop_reason = Some(format!(
+                "could not recreate the DX12 device after {} attempts: {err}",
+                self.consecutive_failed_rebuilds
+            ));
+        } else if self.consecutive_failed_rebuilds >= REBUILDS_BEFORE_WARP
+            && !self.gpu_preferences.force_software_adapter
+        {
+            eprintln!(
+                "[ink-engine] DX12 rebuild failed {} times — switching to WARP software adapter",
+                self.consecutive_failed_rebuilds
+            );
+            self.gpu_preferences.force_software_adapter = true;
         }
     }
 

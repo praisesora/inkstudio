@@ -1337,12 +1337,25 @@ pub fn set_memory_budget(input: NativeMemoryBudgetInput) -> Result<MemoryStats, 
     Ok(attach_gpu_pool_stats(stats))
 }
 
-pub fn purge_memory() -> Result<MemoryStats, String> {
+/// `native_engine_purge_memory` result: live stats plus the RAM the purge actually freed.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeMemoryResult {
+    #[serde(flatten)]
+    pub stats: MemoryStats,
+    pub freed_bytes: u64,
+}
+
+pub fn purge_memory() -> Result<PurgeMemoryResult, String> {
+    // LZ4 compression re-allocates tiles, so resident GPU copies keyed by tile must be dropped.
     native_engine::flush_gpu_pool();
     let docs = documents_handle();
     let mut mgr = docs.write();
     let outcome = mgr.purge_memory(false)?;
-    Ok(attach_gpu_pool_stats(outcome.stats))
+    Ok(PurgeMemoryResult {
+        stats: attach_gpu_pool_stats(outcome.stats),
+        freed_bytes: outcome.freed_bytes,
+    })
 }
 
 /// Generates 64x64 layer & mask thumbnails asynchronously on Tauri's blocking pool and emits

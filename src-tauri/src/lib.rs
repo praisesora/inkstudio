@@ -1518,11 +1518,18 @@ async fn native_engine_upload_brush_texture(req: tauri::ipc::Request<'_>) -> Res
     };
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         // Decode PNG on the blocking worker thread instead of stalling the DX12 render thread.
-        let (final_w, final_h, rgba8) = if is_png {
+        let (mut final_w, mut final_h, mut rgba8) = if is_png {
             ink_engine::io::decode_png_rgba8(&data)?
         } else {
             (width, height, data)
         };
+        // Clip Studio tips are often 2048-4096 px. The engine clamps tip arrays to 1024 px anyway,
+        // so shrink here instead of holding 4-16x the pixels in its tip cache and resizing them on
+        // the render thread every time the tip array is rebuilt.
+        if matches!(kind, ink_engine::BrushTextureKind::Tip) {
+            (final_w, final_h, rgba8) =
+                ink_engine::brush::downscale_tip_rgba8_for_upload(final_w, final_h, rgba8);
+        }
         native_engine::upload_brush_texture(hash, kind, false, final_w, final_h, rgba8);
         Ok(())
     })
@@ -2338,7 +2345,7 @@ async fn native_engine_set_memory_budget(
 }
 
 #[tauri::command]
-async fn native_engine_purge_memory() -> Result<ink_engine::MemoryStats, String> {
+async fn native_engine_purge_memory() -> Result<native_docs::PurgeMemoryResult, String> {
     tauri::async_runtime::spawn_blocking(native_docs::purge_memory)
         .await
         .map_err(|e| format!("Purge memory worker failed: {e}"))?
