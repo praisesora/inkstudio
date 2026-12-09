@@ -65,11 +65,199 @@ function isBackgroundAnimationLayer(layer: LayerItem): boolean {
   return layer.name.trim().toLowerCase() === 'background';
 }
 
+const CEL_LAYER_NAME_FRAME_RE = /^(?:cel\s+frame|celda\s+del\s+cuadro|セル)\s+(\d+)$/i;
+const NATIVE_CEL_LAYER_ID_FRAME_RE = /^layer-cel-(\d{1,3})-\d{10,}-\d+$/;
+
+function parseExplicitCelFrameIndex(layer: LayerItem): number | null {
+  const nameMatch = layer.name.trim().match(CEL_LAYER_NAME_FRAME_RE);
+  if (nameMatch) {
+    const n = Number(nameMatch[1]);
+    if (Number.isInteger(n) && n >= 1 && n <= MAX_ANIMATION_FRAMES) {
+      return n - 1;
+    }
+  }
+  const idMatch = (layer.id || '').match(NATIVE_CEL_LAYER_ID_FRAME_RE);
+  if (idMatch) {
+    const n = Number(idMatch[1]);
+    if (Number.isInteger(n) && n >= 1 && n <= MAX_ANIMATION_FRAMES) {
+      return n - 1;
+    }
+  }
+  return null;
+}
+
+export function isExplicitCelLayer(layer: LayerItem): boolean {
+  if (layer.type !== 'raster' || isBackgroundAnimationLayer(layer)) return false;
+  if ((layer.id || '').startsWith('layer-cel-')) return true;
+  return parseExplicitCelFrameIndex(layer) !== null;
+}
+
+function createDefaultOnionSkin(): OnionSkinSettings {
+  return {
+    enabled: true,
+    prevFrames: 2,
+    nextFrames: 2,
+    prevTint: '#00bcd4',
+    nextTint: '#ec4899',
+    opacity: 0.35,
+  };
+}
+
+/**
+ * Persisted stand-in for "the user turned the animation timeline off".
+ *
+ * The native document treats a `null` timeline in `syncNativeDocumentMeta` as "leave unchanged",
+ * and a file without timeline metadata but with cel layers is auto-recovered on open. Persisting
+ * this explicit marker instead lets both saves and crash-recovery checkpoints remember that the
+ * timeline is off. It keeps a valid (empty) timeline shape so older app versions that do not know
+ * the `disabled` flag still open the file without errors.
+ */
+export type DisabledAnimationTimelineMarker = AnimationTimeline & { disabled: true };
+
+export function createDisabledAnimationTimelineMarker(): DisabledAnimationTimelineMarker {
+  return {
+    fps: 12,
+    totalFrames: 24,
+    currentFrame: 0,
+    cels: {},
+    onionSkin: createDefaultOnionSkin(),
+    isPlaying: false,
+    loop: true,
+    disabled: true,
+  };
+}
+
+export function isDisabledAnimationTimelineMarker(raw: unknown): boolean {
+  return (
+    Boolean(raw) &&
+    typeof raw === 'object' &&
+    (raw as { disabled?: unknown }).disabled === true
+  );
+}
+
+/**
+ * Normalizes a persisted/loaded `AnimationTimeline` so playback is always paused on open
+ * and frame indices / `cels` map are well-formed. Returns `null` for the "timeline off" marker.
+ */
+export function sanitizeLoadedAnimationTimeline(
+  raw: AnimationTimeline | null | undefined
+): AnimationTimeline | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (isDisabledAnimationTimelineMarker(raw)) return null;
+  const totalFrames = Math.max(
+    1,
+    Math.min(MAX_ANIMATION_FRAMES, Math.floor(Number(raw.totalFrames) || 24))
+  );
+  const fps = Math.max(1, Math.min(60, Math.floor(Number(raw.fps) || 12)));
+  const currentFrame = Math.max(
+    0,
+    Math.min(totalFrames - 1, Math.floor(Number(raw.currentFrame) || 0))
+  );
+  const cels: Record<number, string> = {};
+  if (raw.cels && typeof raw.cels === 'object') {
+    for (const [k, v] of Object.entries(raw.cels)) {
+      const f = Number(k);
+      if (
+        Number.isInteger(f) &&
+        f >= 0 &&
+        f < MAX_ANIMATION_FRAMES &&
+        typeof v === 'string' &&
+        v.length > 0
+      ) {
+        cels[f] = v;
+      }
+    }
+  }
+  const baseOnion = createDefaultOnionSkin();
+  const onionSkin: OnionSkinSettings =
+    raw.onionSkin && typeof raw.onionSkin === 'object'
+      ? {
+          enabled: raw.onionSkin.enabled !== false,
+          prevFrames: Math.max(0, Math.min(10, Math.floor(Number(raw.onionSkin.prevFrames) || 0))),
+          nextFrames: Math.max(0, Math.min(10, Math.floor(Number(raw.onionSkin.nextFrames) || 0))),
+          prevTint: typeof raw.onionSkin.prevTint === 'string' ? raw.onionSkin.prevTint : baseOnion.prevTint,
+          nextTint: typeof raw.onionSkin.nextTint === 'string' ? raw.onionSkin.nextTint : baseOnion.nextTint,
+          opacity: Math.max(0.05, Math.min(1, Number(raw.onionSkin.opacity) || baseOnion.opacity)),
+        }
+      : baseOnion;
+
+  return {
+    fps,
+    totalFrames,
+    currentFrame,
+    cels,
+    onionSkin,
+    isPlaying: false,
+    loop: raw.loop !== false,
+  };
+}
+
+/**
+ * Reconstructs an `AnimationTimeline` from existing cel layers (`layer-cel-*` or `Cel Frame N`)
+ * when timeline metadata was missing (e.g. toggling the timeline off/on or opening a `.ink` file
+ * saved before timeline metadata was synced). Returns `null` if no explicit cel layers exist.
+ */
+export function recoverAnimationTimelineFromCelLayers(
+  initialLayers: LayerItem[] = []
+): AnimationTimeline | null {
+  const celLayers = initialLayers.filter(isExplicitCelLayer);
+  if (celLayers.length === 0) return null;
+
+  const cels: Record<number, string> = {};
+  const overflow: LayerItem[] = [];
+  let maxFrame = 0;
+  let minFrame = MAX_ANIMATION_FRAMES;
+
+  // Iterate bottom-to-top (oldest created cel first) so earlier cels keep their exact frame slots.
+  for (let i = celLayers.length - 1; i >= 0; i--) {
+    const layer = celLayers[i];
+    const preferred = parseExplicitCelFrameIndex(layer);
+    if (preferred !== null && cels[preferred] === undefined) {
+      cels[preferred] = layer.id;
+      if (preferred > maxFrame) maxFrame = preferred;
+      if (preferred < minFrame) minFrame = preferred;
+    } else {
+      overflow.push(layer);
+    }
+  }
+
+  let nextFree = 0;
+  for (const layer of overflow) {
+    while (nextFree < MAX_ANIMATION_FRAMES && cels[nextFree] !== undefined) {
+      nextFree += 1;
+    }
+    if (nextFree >= MAX_ANIMATION_FRAMES) break;
+    cels[nextFree] = layer.id;
+    if (nextFree > maxFrame) maxFrame = nextFree;
+    if (nextFree < minFrame) minFrame = nextFree;
+    nextFree += 1;
+  }
+
+  if (Object.keys(cels).length === 0) return null;
+  const totalFrames = Math.min(MAX_ANIMATION_FRAMES, Math.max(24, maxFrame + 1));
+
+  return {
+    fps: 12,
+    totalFrames,
+    currentFrame: minFrame < totalFrames ? minFrame : 0,
+    cels,
+    onionSkin: createDefaultOnionSkin(),
+    isPlaying: false,
+    loop: true,
+  };
+}
+
 /**
  * Creates default animation timeline settings.
  * Never binds the document's Background paper layer as an animation cel.
+ * If explicit cel layers (`layer-cel-*` / `Cel Frame N`) already exist, preserves their frame mapping.
  */
 export function createDefaultAnimationTimeline(initialLayers: LayerItem[] = []): AnimationTimeline {
+  const recovered = recoverAnimationTimelineFromCelLayers(initialLayers);
+  if (recovered) {
+    return recovered;
+  }
+
   const cels: Record<number, string> = {};
 
   const firstDrawableRaster = initialLayers.find(
@@ -79,21 +267,12 @@ export function createDefaultAnimationTimeline(initialLayers: LayerItem[] = []):
     cels[0] = firstDrawableRaster.id;
   }
 
-  const defaultOnionSkin: OnionSkinSettings = {
-    enabled: true,
-    prevFrames: 2,
-    nextFrames: 2,
-    prevTint: '#00bcd4',
-    nextTint: '#ec4899',
-    opacity: 0.35,
-  };
-
   return {
     fps: 12,
     totalFrames: 24,
     currentFrame: 0,
     cels,
-    onionSkin: defaultOnionSkin,
+    onionSkin: createDefaultOnionSkin(),
     isPlaying: false,
     loop: true,
   };

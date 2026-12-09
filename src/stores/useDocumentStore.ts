@@ -283,7 +283,17 @@ export const documentStoreActions = {
   },
 
   setAnimationTimeline(animationTimeline: AnimationTimeline | null): void {
-    useDocumentStore.setState({ animationTimeline });
+    useDocumentStore.setState((prev) => {
+      if (prev.activeDocumentId) {
+        return {
+          animationTimeline,
+          documents: prev.documents.map((d) =>
+            d.id === prev.activeDocumentId ? { ...d, animation: animationTimeline } : d
+          ),
+        };
+      }
+      return { animationTimeline };
+    });
   },
 
   setPerspectiveRuler(

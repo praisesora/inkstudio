@@ -1,6 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   createDefaultAnimationTimeline,
+  createDisabledAnimationTimelineMarker,
+  isDisabledAnimationTimelineMarker,
+  recoverAnimationTimelineFromCelLayers,
+  sanitizeLoadedAnimationTimeline,
   setFrameCel,
   removeFrameCel,
   removeCelSpanAtFrame,
@@ -531,5 +535,133 @@ describe('2D Animation Engine & Cel Timeline', () => {
       5
     );
     expect(overflowAttempt.timeline).toBe(nearMax);
+  });
+
+  it('recovers explicit cel layers onto their frame slots instead of leaving them unassigned', () => {
+    const layers: LayerItem[] = [];
+    // Newest cels sit at top of layer stack (like Cel Frame 20 .. Cel Frame 1)
+    for (let n = 20; n >= 1; n--) {
+      layers.push({
+        id: `layer-cel-${n}-1700000000000-${n}`,
+        name: `Cel Frame ${n}`,
+        type: 'raster',
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+        collapsed: false,
+        parentId: null,
+      });
+    }
+    // Plus a static reference layer (e.g. character lineart) and Background
+    layers.push(
+      {
+        id: 'layer-static-char',
+        name: 'Character',
+        type: 'raster',
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+        collapsed: false,
+        parentId: null,
+      },
+      {
+        id: 'layer-bg',
+        name: 'Background',
+        type: 'raster',
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: true,
+        collapsed: false,
+        parentId: null,
+      }
+    );
+
+    const tl = createDefaultAnimationTimeline(layers);
+    expect(tl.totalFrames).toBe(24);
+    expect(tl.currentFrame).toBe(0);
+    expect(getCelSpans(tl)).toHaveLength(20);
+    for (let n = 1; n <= 20; n++) {
+      expect(tl.cels[n - 1]).toBe(`layer-cel-${n}-1700000000000-${n}`);
+    }
+    // Static layers must NOT be hijacked into timeline cels
+    expect(Object.values(tl.cels)).not.toContain('layer-static-char');
+    expect(Object.values(tl.cels)).not.toContain('layer-bg');
+
+    // Only frame 1's cel is visible at frame 0; all other 19 cels are hidden (never simultaneous!)
+    const overrides = buildCelVisibilityOverrides(tl, 0);
+    expect(overrides['layer-cel-1-1700000000000-1']).toBe(true);
+    for (let n = 2; n <= 20; n++) {
+      expect(overrides[`layer-cel-${n}-1700000000000-${n}`]).toBe(false);
+    }
+    expect(overrides['layer-static-char']).toBeUndefined();
+  });
+
+  it('recovers localized and renamed native cel layers and sanitizes loaded timelines', () => {
+    const layers: LayerItem[] = [
+      {
+        id: 'layer-cel-7-1700000000000-2',
+        name: 'Renamed Punch Cel',
+        type: 'raster',
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+        collapsed: false,
+        parentId: null,
+      },
+      {
+        id: 'layer-cel-custom-ja',
+        name: 'セル 3',
+        type: 'raster',
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+        collapsed: false,
+        parentId: null,
+      },
+      {
+        id: 'layer-cel-custom-es',
+        name: 'Celda del cuadro 1',
+        type: 'raster',
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+        collapsed: false,
+        parentId: null,
+      },
+    ];
+
+    const recovered = recoverAnimationTimelineFromCelLayers(layers);
+    expect(recovered).not.toBeNull();
+    expect(recovered!.cels[0]).toBe('layer-cel-custom-es');
+    expect(recovered!.cels[2]).toBe('layer-cel-custom-ja');
+    expect(recovered!.cels[6]).toBe('layer-cel-7-1700000000000-2');
+
+    const sanitized = sanitizeLoadedAnimationTimeline({
+      ...recovered!,
+      isPlaying: true,
+      currentFrame: 999,
+    });
+    expect(sanitized?.isPlaying).toBe(false);
+    expect(sanitized?.currentFrame).toBe(23);
+  });
+
+  it('treats the persisted "timeline off" marker as no timeline', () => {
+    const marker = createDisabledAnimationTimelineMarker();
+    expect(isDisabledAnimationTimelineMarker(marker)).toBe(true);
+    expect(sanitizeLoadedAnimationTimeline(marker)).toBeNull();
+    // Still a valid timeline shape for older app versions that ignore `disabled`
+    expect(marker.cels).toEqual({});
+    expect(marker.totalFrames).toBeGreaterThan(0);
+
+    const regular = createDefaultAnimationTimeline([]);
+    expect(isDisabledAnimationTimelineMarker(regular)).toBe(false);
+    expect(isDisabledAnimationTimelineMarker(null)).toBe(false);
+    expect(sanitizeLoadedAnimationTimeline(regular)).not.toBeNull();
   });
 });

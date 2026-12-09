@@ -53,6 +53,12 @@ struct RecoveryManifest {
     timestamp: u64,
     #[serde(default)]
     work_time_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    perspective_ruler: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    straight_ruler: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    animation_timeline: Option<serde_json::Value>,
     #[serde(default)]
     timelapse: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,6 +342,9 @@ pub fn encode_document_checkpoint(
         active_layer_id: doc.active_layer_id.clone(),
         timestamp: crate::history::unix_now_ms(),
         work_time_ms: doc.work_time_ms,
+        perspective_ruler: doc.perspective_ruler.clone(),
+        straight_ruler: doc.straight_ruler.clone(),
+        animation_timeline: doc.animation_timeline.clone(),
         timelapse: doc.timelapse.clone(),
         canvas_texture: doc.canvas_texture.clone(),
     };
@@ -481,6 +490,9 @@ pub fn replay_recovery_into_document(
         max_history_steps,
     );
     doc.work_time_ms = manifest.work_time_ms;
+    doc.perspective_ruler = manifest.perspective_ruler;
+    doc.straight_ruler = manifest.straight_ruler;
+    doc.animation_timeline = manifest.animation_timeline;
     doc.timelapse = manifest.timelapse;
     doc.canvas_texture = manifest.canvas_texture.and_then(|c| c.sanitized());
     Ok((doc, strokes_replayed, mutations_replayed))

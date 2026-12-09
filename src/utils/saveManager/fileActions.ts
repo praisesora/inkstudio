@@ -294,7 +294,9 @@ export async function promptSaveAs(
             name: normalized.stem,
             perspectiveRuler: data.perspectiveRuler ?? null,
             straightRuler: data.straightRuler ?? null,
-            animationTimeline: data.animationTimeline ?? null,
+            animationTimeline: data.animationTimeline
+              ? { ...data.animationTimeline, isPlaying: false }
+              : null,
             timelapse: data.timelapse ?? null,
             workTimeMs: data.workTimeMs,
           }).catch((err) => console.warn('[SaveManager] Failed to sync doc meta before save:', err));
@@ -385,7 +387,9 @@ export async function saveToExistingHandle(
       name: cleanStem,
       perspectiveRuler: data.perspectiveRuler ?? null,
       straightRuler: data.straightRuler ?? null,
-      animationTimeline: data.animationTimeline ?? null,
+      animationTimeline: data.animationTimeline
+        ? { ...data.animationTimeline, isPlaying: false }
+        : null,
       timelapse: data.timelapse ?? null,
       workTimeMs: data.workTimeMs,
     }).catch((err) => console.warn('[SaveManager] Failed to sync doc meta before save:', err));

@@ -15,6 +15,7 @@ import {
   MAX_ANIMATION_FRAMES,
   applyCelInsertAction,
   createDefaultAnimationTimeline,
+  createDisabledAnimationTimelineMarker,
   getCelSpanAtFrame,
   insertCelAtPlayhead,
   removeCelSpanAtFrame,
@@ -37,6 +38,7 @@ import {
   nativeSelectionFillColor,
   requestNativeThumbnails,
   subscribeNativeAutoCreatedCel,
+  syncNativeDocumentMeta,
   updateNativeLayer,
 } from './utils/nativeEngineBridge';
 import { multiplayerService } from './services/multiplayerService';
@@ -209,18 +211,49 @@ export function App() {
   const activeAnimationTimeline =
     activeDoc?.animation !== undefined ? activeDoc.animation : animationTimeline;
 
+  const lastSyncedNativeAnimSigRef = useRef<{ docId: string; sig: string }>({
+    docId: '',
+    sig: '',
+  });
+
   const applyAnimationTimelineState = useCallback(
     (timeline: AnimationTimeline | null, markDirty = true) => {
       documentStoreActions.setAnimationTimeline(timeline);
       const docId = useDocumentStore.getState().activeDocumentId;
       if (docId) {
-        documentStoreActions.setDocuments((docs) =>
-          docs.map((d) =>
-            d.id === docId
-              ? { ...d, animation: timeline, ...(markDirty ? { isDirty: true } : {}) }
-              : d
-          )
-        );
+        if (markDirty) {
+          documentStoreActions.setDocuments((docs) =>
+            docs.map((d) =>
+              d.id === docId ? { ...d, animation: timeline, isDirty: true } : d
+            )
+          );
+        }
+        // Mirror structural timeline changes into the native Rust Document so saves,
+        // checkpoints, and snapshots always hold the up-to-date frame->cel mapping
+        // without spamming IPC on playback frame ticks.
+        // Turning the timeline off sends an explicit "disabled" marker: a plain `null` is
+        // ignored natively, so the old timeline would otherwise be saved and come back on reopen.
+        if (isNativeCanvasActive()) {
+          const persistable = timeline
+            ? { ...timeline, isPlaying: false }
+            : createDisabledAnimationTimelineMarker();
+          const sig = timeline
+            ? JSON.stringify({
+                fps: persistable.fps,
+                totalFrames: persistable.totalFrames,
+                loop: persistable.loop,
+                cels: persistable.cels,
+                onionSkin: persistable.onionSkin,
+              })
+            : 'disabled';
+          if (
+            lastSyncedNativeAnimSigRef.current.docId !== docId ||
+            lastSyncedNativeAnimSigRef.current.sig !== sig
+          ) {
+            lastSyncedNativeAnimSigRef.current = { docId, sig };
+            void syncNativeDocumentMeta(docId, { animationTimeline: persistable }).catch(() => {});
+          }
+        }
       }
     },
     []
@@ -554,15 +587,24 @@ export function App() {
     [activeAnimationTimeline, activeDocumentId, applyAnimationTimelineState, layerMgr, showToast]
   );
 
-  // Sync cel auto-created natively in Rust when drawing starts on an empty animation frame
+  // Sync cel auto-created natively in Rust when drawing starts on an empty animation frame.
+  // Keep this subscription strictly mounted on stable refs/setters (never the ephemeral `layerMgr`
+  // object literal), otherwise every frame click / render tears down and re-registers the async
+  // Tauri event listener and drops `native-engine://auto-created-cel` events mid-stroke!
   const activeAnimationTimelineRef = useRef(activeAnimationTimeline);
   activeAnimationTimelineRef.current = activeAnimationTimeline;
+  const {
+    layersRef: celSyncLayersRef,
+    setLayers: celSyncSetLayers,
+    setActiveLayerId: celSyncSetActiveLayerId,
+  } = layerMgr;
   useEffect(() => {
     return subscribeNativeAutoCreatedCel((ev) => {
-      const curDocId = useDocumentStore.getState().activeDocumentId;
+      const docStore = useDocumentStore.getState();
+      const curDocId = docStore.activeDocumentId;
       if (curDocId && ev.docId && ev.docId !== curDocId) return;
       const hydrated = fromNativeLayerNodeMeta(ev.layer);
-      const prevLayers = layerMgr.layersRef.current;
+      const prevLayers = celSyncLayersRef.current;
       if (!prevLayers.some((l) => l.id === hydrated.id)) {
         const idx = Math.max(0, Math.min(prevLayers.length, ev.insertIndex ?? 0));
         const nextLayers = [
@@ -570,17 +612,21 @@ export function App() {
           hydrated,
           ...prevLayers.slice(idx),
         ];
-        layerMgr.layersRef.current = nextLayers;
-        layerMgr.setLayers(nextLayers);
+        celSyncLayersRef.current = nextLayers;
+        celSyncSetLayers(nextLayers);
       }
-      layerMgr.setActiveLayerId(hydrated.id);
-      const curTl = activeAnimationTimelineRef.current;
+      celSyncSetActiveLayerId(hydrated.id);
+      const curDoc = docStore.documents.find((d) => d.id === curDocId);
+      const curTl =
+        activeAnimationTimelineRef.current ??
+        (curDoc?.animation !== undefined ? curDoc.animation : docStore.animationTimeline);
       if (curTl) {
         const nextTl = setFrameCel(curTl, ev.frameIndex, hydrated.id);
+        activeAnimationTimelineRef.current = nextTl;
         applyAnimationTimelineState(nextTl, true);
       }
     });
-  }, [applyAnimationTimelineState, layerMgr]);
+  }, [applyAnimationTimelineState, celSyncLayersRef, celSyncSetLayers, celSyncSetActiveLayerId]);
 
   // Canvas Navigation
   const nav = useCanvasNavigation({

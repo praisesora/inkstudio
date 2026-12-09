@@ -1094,3 +1094,77 @@ fn test_zero_copy_ink_roundtrip_wal_recovery_and_timelapse_png() {
     assert_eq!((fw, fh), (256, 256));
     assert!(png.starts_with(b"\x89PNG"));
 }
+
+#[test]
+fn animation_timeline_survives_ink_save_and_crash_recovery_checkpoint() {
+    let mut doc = Document::new_blank(
+        "doc-anim",
+        "test.ink",
+        CanvasDimensions {
+            width: 640,
+            height: 480,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        50,
+    );
+    let mut cels = serde_json::Map::new();
+    for frame in 0..20u32 {
+        let id = format!("layer-cel-{}-1700000000000-{}", frame + 1, frame + 1);
+        doc.add_layer(
+            LayerNodeMeta::new_raster(&id, format!("Cel Frame {}", frame + 1)),
+            Some(0),
+            false,
+            false,
+        );
+        cels.insert(frame.to_string(), serde_json::Value::String(id));
+    }
+    let anim = serde_json::json!({
+        "fps": 12,
+        "totalFrames": 24,
+        "currentFrame": 3,
+        "cels": cels,
+        "onionSkin": {
+            "enabled": true,
+            "prevFrames": 2,
+            "nextFrames": 2,
+            "prevTint": "#00bcd4",
+            "nextTint": "#ec4899",
+            "opacity": 0.35
+        },
+        "isPlaying": false,
+        "loop": true
+    });
+    doc.animation_timeline = Some(anim.clone());
+    doc.perspective_ruler = Some(serde_json::json!({ "enabled": true, "type": "2-point" }));
+    doc.straight_ruler = Some(serde_json::json!({ "enabled": true, "angle": 15.0 }));
+
+    // 1. `.ink` serialize + parse roundtrip
+    let saved = serialize_ink_document(&doc, 1, None).expect("serialize_ink_document failed");
+    let reloaded = parse_ink_document(&saved.bytes, "test.ink", "doc-anim-reloaded", 50)
+        .expect("parse_ink_document failed");
+    assert_eq!(reloaded.animation_timeline, Some(anim.clone()));
+    assert_eq!(reloaded.perspective_ruler, doc.perspective_ruler);
+    assert_eq!(reloaded.straight_ruler, doc.straight_ruler);
+
+    // 2. Crash recovery checkpoint + replay roundtrip
+    let (manifest_json, checkpoint_bytes, _thumb) =
+        encode_document_checkpoint(&doc, None).expect("encode_document_checkpoint failed");
+    let (recovered, _, _) = replay_recovery_into_document(
+        "doc-anim-recovered",
+        &manifest_json,
+        Some(&checkpoint_bytes),
+        &[],
+        50,
+    )
+    .expect("replay_recovery_into_document failed");
+    assert_eq!(
+        recovered.animation_timeline,
+        Some(anim),
+        "animation timeline cels must survive crash recovery"
+    );
+    assert_eq!(recovered.perspective_ruler, doc.perspective_ruler);
+    assert_eq!(recovered.straight_ruler, doc.straight_ruler);
+}

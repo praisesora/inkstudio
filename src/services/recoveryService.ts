@@ -11,7 +11,9 @@ import {
   LayerItem,
   CanvasColorMode,
   InkTimelapseMetadata,
+  AnimationTimeline,
 } from '../types/editor';
+import { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import { deflateAsync } from '../utils/asyncCompression';
 import { artworkTimeTracker } from '../utils/artworkTimeTracker';
 import { isNativeCanvasActive, nativeRecoveryCheckpoint } from '../utils/nativeEngineBridge';
@@ -130,6 +132,9 @@ export interface DocumentManifest {
   timestamp: number;
   workTimeMs?: number;
   timelapse?: InkTimelapseMetadata | null;
+  perspectiveRuler?: PerspectiveRuler | null;
+  straightRuler?: StraightRuler | null;
+  animationTimeline?: AnimationTimeline | null;
 }
 
 export interface CrashedSessionInfo {

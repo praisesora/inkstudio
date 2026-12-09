@@ -80,6 +80,11 @@ import {
   takePendingOpenFiles,
 } from '../utils/osFileOpen';
 import { extractFilenameFromPath, getExtensionLower } from '../utils/fileDropImport';
+import {
+  isDisabledAnimationTimelineMarker,
+  recoverAnimationTimelineFromCelLayers,
+  sanitizeLoadedAnimationTimeline,
+} from '../utils/animationEngine';
 import { getRememberedSaveDir, rememberSaveDir } from '../utils/fileSaveDialog';
 import {
   closeNativeDocument,
@@ -1069,8 +1074,25 @@ export function useDocumentLifecycle({
             : null;
         const resolvedSourcePath = realDiskPath;
         const safeCanvasTexture = sanitizeCanvasTextureSettings(doc.canvasTexture);
+        let resolvedAnimationTimeline = sanitizeLoadedAnimationTimeline(doc.animationTimeline);
+        // Rebuild a lost timeline from cel layers, unless the file says it was turned off.
+        const recoveredOrphanedTimeline =
+          !resolvedAnimationTimeline &&
+          !isDisabledAnimationTimelineMarker(doc.animationTimeline) &&
+          openedExt === '.ink' &&
+          doc.layers.filter((l) => (l.id || '').startsWith('layer-cel-')).length >= 2;
+        if (recoveredOrphanedTimeline) {
+          resolvedAnimationTimeline = recoverAnimationTimelineFromCelLayers(doc.layers);
+        }
+        const activeFrameCelId = resolvedAnimationTimeline
+          ? resolvedAnimationTimeline.cels[resolvedAnimationTimeline.currentFrame]
+          : undefined;
+        const activeFrameCelLayer = activeFrameCelId
+          ? doc.layers.find((l) => l.id === activeFrameCelId && l.type === 'raster')
+          : undefined;
         const topEditableLayer = doc.layers.find((l) => l.type === 'raster');
-        const resolvedActiveLayerId = topEditableLayer?.id || doc.layers[0]?.id || '';
+        const resolvedActiveLayerId =
+          activeFrameCelLayer?.id || topEditableLayer?.id || doc.layers[0]?.id || '';
         const restoredWorkTimeMs = sanitizeWorkTimeMs(doc.workTimeMs);
 
         // Reconnect external persistent time-lapse recording (or migrate legacy embedded `.ink` frames)
@@ -1123,7 +1145,7 @@ export function useDocumentLifecycle({
           activeLayerId: resolvedActiveLayerId || 'layer-1',
           perspectiveRuler: doc.perspectiveRuler ?? null,
           straightRuler: null,
-          animation: doc.animationTimeline ?? null,
+          animation: resolvedAnimationTimeline,
           canvasTexture: safeCanvasTexture,
           sourcePath: resolvedSourcePath ?? undefined,
           savedFileInfo: initialSavedInfo ?? undefined,
@@ -1132,6 +1154,14 @@ export function useDocumentLifecycle({
 
         artworkTimeTracker.initDocument(newDocId, restoredWorkTimeMs);
         loadDocument(doc, newDocId, openedDirectlyInRust);
+        if (activeFrameCelLayer) {
+          setActiveLayerId(activeFrameCelLayer.id);
+        }
+        if (recoveredOrphanedTimeline && resolvedAnimationTimeline && isNativeCanvasActive()) {
+          void syncNativeDocumentMeta(newDocId, {
+            animationTimeline: resolvedAnimationTimeline,
+          }).catch(() => {});
+        }
 
         documentStoreActions.commitDocumentState({
           documents: (prev) => {
@@ -1158,7 +1188,7 @@ export function useDocumentLifecycle({
           savedFileInfo: initialSavedInfo,
           perspectiveRuler: doc.perspectiveRuler ?? null,
           straightRuler: null,
-          animationTimeline: doc.animationTimeline ?? null,
+          animationTimeline: resolvedAnimationTimeline,
         });
         committedNewDoc = true;
         uiStoreActions.setAppView('workspace');
@@ -1410,7 +1440,14 @@ export function useDocumentLifecycle({
         const restoredDims: CanvasDimensions = restoredMeta.dimensions;
         const restoredPersp = (restoredMeta.perspectiveRuler as any) ?? null;
         const restoredStraight = (restoredMeta.straightRuler as any) ?? null;
-        const restoredAnim = (restoredMeta.animationTimeline as any) ?? null;
+        let restoredAnim = sanitizeLoadedAnimationTimeline(restoredMeta.animationTimeline as any);
+        if (
+          !restoredAnim &&
+          !isDisabledAnimationTimelineMarker(restoredMeta.animationTimeline) &&
+          restoredLayers.filter((l) => (l.id || '').startsWith('layer-cel-')).length >= 2
+        ) {
+          restoredAnim = recoverAnimationTimelineFromCelLayers(restoredLayers);
+        }
         const restoredCanvasTexture = sanitizeCanvasTextureSettings(restoredMeta.canvasTexture);
         const restoredName = (restoredMeta.name || 'Untitled').replace(/\*+$/, '').trim() || 'Untitled';
         const resolvedRestoredActiveLayerId =
@@ -1866,6 +1903,21 @@ export function useDocumentLifecycle({
         if (isNativeCanvasActive() && preferredExt.toLowerCase() === '.ink') {
           try {
             uiStoreActions.setLoading(true, t('Saving .ink project...'));
+            // Always flush JS-owned document metadata (animation timeline, rulers, timelapse,
+            // work time) to the native Rust Document BEFORE writing `.ink` so Ctrl+S / File -> Save
+            // never drops timeline cels or rulers!
+            await syncNativeDocumentMeta(docId, {
+              name: cleanNameForSave,
+              perspectiveRuler: docData.perspectiveRuler ?? null,
+              straightRuler: docData.straightRuler ?? null,
+              animationTimeline: docData.animationTimeline
+                ? { ...docData.animationTimeline, isPlaying: false }
+                : null,
+              timelapse: docData.timelapse ?? null,
+              workTimeMs: docData.workTimeMs,
+            }).catch((err) =>
+              console.warn('[Save] Failed to sync native doc metadata before .ink save:', err)
+            );
             const nativeSave =
               hasDirectTarget && isRealNativeDiskPath(docSavedInfo?.path)
                 ? await saveNativeInkDocument(docId, docSavedInfo!.path!)
@@ -2133,7 +2185,9 @@ export function useDocumentLifecycle({
           name: docData.name,
           perspectiveRuler: docData.perspectiveRuler ?? null,
           straightRuler: docData.straightRuler ?? null,
-          animationTimeline: docData.animationTimeline ?? null,
+          animationTimeline: docData.animationTimeline
+            ? { ...docData.animationTimeline, isPlaying: false }
+            : null,
           timelapse: docData.timelapse ?? null,
           workTimeMs: docData.workTimeMs,
         }).catch(() => {});
@@ -2752,6 +2806,14 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       recoveryService.initSession(activeDocumentId, () => {
         const cur = recoveryStateRef.current;
         const doc = cur.documents.find((d) => d.id === activeDocumentId);
+        const storeState = useDocumentStore.getState();
+        const isStillActive = storeState.activeDocumentId === activeDocumentId;
+        const rawAnim =
+          doc?.animation !== undefined
+            ? doc.animation
+            : isStillActive
+              ? storeState.animationTimeline
+              : null;
         return {
           sessionId: activeDocumentId,
           documentName: doc?.name || cur.documentName || 'Untitled Document',
@@ -2764,6 +2826,11 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
           timestamp: Date.now(),
           workTimeMs: artworkTimeTracker.getWorkTimeMs(activeDocumentId),
           timelapse: globalTimelapseManager.getRecoveryMetadata(activeDocumentId),
+          perspectiveRuler: isStillActive
+            ? storeState.perspectiveRuler
+            : doc?.perspectiveRuler ?? null,
+          straightRuler: isStillActive ? storeState.straightRuler : doc?.straightRuler ?? null,
+          animationTimeline: rawAnim ? { ...rawAnim, isPlaying: false } : null,
         };
       });
     }, [activeDocumentId]);
