@@ -3167,6 +3167,7 @@ impl WgpuCompositor {
     }
 
     /// Forces the fused live-stroke pass on or off (`None` restores the env default).
+    #[cfg(test)]
     pub(crate) fn set_live_fused_override(&mut self, on: Option<bool>) {
         self.live_fused_override = on;
     }
