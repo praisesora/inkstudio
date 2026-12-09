@@ -47,10 +47,12 @@ import { updaterService } from '../services/updaterService';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
 import { getChangelogForVersion } from '../utils/changelog';
 import { ChangelogBox } from './ChangelogBox';
+import { QuickPaletteEditor } from './canvasArea/QuickPalettePopover';
 import {
   AppSettings,
   DEFAULT_APP_SETTINGS,
   DEFAULT_MODIFIER_KEY_SETTINGS,
+  DEFAULT_QUICK_PALETTE_CONFIG,
   DEFAULT_TOUCH_GESTURE_SETTINGS,
   ModifierAction,
   ModifierKeySlot,
@@ -59,6 +61,7 @@ import {
   NICKNAME_STORAGE_KEY,
   ShortcutCategory,
   ShortcutOverrides,
+  StartupMode,
 } from '../types/settings';
 import {
   PICKER_LOOK_PRESET_IDS,
@@ -429,6 +432,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       pressureCurve: {
         ...DEFAULT_APP_SETTINGS.pressureCurve,
         points: DEFAULT_APP_SETTINGS.pressureCurve.points.map(([x, y]) => [x, y]),
+      },
+      quickPalette: {
+        ...DEFAULT_QUICK_PALETTE_CONFIG,
+        customColors: [...DEFAULT_QUICK_PALETTE_CONFIG.customColors],
+        actionIds: [...DEFAULT_QUICK_PALETTE_CONFIG.actionIds],
       },
     };
     setLocalSettings(fresh);
@@ -1027,25 +1035,78 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </section>
 
-                <section className="space-y-2">
+                <section className="space-y-2" data-testid="settings-startup-mode-section">
                   <h3 className="text-xs font-medium text-ui-primary">{t('Application')}</h3>
-                  <div className="space-y-1 bg-ui-header border border-ui-subtle rounded-ui-md p-2.5">
-                    <label className="flex items-center justify-between py-1 gap-3 cursor-pointer">
+                  <div className="space-y-2.5 bg-ui-header border border-ui-subtle rounded-ui-md p-2.5">
+                    <div className="space-y-1.5">
                       <div className="min-w-0">
-                        <div className="text-xs text-ui-primary">
-                          {t('Confirm before closing Ink Studio')}
-                        </div>
+                        <div className="text-xs text-ui-primary">{t('Startup Mode')}</div>
                         <div className="text-[10.5px] text-ui-muted">
-                          {t('Ask for confirmation when closing the application with no unsaved canvases')}
+                          {t('Choose what Ink Studio opens when you launch the application')}
                         </div>
                       </div>
-                      <input
-                        type="checkbox"
-                        data-testid="settings-confirm-before-close"
-                        checked={localSettings.confirmBeforeCloseApp !== false}
-                        onChange={(e) => handleChange('confirmBeforeCloseApp', e.target.checked)}
-                      />
-                    </label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            {
+                              value: 'home' as StartupMode,
+                              label: t('Home'),
+                              desc: t('Recent files & templates'),
+                            },
+                            {
+                              value: 'new-canvas' as StartupMode,
+                              label: t('New Canvas'),
+                              desc: t('Start with a blank canvas'),
+                            },
+                            {
+                              value: 'workspace' as StartupMode,
+                              label: t('Workspace'),
+                              desc: t('Empty studio workspace'),
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const selected = (localSettings.startupMode ?? 'home') === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              data-testid={`settings-startup-mode-${opt.value}`}
+                              aria-pressed={selected}
+                              onClick={() => handleChange('startupMode', opt.value)}
+                              className={`p-2 rounded-ui-sm text-left transition-colors cursor-pointer border ${
+                                selected
+                                  ? 'bg-ui-control-active text-ui-primary border-ui-accent-border font-medium'
+                                  : 'bg-ui-input text-ui-secondary border-ui-subtle hover:text-ui-primary hover:bg-ui-control-hover'
+                              }`}
+                            >
+                              <div className="text-[11px] leading-tight">{opt.label}</div>
+                              <div className="text-[10px] text-ui-muted mt-0.5 leading-snug font-normal">
+                                {opt.desc}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-ui-subtle pt-1.5">
+                      <label className="flex items-center justify-between py-1 gap-3 cursor-pointer">
+                        <div className="min-w-0">
+                          <div className="text-xs text-ui-primary">
+                            {t('Confirm before closing Ink Studio')}
+                          </div>
+                          <div className="text-[10.5px] text-ui-muted">
+                            {t('Ask for confirmation when closing the application with no unsaved canvases')}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          data-testid="settings-confirm-before-close"
+                          checked={localSettings.confirmBeforeCloseApp !== false}
+                          onChange={(e) => handleChange('confirmBeforeCloseApp', e.target.checked)}
+                        />
+                      </label>
+                    </div>
                   </div>
                 </section>
               </>
@@ -1794,6 +1855,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </select>
                     </div>
                   ))}
+                </div>
+
+                {/* Quick Palette Customization */}
+                <div
+                  data-testid="settings-quick-palette-section"
+                  className="rounded-ui-md bg-ui-header border border-ui-subtle p-3 space-y-2.5"
+                >
+                  <div>
+                    <div className="text-xs text-ui-primary font-medium">
+                      {t('Quick Palette')}
+                    </div>
+                    <div className="text-[10px] text-ui-muted">
+                      {t('Customize the colors, sliders, and quick action buttons shown in the floating Quick Palette popover')}
+                    </div>
+                  </div>
+                  <QuickPaletteEditor
+                    config={localSettings.quickPalette ?? DEFAULT_QUICK_PALETTE_CONFIG}
+                    onChange={(patch) =>
+                      handleChange('quickPalette', {
+                        ...(localSettings.quickPalette ?? DEFAULT_QUICK_PALETTE_CONFIG),
+                        ...patch,
+                      })
+                    }
+                    onReset={() =>
+                      handleChange('quickPalette', {
+                        ...DEFAULT_QUICK_PALETTE_CONFIG,
+                        customColors: [...DEFAULT_QUICK_PALETTE_CONFIG.customColors],
+                        actionIds: [...DEFAULT_QUICK_PALETTE_CONFIG.actionIds],
+                      })
+                    }
+                  />
                 </div>
 
                 <div className="rounded-ui-md bg-ui-header border border-ui-subtle px-3 py-2.5 flex items-center justify-between gap-3">

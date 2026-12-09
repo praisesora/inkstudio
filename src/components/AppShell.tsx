@@ -220,6 +220,7 @@ interface CanvasAreaContainerProps {
   isExternalFileDropActive?: boolean;
   externalFileDropKind?: ExternalFileDropPayloadKind;
   onApplyResizeCanvas?: (options: ResizeCanvasOptions) => void;
+  commandHandlers?: WorkspaceCommandHandlers;
 }
 
 /**
@@ -331,6 +332,7 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       onRedo={props.onRedo}
       onFlipHorizontal={props.onFlipHorizontal}
       onResetZoom={props.onResetZoom}
+      commandHandlers={props.commandHandlers}
       isHovering={props.isHovering}
       cursorPos={props.cursorPos}
       onPointerDown={props.onPointerDown}
@@ -511,6 +513,7 @@ export interface AppShellProps {
   handleCloseDocument: (id: string) => void;
   handleRenameDocument: (id: string, newName: string) => void;
   handleSave: () => void;
+  handleSaveIncremental?: () => void;
   handleSaveAs: () => void;
   handleClearActiveLayer: () => void;
   handleMergeDown: (targetLayerId?: string) => void;
@@ -545,6 +548,7 @@ export interface AppShellProps {
   handleSoloLayer?: (id: string) => void;
   handleExitSoloLayer?: () => void;
   setLayerColorLabel?: (id: string, colorLabel: LayerColorLabel) => void;
+  setBackgroundColor?: (id: string, color: string) => void;
   handleSetOpacity: (id: string, opacity: number) => void;
   setBlendMode: (id: string, blendMode: BlendMode, options?: { preview?: boolean }) => void;
   toggleLock: (id: string) => void;
@@ -622,6 +626,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     handleCloseDocument,
     handleRenameDocument,
     handleSave,
+    handleSaveIncremental,
     handleSaveAs,
     handleClearActiveLayer,
     handleMergeDown,
@@ -653,6 +658,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     handleSoloLayer,
     handleExitSoloLayer,
     setLayerColorLabel,
+    setBackgroundColor,
     handleSetOpacity,
     setBlendMode,
     toggleLock,
@@ -844,6 +850,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onUndo: handleUndo,
         onRedo: redo,
         onSave: handleSave,
+        onSaveIncremental: handleSaveIncremental,
         onSaveAs: handleSaveAs,
         onNewLayer: handleNewRasterLayer,
         onDuplicateLayer: handleDuplicateActiveLayer,
@@ -871,6 +878,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         handleUndo,
         redo,
         handleSave,
+        handleSaveIncremental,
         handleSaveAs,
         handleNewRasterLayer,
         handleDuplicateActiveLayer,
@@ -984,6 +992,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onSoloLayer: handleSoloLayer,
         onExitSoloLayer: handleExitSoloLayer,
         onSetLayerColorLabel: setLayerColorLabel,
+        onSetBackgroundColor: setBackgroundColor,
         onSetOpacity: handleSetOpacity,
         onSetBlendMode: setBlendMode,
         onToggleLock: toggleLock,
@@ -1064,6 +1073,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         handleSoloLayer,
         handleExitSoloLayer,
         setLayerColorLabel,
+        setBackgroundColor,
         handleSetOpacity,
         setBlendMode,
         toggleLock,
@@ -1287,6 +1297,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               >
                 <CanvasAreaContainer
                   {...canvasProps}
+                  commandHandlers={commandHandlers}
                   onResetZoom={resetZoomAndCenter}
                   isExternalFileDropActive={
                     externalFileDropTarget?.zone === 'canvas' ||

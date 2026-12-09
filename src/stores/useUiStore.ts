@@ -2,9 +2,12 @@ import {
   AppLanguage,
   AppSettings,
   ModernAccentColor,
+  QuickPaletteConfig,
   TouchGestureSettings,
   loadAppSettings,
   reconcileAppearanceSettings,
+  sanitizeQuickPaletteConfig,
+  sanitizeStartupMode,
   sanitizeTouchGestureSettings,
   saveAppSettings,
 } from '../types/settings';
@@ -226,7 +229,7 @@ const createInitialUiState = (): UiStoreState => {
     legacyAccent: initialSettings.modernAccent,
   });
   return {
-    appView: 'home',
+    appView: initialSettings.startupMode === 'home' ? 'home' : 'workspace',
     leftPanelWidth: readStoredNumber('ink_left_panel_width_v3', 118),
     isLeftPanelHidden: false,
     rightSidebarWidth: readStoredNumber('ink_right_sidebar_width_v3', 162),
@@ -327,10 +330,14 @@ export const uiStoreActions = {
     const reconciled = reconcileAppearanceSettings(prevSettings, newSettings);
     const validLanguage = sanitizeAppLanguage(reconciled.language);
     const validTouch = sanitizeTouchGestureSettings(reconciled.touchGestures);
+    const validStartupMode = sanitizeStartupMode(reconciled.startupMode);
+    const validQuickPalette = sanitizeQuickPaletteConfig(reconciled.quickPalette);
     const nextSettings: AppSettings = {
       ...reconciled,
       language: validLanguage,
+      startupMode: validStartupMode,
       touchGestures: validTouch,
+      quickPalette: validQuickPalette,
     };
     setLanguagePreference(validLanguage);
     performanceManager.applySettings(nextSettings);
@@ -380,6 +387,40 @@ export const uiStoreActions = {
       options
     );
     return next.useToolsWithFinger;
+  },
+
+  updateQuickPalette(
+    patch: Partial<QuickPaletteConfig>,
+    options: { persist?: boolean } = {}
+  ): QuickPaletteConfig {
+    const prevSettings = useUiStore.getState().appSettings;
+    const nextQuickPalette = sanitizeQuickPaletteConfig({
+      ...prevSettings.quickPalette,
+      ...patch,
+    });
+    const nextSettings: AppSettings = {
+      ...prevSettings,
+      quickPalette: nextQuickPalette,
+    };
+    useUiStore.setState({ appSettings: nextSettings });
+    if (options.persist !== false) {
+      saveAppSettings(nextSettings);
+    }
+    return nextQuickPalette;
+  },
+
+  resetQuickPalette(options: { persist?: boolean } = {}): QuickPaletteConfig {
+    const prevSettings = useUiStore.getState().appSettings;
+    const nextQuickPalette = sanitizeQuickPaletteConfig(undefined);
+    const nextSettings: AppSettings = {
+      ...prevSettings,
+      quickPalette: nextQuickPalette,
+    };
+    useUiStore.setState({ appSettings: nextSettings });
+    if (options.persist !== false) {
+      saveAppSettings(nextSettings);
+    }
+    return nextQuickPalette;
   },
 
   setLanguage(language: AppLanguage, options: { persist?: boolean } = {}): void {

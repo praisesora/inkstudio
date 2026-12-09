@@ -81,6 +81,7 @@ export interface GlobalShortcutListenerProps {
   handleTriggerOpenFile: () => void;
   handleSave: () => void;
   handleSaveAs: () => void;
+  handleSaveIncremental?: () => void;
   duplicateLayer: (layerId: string) => void;
   handleCutSelection: () => void;
   handleCopySelection: () => void;
@@ -163,6 +164,7 @@ const NON_REPEATABLE_COMMANDS = new Set<string>([
   'file.new',
   'file.open',
   'file.save',
+  'file.saveIncremental',
   'file.saveAs',
 ]);
 
@@ -320,6 +322,9 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         'file.open': () => propsRef.current.handleTriggerOpenFile(),
         'file.save': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleSave();
+        },
+        'file.saveIncremental': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleSaveIncremental?.();
         },
         'file.saveAs': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleSaveAs();

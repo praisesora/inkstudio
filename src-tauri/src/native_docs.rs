@@ -869,6 +869,26 @@ pub fn clear_layer(
     Ok(snap)
 }
 
+pub fn set_background_color(
+    doc_id: &str,
+    layer_id: &str,
+    hex: &str,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_background_color(layer_id, hex, record_history)?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
 pub fn merge_down(doc_id: &str, src_layer_id: &str) -> Result<DocumentMetaSnapshot, String> {
     native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();

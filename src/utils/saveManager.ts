@@ -39,5 +39,7 @@ export {
   sanitizeDocumentStem,
   buildCleanFileName,
   normalizeSavedFileName,
+  buildNextIncrementalStem,
+  buildNextIncrementalFileName,
   getParentDirectory,
 } from './saveManager/fileNameUtils';

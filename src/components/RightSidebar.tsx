@@ -69,6 +69,7 @@ import {
   ToggleSwitch,
 } from './ui';
 import { isImeComposing, useI18n } from '../i18n';
+import { BackgroundColorPopover } from './BackgroundColorPopover';
 
 interface RightSidebarColorSectionProps {
   colorMode: CanvasColorMode;
@@ -168,6 +169,7 @@ export interface RightSidebarProps {
   onSoloLayer?: (id: string) => void;
   onExitSoloLayer?: () => void;
   onSetLayerColorLabel?: (id: string, colorLabel: LayerColorLabel) => void;
+  onSetBackgroundColor?: (id: string, color: string) => void;
   onSetOpacity: (id: string, opacity: number) => void;
   onSetBlendMode: (id: string, blendMode: BlendMode, options?: { preview?: boolean }) => void;
   onToggleLock: (id: string) => void;
@@ -351,6 +353,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   onSoloLayer,
   onExitSoloLayer,
   onSetLayerColorLabel,
+  onSetBackgroundColor,
   onSetOpacity,
   onSetBlendMode,
   onToggleLock,
@@ -429,6 +432,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
   const [contextMenu, setContextMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const [bgColorPicker, setBgColorPicker] = useState<{
+    layerId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   // Custom accessible Blend Mode popover with live canvas hover preview & mouse-wheel cycling
   const [blendMenuOpen, setBlendMenuOpen] = useState(false);
@@ -566,7 +574,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   useEffect(() => {
     notifyOccludersDirty();
     return () => notifyOccludersDirty();
-  }, [Boolean(contextMenu), isColorLabelPickerOpen, blendMenuOpen]);
+  }, [Boolean(contextMenu), isColorLabelPickerOpen, blendMenuOpen, Boolean(bgColorPicker)]);
 
   useEffect(() => {
     if (!blendMenuOpen) return;
@@ -2171,13 +2179,30 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('layer');
                                 }}
+                                onDoubleClick={(e) => {
+                                  if (isBackgroundLayerId(layer.id) && onSetBackgroundColor) {
+                                    e.stopPropagation();
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    setContextMenu(null);
+                                    setBgColorPicker({
+                                      layerId: layer.id,
+                                      x: rect.right,
+                                      y: rect.bottom,
+                                    });
+                                  }
+                                }}
                                 title={
-                                  onSelectLayerPixels
-                                    ? t('Ctrl+Click: select layer pixels')
-                                    : undefined
+                                  isBackgroundLayerId(layer.id) && onSetBackgroundColor
+                                    ? t('Double-click to change background color')
+                                    : onSelectLayerPixels
+                                      ? t('Ctrl+Click: select layer pixels')
+                                      : undefined
                                 }
                                 className={`rounded-ui-xs overflow-hidden shrink-0 relative ${
-                                  isBackgroundLayerId(layer.id) ? 'bg-white' : 'ui-layer-thumb-checker'
+                                  isBackgroundLayerId(layer.id) &&
+                                  layer.backgroundColor !== 'transparent'
+                                    ? 'bg-white'
+                                    : 'ui-layer-thumb-checker'
                                 } ${
                                   isActive && activeEditTarget !== 'mask'
                                     ? 'ring-1 ring-ui-accent'
@@ -2195,7 +2220,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                   <div
                                     className="w-full h-full"
                                     style={{
-                                      backgroundColor: isBackgroundLayerId(layer.id) ? '#ffffff' : 'transparent',
+                                      backgroundColor: isBackgroundLayerId(layer.id)
+                                        ? layer.backgroundColor === 'transparent'
+                                          ? 'transparent'
+                                          : layer.backgroundColor || '#ffffff'
+                                        : 'transparent',
                                     }}
                                   />
                                 )}
@@ -2294,6 +2323,40 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
                         {/* Compact Metadata Badges */}
                         <div className="flex items-center gap-1 shrink-0 text-[9px] font-ui-mono tabular-nums text-ui-muted">
+                          {isBackgroundLayerId(layer.id) && onSetBackgroundColor && (
+                            <button
+                              type="button"
+                              data-testid="bg-layer-color-btn"
+                              data-no-drag="true"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setContextMenu(null);
+                                setBgColorPicker((prev) =>
+                                  prev?.layerId === layer.id
+                                    ? null
+                                    : {
+                                        layerId: layer.id,
+                                        x: rect.right,
+                                        y: rect.bottom,
+                                      }
+                                );
+                              }}
+                              title={t('Change Background Color')}
+                              aria-label={t('Change Background Color')}
+                              className={`w-4 h-4 rounded-ui-xs border border-ui-default hover:border-ui-accent hover:scale-105 transition-transform cursor-pointer shrink-0 ${
+                                layer.backgroundColor === 'transparent'
+                                  ? 'ui-layer-thumb-checker'
+                                  : ''
+                              }`}
+                              style={
+                                layer.backgroundColor === 'transparent'
+                                  ? undefined
+                                  : { backgroundColor: layer.backgroundColor || '#ffffff' }
+                              }
+                            />
+                          )}
                           {layer.alphaLocked && (
                             <span title={t('Alpha Locked')} className="text-ui-accent/85 flex items-center">
                               <AlphaLockIcon className="w-2.5 h-2.5" />
@@ -2808,6 +2871,34 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                 </button>
               )}
 
+              {isBackgroundLayerId(targetLayer.id) && onSetBackgroundColor && (
+                <button
+                  type="button"
+                  data-testid="context-menu-bg-color"
+                  onClick={() => {
+                    const menuX = contextMenu.x;
+                    const menuY = contextMenu.y;
+                    setContextMenu(null);
+                    setBgColorPicker({ layerId: targetLayer.id, x: menuX, y: menuY });
+                  }}
+                  className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover flex items-center justify-between gap-2 cursor-pointer"
+                >
+                  <span>{t('Change Background Color...')}</span>
+                  <span
+                    className={`w-3 h-3 rounded-ui-xs border border-ui-default shrink-0 ${
+                      targetLayer.backgroundColor === 'transparent'
+                        ? 'ui-layer-thumb-checker'
+                        : ''
+                    }`}
+                    style={
+                      targetLayer.backgroundColor === 'transparent'
+                        ? undefined
+                        : { backgroundColor: targetLayer.backgroundColor || '#ffffff' }
+                    }
+                  />
+                </button>
+              )}
+
               <div className="my-0.5 border-t border-ui-subtle" />
 
               {!isFolderLikeLayer(targetLayer) && (
@@ -3111,6 +3202,25 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                 </button>
               )}
             </div>
+          );
+        })()}
+
+      {/* Quick Background Layer Color Picker Popover */}
+      {bgColorPicker &&
+        onSetBackgroundColor &&
+        (() => {
+          const targetBg = layers.find((l) => l.id === bgColorPicker.layerId);
+          if (!targetBg) return null;
+          return (
+            <BackgroundColorPopover
+              layerId={targetBg.id}
+              currentColor={targetBg.backgroundColor || '#ffffff'}
+              anchorX={bgColorPicker.x}
+              anchorY={bgColorPicker.y}
+              primaryColorOverride={primaryColor}
+              onSelectColor={onSetBackgroundColor}
+              onClose={() => setBgColorPicker(null)}
+            />
           );
         })()}
     </aside>

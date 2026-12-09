@@ -78,6 +78,7 @@ export interface WorkspaceCommandHandlers {
   canUndo: boolean;
   canRedo: boolean;
   onSave?: () => void;
+  onSaveIncremental?: () => void;
   onSaveAs?: () => void;
   onNewLayer?: () => void;
   onDuplicateLayer?: () => void;
@@ -106,6 +107,18 @@ export function renderCommandIcon(id: CommandActionId, palettesHidden = false): 
     case 'save':
     case 'save-as':
       return <Save className={cls} />;
+    case 'save-incremental':
+      return (
+        <span className="relative inline-flex items-center justify-center shrink-0">
+          <Save className={cls} />
+          <span
+            aria-hidden="true"
+            className="absolute -bottom-0.5 -right-1 text-[8px] font-bold leading-none text-ui-accent bg-ui-input rounded-full px-[1px]"
+          >
+            +
+          </span>
+        </span>
+      );
     case 'undo':
       return <Undo2 className={cls} />;
     case 'redo':
@@ -168,6 +181,9 @@ export function executeWorkspaceCommand(
       break;
     case 'save':
       handlers.onSave?.();
+      break;
+    case 'save-incremental':
+      handlers.onSaveIncremental?.();
       break;
     case 'save-as':
       handlers.onSaveAs?.();

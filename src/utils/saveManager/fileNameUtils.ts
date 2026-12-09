@@ -148,6 +148,46 @@ export function normalizeSavedFileName(
 }
 
 /**
+ * Computes the next numbered stem for Incremental Save while preserving any existing
+ * separator (`_`, `-`, or space), optional `v`/`V` prefix, and zero-padding width:
+ * - `"Artwork"` -> `"Artwork_001"`
+ * - `"Artwork_001"` -> `"Artwork_002"`
+ * - `"Artwork_01"` -> `"Artwork_02"`
+ * - `"Artwork-5"` -> `"Artwork-6"`
+ * - `"Artwork_v02"` -> `"Artwork_v03"`
+ * - `"Chapter 1.2"` -> `"Chapter 1.2_001"` (semantic dots are never corrupted)
+ */
+export function buildNextIncrementalStem(
+  rawName: string | null | undefined,
+  fallback: string = 'Untitled'
+): string {
+  const stem = sanitizeDocumentStem(rawName, fallback);
+  const match = stem.match(/^(.*?)([_\-\s])([vV]?)(\d+)$/);
+  if (match && match[1].length > 0) {
+    const [, base, sep, vPrefix, digits] = match;
+    const nextNum = Number(digits) + 1;
+    if (Number.isSafeInteger(nextNum)) {
+      const padded = String(nextNum).padStart(digits.length, '0');
+      return `${base}${sep}${vPrefix}${padded}`;
+    }
+  }
+  return `${stem}_001`;
+}
+
+/**
+ * Builds the next incremented `stem.ext` filename for Incremental Save.
+ */
+export function buildNextIncrementalFileName(
+  rawName: string | null | undefined,
+  extension: string = '.ink',
+  fallback: string = 'Untitled'
+): string {
+  const nextStem = buildNextIncrementalStem(rawName, fallback);
+  const ext = normalizeExtension(extension, '.ink');
+  return `${nextStem}${ext}`;
+}
+
+/**
  * Returns the parent directory of a native filesystem path, or `undefined` if none.
  */
 export function getParentDirectory(filePath: string | null | undefined): string | undefined {

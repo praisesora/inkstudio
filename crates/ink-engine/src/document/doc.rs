@@ -130,9 +130,15 @@ impl Document {
         bg_meta.mono_threshold = None;
         bg_meta.mono_express_black = None;
         bg_meta.mono_express_white = None;
+        let parsed_bg = parse_hex_rgba8(background_hex);
+        bg_meta.background_color = Some(match parsed_bg {
+            Some([_, _, _, 0]) => "transparent".to_string(),
+            Some([r, g, b, _]) => format!("#{r:02x}{g:02x}{b:02x}"),
+            None => "#ffffff".to_string(),
+        });
         let mut bg_node = LayerNode::new(bg_meta, TileFormat::Color32Bit);
 
-        if let Some(bg_rgba) = parse_hex_rgba8(background_hex) {
+        if let Some(bg_rgba) = parsed_bg {
             if bg_rgba[3] > 0 {
                 bg_node
                     .grid
@@ -894,6 +900,7 @@ impl Document {
         if is_bg {
             node.grid
                 .fill_solid_layer(dims.width, dims.height, [255, 255, 255, 255]);
+            node.meta.background_color = Some("#ffffff".to_string());
         } else {
             node.grid.clear_raster();
         }
@@ -930,6 +937,82 @@ impl Document {
             });
         }
         Ok(())
+    }
+
+    /// Quickly fills the document's Background layer with a solid color (or transparent),
+    /// even while the Background layer remains locked, recording atomic CoW undo history
+    /// and refreshing the layer's thumbnail immediately.
+    pub fn set_background_color(
+        &mut self,
+        layer_id: &str,
+        hex: &str,
+        record_history: bool,
+    ) -> Result<String, String> {
+        let is_bg = Self::is_background_layer_id(layer_id);
+        let dims = self.dimensions;
+        let Some(rgba) = parse_hex_rgba8(hex) else {
+            return Err(format!("Invalid background color: {hex}"));
+        };
+        let normalized_hex = if rgba[3] == 0 {
+            "transparent".to_string()
+        } else {
+            format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2])
+        };
+
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let (before_grid, after_grid) = {
+            let Some(node) = self.layer_mut(layer_id) else {
+                return Err(format!("Layer not found: {layer_id}"));
+            };
+            if !is_bg && node.meta.locked {
+                return Err("Target layer is locked".to_string());
+            }
+            if !node.meta.layer_type.has_tiles() {
+                return Err("Target layer does not support solid fill".to_string());
+            }
+
+            let before_grid = (layer_id.to_string(), node.grid.clone_cow());
+            if rgba[3] == 0 {
+                node.grid.clear_raster();
+            } else {
+                node.grid.fill_solid_layer(
+                    dims.width,
+                    dims.height,
+                    [rgba[0], rgba[1], rgba[2], 255],
+                );
+            }
+            node.grid.impasto_tiles.clear();
+            node.meta.background_color = Some(normalized_hex.clone());
+            let after_grid = (layer_id.to_string(), node.grid.clone_cow());
+            (before_grid, after_grid)
+        };
+
+        self.dirty_for_render = true;
+
+        if let Ok(thumb) = self.generate_layer_thumbnail_data_url(layer_id, 64, 64, None) {
+            if let Some(node) = self.layer_mut(layer_id) {
+                node.meta.thumbnail_url = Some(thumb);
+            }
+        }
+
+        if record_history {
+            self.record_tree_history(
+                "fill",
+                "Background Color",
+                Some(layer_id.to_string()),
+                before_layers,
+                before_active,
+                vec![before_grid],
+                vec![after_grid],
+                Vec::new(),
+                Some(format!("bg-color:{layer_id}")),
+            );
+        }
+
+        Ok(normalized_hex)
     }
 
     /// Attaches a non-destructive 8-bit layer mask (zero tiles allocated for default reveal-all!).
@@ -2312,5 +2395,96 @@ impl Document {
         self.active_layer()
             .map(|l| l.meta.blend_mode)
             .unwrap_or(BlendMode::Normal)
+    }
+}
+
+#[cfg(test)]
+mod background_color_tests {
+    use super::*;
+
+    #[test]
+    fn set_background_color_works_on_locked_bg_and_supports_undo_redo() {
+        let dims = CanvasDimensions {
+            width: 64,
+            height: 64,
+            dpi: 300,
+        };
+        let mut doc = Document::new_blank_with_texture(
+            "doc-bg-test",
+            "BgTest",
+            dims,
+            CanvasColorMode::Color,
+            "#ffffff",
+            60.0,
+            None,
+            20,
+        );
+        let bg_id = "layer-bg-doc-bg-test";
+        let top_id = "layer-1-doc-bg-test";
+        assert!(doc.layer(bg_id).unwrap().meta.locked);
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#ffffff")
+        );
+
+        let normalized = doc.set_background_color(bg_id, "#1a2B3c", true).unwrap();
+        assert_eq!(normalized, "#1a2b3c");
+        assert_eq!(doc.active_layer_id.as_deref(), Some(top_id));
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#1a2b3c")
+        );
+        let px = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px[..4], &[0x1a, 0x2b, 0x3c, 255]);
+
+        // Undo restores white tiles & #ffffff metadata
+        let undo_change = doc.undo();
+        assert!(undo_change.layers_changed);
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#ffffff")
+        );
+        let px_undo = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_undo[..4], &[255, 255, 255, 255]);
+
+        // Redo restores #1a2b3c tiles & metadata
+        let redo_change = doc.redo();
+        assert!(redo_change.layers_changed);
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#1a2b3c")
+        );
+        let px_redo = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_redo[..4], &[0x1a, 0x2b, 0x3c, 255]);
+
+        // Transparent clears raster tiles cleanly
+        let transp = doc.set_background_color(bg_id, "transparent", true).unwrap();
+        assert_eq!(transp, "transparent");
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("transparent")
+        );
+        let px_transp = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_transp[..4], &[0, 0, 0, 0]);
     }
 }

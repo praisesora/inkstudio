@@ -391,6 +391,13 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     defaultShortcut: 'Ctrl+S',
   },
   {
+    id: 'file.saveIncremental',
+    label: 'Save Incremental',
+    description: 'Save a new numbered copy next to the current file',
+    category: 'Menu',
+    defaultShortcut: 'Ctrl+Alt+S',
+  },
+  {
     id: 'file.saveAs',
     label: 'Save As',
     description: 'Save document to a new file',

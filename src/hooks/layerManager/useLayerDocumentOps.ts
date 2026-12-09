@@ -13,11 +13,31 @@ import {
   mergeNativeDown,
   mergeNativeFolder,
   requestNativeThumbnails,
+  setNativeBackgroundColor,
   switchNativeDocument,
   syncNativeLayers,
 } from '../../utils/nativeEngineBridge';
-import { computeMergeFolderLayers } from './layerTreeOps';
+import { documentStoreActions } from '../../stores';
+import { computeMergeFolderLayers, isBackgroundLayerId } from './layerTreeOps';
 import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
+
+function normalizeBackgroundColorValue(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === 'transparent') return 'transparent';
+  const clean = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+  if (/^[0-9a-f]{3}$/.test(clean)) {
+    return `#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`;
+  }
+  if (/^[0-9a-f]{6}$/.test(clean)) {
+    return `#${clean}`;
+  }
+  if (/^[0-9a-f]{8}$/.test(clean)) {
+    return clean.slice(6, 8) === '00' ? 'transparent' : `#${clean.slice(0, 6)}`;
+  }
+  return null;
+}
 
 export function useLayerDocumentOps(
   ctx: LayerManagerContext,
@@ -46,6 +66,66 @@ export function useLayerDocumentOps(
       void requestNativeThumbnails(docId, [targetId]);
     });
   }, [activeLayerId, activeLayerIdRef, activeSessionIdRef]);
+
+  const setBackgroundColor = useCallback(
+    (layerId: string, hex: string) => {
+      const normalized = normalizeBackgroundColorValue(hex);
+      if (!normalized) return;
+      const currentLayers = layersRef.current;
+      const target = currentLayers.find((l) => l.id === layerId);
+      if (!target) return;
+      const isBg = isBackgroundLayerId(target.id);
+      if (!isBg && target.locked) return;
+
+      const docId = activeSessionIdRef.current;
+      const nextLayers = currentLayers.map((l) =>
+        l.id === layerId
+          ? {
+              ...l,
+              backgroundColor: normalized,
+              // Clear stale raster thumbnail immediately so the updated solid color swatch is visible
+              // even before the native 64x64 PNG returns (and in non-native/web environments).
+              thumbnailUrl: '',
+            }
+          : l
+      );
+      layersRef.current = nextLayers;
+      setLayers(nextLayers);
+      if (docId) {
+        documentStoreActions.markDocumentDirty(docId, true);
+        void setNativeBackgroundColor(docId, layerId, normalized, true)
+          .then((snap) => {
+            if (
+              !snap ||
+              !Array.isArray(snap.layers) ||
+              activeSessionIdRef.current !== docId ||
+              (layersSessionIdRef && layersSessionIdRef.current !== docId)
+            ) {
+              return;
+            }
+            const updatedMeta = snap.layers.find((l) => l && l.id === layerId);
+            if (!updatedMeta) return;
+            setLayers((prev) => {
+              const patched = prev.map((l) =>
+                l.id === layerId
+                  ? {
+                      ...l,
+                      backgroundColor: updatedMeta.backgroundColor ?? normalized,
+                      thumbnailUrl: updatedMeta.thumbnailUrl ?? l.thumbnailUrl,
+                    }
+                  : l
+              );
+              layersRef.current = patched;
+              return patched;
+            });
+          })
+          .catch(() => {
+            // Keep optimistic JS layer metadata on transient bridge error
+          });
+      }
+    },
+    [activeSessionIdRef, layersRef, layersSessionIdRef, setLayers]
+  );
 
   const mergeDown = useCallback(
     (targetLayerId?: string): { targetId: string; removedId: string } | null => {
@@ -213,12 +293,13 @@ export function useLayerDocumentOps(
 
       const bgId = `layer-bg-${docId}`;
       const topId = `layer-1-${docId}`;
+      const normalizedBg = normalizeBackgroundColorValue(backgroundColor) ?? '#ffffff';
       void createNativeDocument({
         docId,
         name: 'Untitled',
         dimensions: _dims,
         colorMode: _mode,
-        backgroundHex: typeof backgroundColor === 'string' && backgroundColor ? backgroundColor : '#ffffff',
+        backgroundHex: normalizedBg,
         defaultToneFrequency: defaultToneFrequencyRef.current,
         canvasTexture: canvasTexture ?? null,
       })
@@ -269,6 +350,7 @@ export function useLayerDocumentOps(
           blendMode: 'normal',
           locked: true,
           parentId: null,
+          backgroundColor: normalizedBg,
           thumbnailUrl: '',
         },
       ];
@@ -350,6 +432,7 @@ export function useLayerDocumentOps(
 
   return {
     clearActiveLayer,
+    setBackgroundColor,
     mergeDown,
     mergeFolder,
     switchDocumentSession,

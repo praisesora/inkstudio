@@ -1791,6 +1791,213 @@ async fn native_engine_save_ink(
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncrementalSaveTarget {
+    path: String,
+    file_name: String,
+    extension: String,
+}
+
+/// Parses a filename stem for an existing trailing numeric increment pattern such as
+/// `Hero_001`, `Hero-02`, `Hero_v03`, or `Hero v4`. Dots (e.g. `Chapter 1.2`) are NOT treated
+/// as version separators so semantic dots in titles are preserved cleanly.
+fn parse_incremental_stem_parts(stem: &str) -> (String, String, String, u64, usize) {
+    let bytes = stem.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+
+    if digit_start < bytes.len() {
+        let digits_str = &stem[digit_start..];
+        if let Ok(num) = digits_str.parse::<u64>() {
+            let mut prefix_end = digit_start;
+            let mut v_prefix = String::new();
+            if prefix_end > 0 && matches!(bytes[prefix_end - 1], b'v' | b'V') {
+                v_prefix.push(bytes[prefix_end - 1] as char);
+                prefix_end -= 1;
+            }
+            if prefix_end > 0 && matches!(bytes[prefix_end - 1], b'_' | b'-' | b' ') {
+                let sep = (bytes[prefix_end - 1] as char).to_string();
+                let base = &stem[..prefix_end - 1];
+                if !base.is_empty() {
+                    return (
+                        base.to_string(),
+                        sep,
+                        v_prefix,
+                        num,
+                        digits_str.len().max(1),
+                    );
+                }
+            }
+        }
+    }
+
+    (
+        stem.to_string(),
+        "_".to_string(),
+        String::new(),
+        0,
+        3,
+    )
+}
+
+fn format_incremental_candidate_name(
+    base: &str,
+    sep: &str,
+    v_prefix: &str,
+    next_num: u64,
+    width: usize,
+    ext: &str,
+) -> String {
+    format!("{base}{sep}{v_prefix}{next_num:0width$}{ext}")
+}
+
+fn resolve_next_incremental_sibling_path(
+    source_path: &Path,
+    preferred_extension: Option<&str>,
+) -> Result<(PathBuf, String, String), String> {
+    let parent = source_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Source file has no parent directory".to_string())?;
+    let canonical_parent = std::fs::canonicalize(parent)
+        .map_err(|_| "Target parent directory does not exist".to_string())?;
+
+    let source_ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_else(|| ".ink".to_string());
+
+    let raw_ext = preferred_extension
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let low = s.to_ascii_lowercase();
+            if low.starts_with('.') {
+                low
+            } else {
+                format!(".{low}")
+            }
+        })
+        .unwrap_or(source_ext);
+    let ext = if raw_ext == ".sora" {
+        ".ink".to_string()
+    } else {
+        raw_ext
+    };
+
+    let stem_raw = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled");
+
+    let (base, sep, v_prefix, start_num, width) = parse_incremental_stem_parts(stem_raw);
+
+    for offset in 1u64..=9999u64 {
+        let Some(next_num) = start_num.checked_add(offset) else {
+            break;
+        };
+        let file_name = format_incremental_candidate_name(&base, &sep, &v_prefix, next_num, width, &ext);
+        let candidate = canonical_parent.join(&file_name);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        let resolved = resolve_canonical_target_path(&candidate, DIRECT_SAVE_ALLOWED_EXTS)?;
+        if resolved.parent() != Some(canonical_parent.as_path()) {
+            return Err("Incremental save path escaped source directory".to_string());
+        }
+        return Ok((resolved, file_name, ext));
+    }
+
+    Err("Could not find an available incremental filename".to_string())
+}
+
+async fn authorize_and_resolve_incremental_target(
+    app: &tauri::AppHandle,
+    source_path: &str,
+    preferred_extension: Option<&str>,
+) -> Result<(PathBuf, String, String), String> {
+    if source_path.is_empty() || source_path.contains('\0') {
+        return Err("Invalid source file path".to_string());
+    }
+    let allowed_dirs = get_allowed_base_dirs(app);
+    let src = Path::new(source_path);
+
+    let is_authorized = if validate_write_path(source_path, &allowed_dirs).await.is_ok() {
+        true
+    } else if let Ok(meta) = std::fs::symlink_metadata(src) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            false
+        } else {
+            std::fs::canonicalize(src)
+                .map(|canon| is_path_authorized(&canon, &allowed_dirs))
+                .unwrap_or(false)
+        }
+    } else {
+        false
+    };
+
+    if !is_authorized {
+        return Err(
+            "Access denied: source file is outside authorized InkStudio paths".to_string(),
+        );
+    }
+
+    let (target, file_name, ext) = resolve_next_incremental_sibling_path(src, preferred_extension)?;
+    register_allowed_write_path(&target);
+    Ok((target, file_name, ext))
+}
+
+#[tauri::command]
+async fn native_prepare_incremental_save_path(
+    app: tauri::AppHandle,
+    source_path: String,
+    preferred_extension: Option<String>,
+) -> Result<IncrementalSaveTarget, String> {
+    let (target, file_name, extension) = authorize_and_resolve_incremental_target(
+        &app,
+        &source_path,
+        preferred_extension.as_deref(),
+    )
+    .await?;
+    Ok(IncrementalSaveTarget {
+        path: file_open::normalize_display_path(&target),
+        file_name,
+        extension,
+    })
+}
+
+#[tauri::command]
+async fn native_engine_save_ink_incremental(
+    app: tauri::AppHandle,
+    doc_id: String,
+    source_path: String,
+) -> Result<native_docs::SaveNativeInkResult, String> {
+    let (target, _file_name, _ext) =
+        authorize_and_resolve_incremental_target(&app, &source_path, Some(".ink")).await?;
+    let doc_id_clone = doc_id.clone();
+    let target_for_write = target.clone();
+    let streamed = tokio::task::spawn_blocking(move || {
+        native_docs::save_document_ink_streaming(&doc_id_clone, &target_for_write)
+    })
+    .await
+    .map_err(|e| format!("Streaming incremental .ink save worker failed: {e}"))??;
+
+    register_allowed_path(&target);
+    Ok(native_docs::SaveNativeInkResult {
+        path: Some(file_open::normalize_display_path(&target)),
+        bytes_written: streamed.bytes_written,
+        preview_data_url: streamed.preview_data_url,
+        tile_count: streamed.tile_count,
+        mask_count: streamed.mask_count,
+    })
+}
+
 #[tauri::command]
 async fn native_engine_save_ink_with_dialog(
     app: tauri::AppHandle,
@@ -2045,6 +2252,27 @@ async fn native_engine_clear_layer(
     })
     .await
     .map_err(|e| format!("Clear layer worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn native_engine_set_background_color(
+    app: tauri::AppHandle,
+    doc_id: String,
+    layer_id: String,
+    hex: String,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::set_background_color(&doc_id, &layer_id, &hex, rec)
+    })
+    .await
+    .map_err(|e| format!("Set background color worker failed: {e}"))??;
     if rec {
         emit_doc_history(&app, &doc_id_emit, &snap.history);
     }
@@ -3019,6 +3247,8 @@ pub fn run() {
             native_engine_open_file,
             native_engine_open_file_bytes,
             native_engine_save_ink,
+            native_engine_save_ink_incremental,
+            native_prepare_incremental_save_path,
             native_engine_save_ink_with_dialog,
             native_engine_switch_document,
             native_engine_close_document,
@@ -3032,6 +3262,7 @@ pub fn run() {
             native_engine_update_layer,
             native_engine_sync_layers,
             native_engine_clear_layer,
+            native_engine_set_background_color,
             native_engine_merge_down,
             native_engine_merge_folder,
             native_engine_merge_visible_to_new_layer,
@@ -3341,6 +3572,55 @@ mod tests {
         assert!(validate_read_path(ink_file.to_str().unwrap(), &allowed_dirs)
             .await
             .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_incremental_stem_parsing_and_collision_skipping() {
+        assert_eq!(
+            parse_incremental_stem_parts("Hero"),
+            ("Hero".to_string(), "_".to_string(), String::new(), 0, 3)
+        );
+        assert_eq!(
+            parse_incremental_stem_parts("Hero_001"),
+            ("Hero".to_string(), "_".to_string(), String::new(), 1, 3)
+        );
+        assert_eq!(
+            parse_incremental_stem_parts("Hero_v02"),
+            ("Hero".to_string(), "_".to_string(), "v".to_string(), 2, 2)
+        );
+        assert_eq!(
+            parse_incremental_stem_parts("Chapter 1.2"),
+            ("Chapter 1.2".to_string(), "_".to_string(), String::new(), 0, 3)
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "inkstudio_inc_save_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("Hero.ink");
+        std::fs::write(&src, b"INK2").unwrap();
+        std::fs::write(base.join("Hero_001.ink"), b"INK2").unwrap();
+        std::fs::write(base.join("Hero_002.ink"), b"INK2").unwrap();
+
+        let (resolved, file_name, ext) =
+            resolve_next_incremental_sibling_path(&src, Some(".ink")).unwrap();
+        assert_eq!(file_name, "Hero_003.ink");
+        assert_eq!(ext, ".ink");
+        assert_eq!(resolved.file_name().unwrap(), "Hero_003.ink");
+
+        // Legacy .sora promotes to .ink
+        let sora = base.join("Legacy_v04.sora");
+        std::fs::write(&sora, b"SORA").unwrap();
+        let (_resolved2, file_name2, ext2) =
+            resolve_next_incremental_sibling_path(&sora, None).unwrap();
+        assert_eq!(file_name2, "Legacy_v05.ink");
+        assert_eq!(ext2, ".ink");
 
         let _ = std::fs::remove_dir_all(&base);
     }

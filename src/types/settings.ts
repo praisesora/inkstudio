@@ -1,4 +1,5 @@
 import { CanvasColorMode } from './editor';
+import { COMMAND_CATALOG, CommandActionId } from './workspace';
 import {
   AppearanceConfig,
   DEFAULT_APPEARANCE_CONFIG,
@@ -229,6 +230,42 @@ export type CanvasFilteringQuality = 'auto' | 'smooth' | 'pixelated';
 export type ScratchDiskCompression = 'lz4' | 'none';
 export type Preview3DMaxResolution = 1024 | 1920 | 2560;
 export type PerformancePresetId = 'battery' | 'balanced' | 'maximum' | 'compatibility';
+export type StartupMode = 'home' | 'new-canvas' | 'workspace';
+
+export type QuickPaletteColorMode = 'recent' | 'custom';
+
+export interface QuickPaletteConfig {
+  showColors: boolean;
+  colorMode: QuickPaletteColorMode;
+  customColors: string[];
+  showSizeSlider: boolean;
+  showOpacitySlider: boolean;
+  actionIds: CommandActionId[];
+}
+
+export const DEFAULT_QUICK_PALETTE_CUSTOM_COLORS: readonly string[] = [
+  '#000000',
+  '#ffffff',
+  '#6b7280',
+  '#ef4444',
+  '#f97316',
+  '#eab308',
+  '#22c55e',
+  '#06b6d4',
+  '#3b82f6',
+  '#8b5cf6',
+  '#ec4899',
+  '#92400e',
+];
+
+export const DEFAULT_QUICK_PALETTE_CONFIG: QuickPaletteConfig = {
+  showColors: true,
+  colorMode: 'recent',
+  customColors: [...DEFAULT_QUICK_PALETTE_CUSTOM_COLORS],
+  showSizeSlider: true,
+  showOpacitySlider: false,
+  actionIds: ['undo', 'redo', 'flip-h'],
+};
 
 export interface AppSettings {
   // User Profile & Language
@@ -247,6 +284,7 @@ export interface AppSettings {
   showCursorCoordinates: boolean;
   showPressureInStatusBar: boolean;
   confirmBeforeCloseApp: boolean;
+  startupMode: StartupMode;
 
   // Canvas Defaults
   defaultWidth: number;
@@ -269,6 +307,7 @@ export interface AppSettings {
   modifierKeys: ModifierKeySettings;
   touchGestures: TouchGestureSettings;
   pressureCurve: PressureCurveSettings;
+  quickPalette: QuickPaletteConfig;
 
   // Performance, GPU, Memory & Scratch Disk
   autoOptimizePerformance: boolean;
@@ -316,6 +355,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   showCursorCoordinates: true,
   showPressureInStatusBar: true,
   confirmBeforeCloseApp: true,
+  startupMode: 'home',
 
   defaultWidth: 1920,
   defaultHeight: 1080,
@@ -337,6 +377,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   pressureCurve: {
     ...DEFAULT_PRESSURE_CURVE_SETTINGS,
     points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
+  },
+  quickPalette: {
+    ...DEFAULT_QUICK_PALETTE_CONFIG,
+    customColors: [...DEFAULT_QUICK_PALETTE_CONFIG.customColors],
+    actionIds: [...DEFAULT_QUICK_PALETTE_CONFIG.actionIds],
   },
 
   autoOptimizePerformance: true,
@@ -383,6 +428,76 @@ const VALID_MODIFIER_ACTIONS = new Set<ModifierAction>([
 ]);
 
 const VALID_MOUSE_WHEEL_ACTIONS = new Set<MouseWheelAction>(['zoom', 'scroll', 'brush-size']);
+const VALID_QUICK_PALETTE_COMMAND_IDS = new Set<string>(COMMAND_CATALOG.map((c) => c.id));
+
+export function sanitizeStartupMode(raw: unknown): StartupMode {
+  if (raw === 'home' || raw === 'new-canvas' || raw === 'workspace') {
+    return raw;
+  }
+  return 'home';
+}
+
+export function sanitizeQuickPaletteConfig(raw: unknown): QuickPaletteConfig {
+  const defaults: QuickPaletteConfig = {
+    ...DEFAULT_QUICK_PALETTE_CONFIG,
+    customColors: [...DEFAULT_QUICK_PALETTE_CONFIG.customColors],
+    actionIds: [...DEFAULT_QUICK_PALETTE_CONFIG.actionIds],
+  };
+  if (!raw || typeof raw !== 'object') return defaults;
+  const obj = raw as Record<string, unknown>;
+  const showColors =
+    typeof obj.showColors === 'boolean' ? obj.showColors : defaults.showColors;
+  const colorMode: QuickPaletteColorMode =
+    obj.colorMode === 'custom' || obj.colorMode === 'recent' ? obj.colorMode : defaults.colorMode;
+
+  let customColors = defaults.customColors;
+  if (Array.isArray(obj.customColors)) {
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const entry of obj.customColors) {
+      if (typeof entry !== 'string') continue;
+      const norm = normalizeHex6(entry, '');
+      if (!norm) continue;
+      const lower = norm.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        cleaned.push(lower);
+      }
+      if (cleaned.length >= 18) break;
+    }
+    customColors = cleaned;
+  }
+
+  const showSizeSlider =
+    typeof obj.showSizeSlider === 'boolean' ? obj.showSizeSlider : defaults.showSizeSlider;
+  const showOpacitySlider =
+    typeof obj.showOpacitySlider === 'boolean'
+      ? obj.showOpacitySlider
+      : defaults.showOpacitySlider;
+
+  let actionIds = defaults.actionIds;
+  if (Array.isArray(obj.actionIds)) {
+    const seen = new Set<string>();
+    const cleaned: CommandActionId[] = [];
+    for (const id of obj.actionIds) {
+      if (typeof id === 'string' && VALID_QUICK_PALETTE_COMMAND_IDS.has(id) && !seen.has(id)) {
+        seen.add(id);
+        cleaned.push(id as CommandActionId);
+      }
+      if (cleaned.length >= 12) break;
+    }
+    actionIds = cleaned;
+  }
+
+  return {
+    showColors,
+    colorMode,
+    customColors,
+    showSizeSlider,
+    showOpacitySlider,
+    actionIds,
+  };
+}
 
 function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
   const result: ModifierKeySettings = { ...DEFAULT_MODIFIER_KEY_SETTINGS };
@@ -508,6 +623,7 @@ export function loadAppSettings(): AppSettings {
           ...DEFAULT_PRESSURE_CURVE_SETTINGS,
           points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
         },
+        quickPalette: sanitizeQuickPaletteConfig(undefined),
       };
     }
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -665,6 +781,7 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.confirmBeforeCloseApp === 'boolean'
           ? parsed.confirmBeforeCloseApp
           : DEFAULT_APP_SETTINGS.confirmBeforeCloseApp;
+      const validStartupMode: StartupMode = sanitizeStartupMode(parsed.startupMode);
       const validSkippedUpdateVersion: string =
         typeof parsed.skippedUpdateVersion === 'string'
           ? parsed.skippedUpdateVersion.trim()
@@ -751,11 +868,13 @@ export function loadAppSettings(): AppSettings {
         preview3DAntialias: validPreview3DAntialias,
         autoCheckUpdates: validAutoCheckUpdates,
         confirmBeforeCloseApp: validConfirmBeforeCloseApp,
+        startupMode: validStartupMode,
         skippedUpdateVersion: validSkippedUpdateVersion,
         shortcuts: sanitizeShortcuts(parsed.shortcuts),
         modifierKeys: sanitizeModifierKeys(parsed.modifierKeys),
         touchGestures: sanitizeTouchGestureSettings(parsed.touchGestures, legacyPalm),
         pressureCurve: sanitizePressureCurve(parsed.pressureCurve),
+        quickPalette: sanitizeQuickPaletteConfig(parsed.quickPalette),
       };
       }
     } else if (storedNickname) {
@@ -771,6 +890,7 @@ export function loadAppSettings(): AppSettings {
           ...DEFAULT_PRESSURE_CURVE_SETTINGS,
           points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
         },
+        quickPalette: sanitizeQuickPaletteConfig(undefined),
       };
     }
   } catch (err) {
@@ -786,6 +906,7 @@ export function loadAppSettings(): AppSettings {
       ...DEFAULT_PRESSURE_CURVE_SETTINGS,
       points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
     },
+    quickPalette: sanitizeQuickPaletteConfig(undefined),
   };
 }
 
@@ -869,9 +990,16 @@ export function reconcileAppearanceSettings(
 
 export function saveAppSettings(settings: AppSettings): void {
   const sanitizedTouch = sanitizeTouchGestureSettings(settings.touchGestures);
+  const sanitizedQuickPalette = sanitizeQuickPaletteConfig(settings.quickPalette);
+  const sanitizedStartupMode = sanitizeStartupMode(settings.startupMode);
   safeLocalStorageSetItem(
     SETTINGS_KEY,
-    JSON.stringify({ ...settings, touchGestures: sanitizedTouch }),
+    JSON.stringify({
+      ...settings,
+      startupMode: sanitizedStartupMode,
+      touchGestures: sanitizedTouch,
+      quickPalette: sanitizedQuickPalette,
+    }),
     'app settings'
   );
   safeLocalStorageSetItem(

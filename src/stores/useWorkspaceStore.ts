@@ -107,6 +107,7 @@ export interface WorkspaceStoreState {
   navigatorSplitRatio: number;
   migratedPanels?: DockPanelId[];
   migratedQuickBrushDefaults?: boolean;
+  migratedCommandBarSaveIncremental?: boolean;
 }
 
 const createInitialWorkspaceState = (): WorkspaceStoreState => {
@@ -135,6 +136,7 @@ const createInitialWorkspaceState = (): WorkspaceStoreState => {
     navigatorSplitRatio: loaded.navigatorSplitRatio ?? DEFAULT_NAVIGATOR_SPLIT_RATIO,
     migratedPanels: loaded.migratedPanels,
     migratedQuickBrushDefaults: loaded.migratedQuickBrushDefaults ?? true,
+    migratedCommandBarSaveIncremental: loaded.migratedCommandBarSaveIncremental ?? true,
   };
 };
 
@@ -165,6 +167,7 @@ function persistCurrentWorkspace(): void {
     navigatorSplitRatio: s.navigatorSplitRatio,
     migratedPanels: s.migratedPanels,
     migratedQuickBrushDefaults: s.migratedQuickBrushDefaults ?? true,
+    migratedCommandBarSaveIncremental: s.migratedCommandBarSaveIncremental ?? true,
   };
   saveWorkspaceState(payload);
 }

@@ -1406,6 +1406,8 @@ export interface LayerItem {
   isReference?: boolean; // Clip Studio Paint Reference Layer toggle
   /** Organizational color tag label displayed in the Layers panel (distinct from layerColor tint effect). */
   colorLabel?: LayerColorLabel;
+  /** Solid background fill color (normalized #rrggbb or 'transparent') for the Background layer. */
+  backgroundColor?: string;
   // Screentone (CSP Tone Effect)
   isToneLayer?: boolean; // True for dedicated screentone fill layers with flat editable density; false/undefined for regular layers whose tone adapts to image tones
   toneEnabled?: boolean;

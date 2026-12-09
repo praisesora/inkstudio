@@ -13,6 +13,7 @@ import {
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
 import {
+  buildNextIncrementalStem,
   getParentDirectory,
   promptExportPngImage,
   promptSaveAs,
@@ -92,9 +93,11 @@ import {
   nativeRecoveryRestore,
   openNativeDocumentBytes,
   openNativeDocumentFromPath,
+  prepareNativeIncrementalSavePath,
   purgeNativeMemory,
   resizeNativeCanvas,
   saveNativeInkDocument,
+  saveNativeInkDocumentIncremental,
   saveNativeInkDocumentWithDialog,
   setNativeCanvasTexture,
   setNativeMemoryBudget,
@@ -102,6 +105,7 @@ import {
   subscribeNativeEngineReady,
   subscribeNativeStrokeCommitted,
   switchNativeDocument,
+  syncNativeDocumentMeta,
   vramBudgetMbFromPreset,
 } from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
@@ -2047,6 +2051,149 @@ export function useDocumentLifecycle({
     }
   }, [activeDocumentId, buildSaveData, savedFileInfo, showToast]);
 
+  const handleSaveIncremental = useCallback(async () => {
+    const storeState = useDocumentStore.getState();
+    const currentId = storeState.activeDocumentId || activeDocumentId;
+    if (!currentId || savingDocIdsRef.current.has(currentId)) return;
+    savingDocIdsRef.current.add(currentId);
+
+    const onProgress = (p: SaveProgress) => {
+      uiStoreActions.setLoading(true, `${p.message} (${p.percent}%)`);
+    };
+    const docData = buildSaveData(onProgress);
+
+    try {
+      const activeDoc = storeState.documents.find((d) => d.id === currentId);
+      const docSavedInfo = storeState.savedFileInfo ?? activeDoc?.savedFileInfo ?? null;
+      const preferredExt =
+        docSavedInfo?.extension && docSavedInfo.extension.toLowerCase() !== '.sora'
+          ? docSavedInfo.extension
+          : '.ink';
+      const sourcePath = isRealNativeDiskPath(docSavedInfo?.path)
+        ? docSavedInfo!.path!
+        : isRealNativeDiskPath(activeDoc?.sourcePath)
+          ? activeDoc!.sourcePath!
+          : null;
+      const initialDir = getParentDirectory(sourcePath);
+
+      const applyIncrementalMetadata = (info: {
+        name: string;
+        handle?: FileSystemFileHandleLike;
+        path?: string;
+        extension: string;
+        size?: number;
+        previewDataUrl?: string;
+      }) => {
+        if (useDocumentStore.getState().activeDocumentId === currentId) {
+          documentStoreActions.setSavedFileInfo(info);
+          documentStoreActions.setDocumentName(info.name);
+        }
+        documentStoreActions.setDocuments((prev) =>
+          prev.map((d) =>
+            d.id === currentId
+              ? {
+                  ...d,
+                  name: info.name,
+                  dimensions: docData.dimensions,
+                  colorMode: docData.colorMode,
+                  savedFileInfo: info,
+                  ...(info.path ? { sourcePath: info.path } : {}),
+                  isDirty: false,
+                  workTimeMs: docData.workTimeMs,
+                }
+              : d
+          )
+        );
+        void recoveryService.markCleanSaved(currentId).catch(console.warn);
+        globalTimelapseManager.linkDocumentSave(currentId, {
+          documentName: info.name,
+          sourcePath: info.path || `InkStudio\\${info.name}`,
+        });
+        saveRecentDocument({
+          id: currentId,
+          title: info.name,
+          path: info.path || `InkStudio\\${info.name}`,
+          size: info.size || 1572864,
+          coverUrl: info.previewDataUrl || docData.layers[0]?.thumbnailUrl,
+          isStarred: false,
+          fileType: info.extension,
+          width: docData.dimensions.width,
+          height: docData.dimensions.height,
+          dpi: docData.dimensions.dpi,
+          isSaved: true,
+          handle: info.handle,
+        }).catch(console.warn);
+        showToast(t('Saved incremental copy: {name}', { name: info.name }));
+      };
+
+      // Fast Path A: Direct native Rust `.ink` incremental save in the same folder (zero dialog!)
+      if (isNativeCanvasActive() && preferredExt.toLowerCase() === '.ink' && sourcePath) {
+        uiStoreActions.setLoading(true, t('Saving incremental copy...'));
+        await syncNativeDocumentMeta(currentId, {
+          name: docData.name,
+          perspectiveRuler: docData.perspectiveRuler ?? null,
+          straightRuler: docData.straightRuler ?? null,
+          animationTimeline: docData.animationTimeline ?? null,
+          timelapse: docData.timelapse ?? null,
+          workTimeMs: docData.workTimeMs,
+        }).catch(() => {});
+        const nativeSave = await saveNativeInkDocumentIncremental(currentId, sourcePath);
+        if (!nativeSave.path) return;
+        const fileName =
+          nativeSave.path.split(/[\\/]/).pop() || `${buildNextIncrementalStem(docData.name)}.ink`;
+        applyIncrementalMetadata({
+          name: fileName,
+          path: nativeSave.path,
+          extension: '.ink',
+          size: nativeSave.bytesWritten,
+          previewDataUrl: nativeSave.previewDataUrl ?? undefined,
+        });
+        return;
+      }
+
+      // Fast Path B: Direct Tauri sibling incremental save for non-.ink formats (.psd, .png, etc.)
+      if (isTauriEnvironment() && sourcePath) {
+        uiStoreActions.setLoading(true, t('Saving incremental copy...'));
+        const prepared = await prepareNativeIncrementalSavePath(sourcePath, preferredExt);
+        const saveRes = await saveToExistingHandle(
+          { ...docData, name: sanitizeDocumentStem(prepared.fileName, docData.name) },
+          {
+            name: prepared.fileName,
+            path: prepared.path,
+            extension: prepared.extension,
+          }
+        );
+        applyIncrementalMetadata({
+          name: prepared.fileName,
+          path: prepared.path,
+          extension: prepared.extension,
+          size: saveRes.size,
+          previewDataUrl: saveRes.previewDataUrl,
+        });
+        return;
+      }
+
+      // Fallback Path C: Unsaved document or web runtime -> Save As pre-filled with incremented name
+      const nextStem = buildNextIncrementalStem(docSavedInfo?.name || docData.name, 'Untitled');
+      const info = await promptSaveAs({ ...docData, name: nextStem }, preferredExt, true, {
+        initialDir,
+      });
+      applyIncrementalMetadata(info);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== 'Save canceled') {
+        void uiStoreActions.alertDialog({
+          title: t('Save Failed'),
+          message: t('Failed to save incremental copy.'),
+          detail: msg,
+        });
+      }
+    } finally {
+      savingDocIdsRef.current.delete(currentId);
+      uiStoreActions.setLoading(false, '');
+    }
+  }, [activeDocumentId, buildSaveData, showToast]);
+
   const handleExportImage = useCallback(async () => {
     const cleanNameForSave = sanitizeDocumentStem(documentName, 'artwork');
     const onProgress = (p: SaveProgress) => {
@@ -2263,6 +2410,7 @@ export function useDocumentLifecycle({
     handleSave,
     handleSaveDocumentById,
     handleSaveAs,
+    handleSaveIncremental,
     handleExportImage,
     handleSelectWelcomeDocument,
   };
@@ -2282,6 +2430,7 @@ export interface DocumentLifecycleManagerProps {
   ) => { layers: LayerItem[]; activeLayerId: string };
   onSelectDocument: (id: string) => void;
   onOpenFilePaths?: (paths: readonly string[]) => Promise<void>;
+  onCreateNewCanvas?: (options: NewCanvasOptions) => void;
 }
 
 /**
@@ -2298,6 +2447,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
     resetToNewCanvas,
     onSelectDocument,
     onOpenFilePaths,
+    onCreateNewCanvas,
   }) => {
     const documents = useDocumentStore((s) => s.documents);
     const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
@@ -2497,14 +2647,45 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       };
     }, []);
 
-    // 3. Open OS-associated launch files (cold + single-instance warm events).
-    // No blank canvas is auto-created on launch: the app rests on the Home screen until the
-    // user creates or opens a document.
+    // 3. Open OS-associated launch files (cold + single-instance warm events), and honor
+    // the user's configured Startup Mode ('home' | 'new-canvas' | 'workspace').
     const onOpenFilePathsRef = useRef(onOpenFilePaths);
     onOpenFilePathsRef.current = onOpenFilePaths;
+    const onCreateNewCanvasRef = useRef(onCreateNewCanvas);
+    onCreateNewCanvasRef.current = onCreateNewCanvas;
+    const startupModeAppliedRef = useRef(false);
 
     useEffect(() => {
-      if (!isTauriEnvironment()) return;
+      const applyConfiguredStartupMode = () => {
+        if (startupModeAppliedRef.current) return;
+        startupModeAppliedRef.current = true;
+        if (useDocumentStore.getState().documents.length > 0) return;
+        const latestSettings = useUiStore.getState().appSettings;
+        const mode = latestSettings.startupMode ?? 'home';
+        if (mode === 'new-canvas' && onCreateNewCanvasRef.current) {
+          onCreateNewCanvasRef.current({
+            name: 'Untitled',
+            width: latestSettings.defaultWidth,
+            height: latestSettings.defaultHeight,
+            dpi: latestSettings.defaultDpi,
+            aspectRatioPreset: 'custom',
+            aspectRatioX: latestSettings.defaultWidth,
+            aspectRatioY: latestSettings.defaultHeight,
+            lockAspectRatio: Boolean(latestSettings.defaultLockRatio),
+            colorMode: latestSettings.defaultColorMode,
+            backgroundColor: latestSettings.defaultBgColor || '#ffffff',
+          });
+        } else if (mode === 'workspace') {
+          uiStoreActions.setAppView('workspace');
+        } else {
+          uiStoreActions.setAppView('home');
+        }
+      };
+
+      if (!isTauriEnvironment()) {
+        applyConfiguredStartupMode();
+        return;
+      }
 
       let disposed = false;
       let unlisten: (() => void) | undefined;
@@ -2531,7 +2712,10 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
         if (disposed) return;
 
         if (pendingPaths.length > 0 && onOpenFilePathsRef.current) {
+          startupModeAppliedRef.current = true;
           await onOpenFilePathsRef.current(pendingPaths);
+        } else {
+          applyConfiguredStartupMode();
         }
       })();
 

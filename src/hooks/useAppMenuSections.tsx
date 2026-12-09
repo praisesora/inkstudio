@@ -90,6 +90,7 @@ export interface UseAppMenuSectionsParams {
   handleTriggerOpenFile: () => void;
   handleTriggerImport3DFile: () => void;
   handleSave: () => void;
+  handleSaveIncremental?: () => void;
   handleSaveAs: () => void;
   handleExportImage: () => void;
   handleCutSelection: () => void;
@@ -183,6 +184,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     handleTriggerOpenFile,
     handleTriggerImport3DFile,
     handleSave,
+    handleSaveIncremental,
     handleSaveAs,
     handleExportImage,
     handleCutSelection,
@@ -388,6 +390,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             shortcut: sc('file.save'),
             disabled: !hasOpenDocument,
             onClick: handleSave,
+          },
+          {
+            id: 'file-save-incremental',
+            label: t('Save Incremental'),
+            shortcut: sc('file.saveIncremental'),
+            disabled: !hasOpenDocument,
+            onClick: () => handleSaveIncremental?.(),
           },
           {
             id: 'file-save-as',
@@ -2052,6 +2061,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       handlePasteSelectedLayer,
       handleRasterizeLayer,
       handleSave,
+      handleSaveIncremental,
       handleSaveAs,
       handleSelectAll,
       handleStartTransform,

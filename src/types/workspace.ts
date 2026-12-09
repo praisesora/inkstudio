@@ -193,6 +193,7 @@ export type CommandActionId =
   | 'undo'
   | 'redo'
   | 'save'
+  | 'save-incremental'
   | 'save-as'
   | 'new-layer'
   | 'duplicate-layer'
@@ -314,6 +315,7 @@ export interface PersistedWorkspaceState {
   navigatorSplitRatio?: number;
   migratedPanels?: DockPanelId[];
   migratedQuickBrushDefaults?: boolean;
+  migratedCommandBarSaveIncremental?: boolean;
 }
 
 export interface DockPanelMeta {
@@ -552,6 +554,12 @@ export interface CommandCatalogEntry {
 
 export const COMMAND_CATALOG: CommandCatalogEntry[] = [
   { id: 'save', label: 'Save', shortLabel: 'Save', shortcut: 'Ctrl+S' },
+  {
+    id: 'save-incremental',
+    label: 'Save Incremental',
+    shortLabel: 'Save +',
+    shortcut: 'Ctrl+Alt+S',
+  },
   { id: 'save-as', label: 'Save As', shortLabel: 'Save As', shortcut: 'Ctrl+Shift+S' },
   { id: 'undo', label: 'Undo', shortLabel: 'Undo', shortcut: 'Ctrl+Z' },
   { id: 'redo', label: 'Redo', shortLabel: 'Redo', shortcut: 'Ctrl+Y' },

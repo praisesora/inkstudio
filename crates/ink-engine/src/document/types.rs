@@ -377,6 +377,8 @@ pub struct LayerNodeMeta {
     pub is_reference: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_label: Option<LayerColorLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
 
     // Screentone (CSP Tone Effect)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,6 +497,7 @@ impl LayerNodeMeta {
             thumbnail_url: Some(String::new()),
             is_reference: None,
             color_label: None,
+            background_color: None,
             is_tone_layer: None,
             tone_enabled: None,
             tone_frequency: None,

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { TipOutline } from '../../utils/brushOutline';
-import { toolStoreActions, useNativeDiagnostics, useToolStore } from '../../stores';
+import { useNativeDiagnostics, useToolStore } from '../../stores';
 import { StraightRulerOverlay } from '../StraightRulerOverlay';
 import { PerspectiveRulerOverlay } from '../PerspectiveRulerOverlay';
 import { SymmetryRulerOverlay } from '../SymmetryRulerOverlay';
@@ -20,6 +20,7 @@ import {
 import { shortcutManager } from '../../utils/shortcutManager';
 import { CanvasDimensions } from '../../types/editor';
 import { CanvasAreaProps } from './types';
+import { QuickPalettePopover } from './QuickPalettePopover';
 import { useI18n } from '../../i18n';
 import type { NativeEngineDiagnostics } from '../../utils/nativeEngineBridge';
 
@@ -929,85 +930,19 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
 
       {/* Floating Quick Palette Popover (triggered by modifier mapped to 'quick-palette') */}
       {quickPalettePos && (
-        <div
-          data-native-occluder="true"
-          onPointerDown={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-          className="absolute z-50 bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-popover p-2.5 w-48 space-y-2 text-[11px] text-ui-primary select-none"
-          style={{ left: `${quickPalettePos.x}px`, top: `${quickPalettePos.y}px` }}
-        >
-          <div className="flex items-center justify-between text-[10px] text-ui-muted uppercase tracking-wider">
-            <span>{t('Quick Palette')}</span>
-            <button
-              type="button"
-              onClick={() => setQuickPalettePos(null)}
-              className="hover:text-ui-primary cursor-pointer px-1"
-            >
-              ×
-            </button>
-          </div>
-          <div className="grid grid-cols-6 gap-1">
-            {useToolStore.getState().recentColors.slice(0, 12).map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                onClick={() => {
-                  toolStoreActions.setPrimaryColor(hex);
-                  setQuickPalettePos(null);
-                }}
-                className="w-6 h-6 rounded-ui-xs border border-ui-default hover:border-ui-strong cursor-pointer"
-                style={{ backgroundColor: hex }}
-                title={hex}
-              />
-            ))}
-          </div>
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[10px] text-ui-muted">
-              <span>{t('Size')}</span>
-              <span className="font-ui-mono tabular-nums text-ui-primary">{brushSettings.size}px</span>
-            </div>
-            <input
-              type="range"
-              min="1"
-              max="300"
-              value={Math.round(brushSettings.size)}
-              onChange={(e) => onUpdateBrushSettings({ size: Number(e.target.value) })}
-              className="w-full"
-            />
-          </div>
-          <div className="grid grid-cols-3 gap-1 pt-0.5">
-            <button
-              type="button"
-              onClick={() => {
-                onUndo?.();
-                setQuickPalettePos(null);
-              }}
-              className="px-1.5 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary transition-colors cursor-pointer"
-            >
-              {t('Undo')}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onRedo?.();
-                setQuickPalettePos(null);
-              }}
-              className="px-1.5 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary transition-colors cursor-pointer"
-            >
-              {t('Redo')}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onFlipHorizontal?.();
-                setQuickPalettePos(null);
-              }}
-              className="px-1.5 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary transition-colors cursor-pointer"
-            >
-              {t('Flip H')}
-            </button>
-          </div>
-        </div>
+        <QuickPalettePopover
+          pos={quickPalettePos}
+          onClose={() => setQuickPalettePos(null)}
+          brushSettings={brushSettings}
+          onUpdateBrushSettings={onUpdateBrushSettings}
+          commandHandlers={canvasProps.commandHandlers}
+          onUndo={onUndo}
+          onRedo={onRedo}
+          onFlipHorizontal={onFlipHorizontal}
+          onResetZoom={canvasProps.onResetZoom}
+          onSwapColors={canvasProps.onSwapColors}
+          hasOpenDocument={canvasProps.hasOpenDocument}
+        />
       )}
 
       {/* Live Eyedropper Color Loupe Ring (isolated listener for ink:eyedropper-loupe) */}

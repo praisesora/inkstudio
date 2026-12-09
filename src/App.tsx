@@ -1678,6 +1678,14 @@ export function App() {
     [checkCollabLayerEdit, layerMgr.setLayerColorLabel]
   );
 
+  const handleGuardedSetBackgroundColor = useCallback(
+    (id: string, color: string) => {
+      if (!checkCollabLayerEdit(id)) return;
+      layerMgr.setBackgroundColor(id, color);
+    },
+    [checkCollabLayerEdit, layerMgr.setBackgroundColor]
+  );
+
   const handleGuardedSoloLayer = useCallback(
     (id: string) => {
       if (!checkCollabLayerEdit(id)) return;
@@ -2248,6 +2256,7 @@ export function App() {
     handleTriggerOpenFile: docLifecycle.handleTriggerOpenFile,
     handleTriggerImport3DFile: docLifecycle.handleTriggerImport3DFile,
     handleSave: docLifecycle.handleSave,
+    handleSaveIncremental: docLifecycle.handleSaveIncremental,
     handleSaveAs: docLifecycle.handleSaveAs,
     handleExportImage: docLifecycle.handleExportImage,
     handleCutSelection: selectionTools.handleCutSelection,
@@ -2573,6 +2582,7 @@ export function App() {
       handleCloseDocument={docLifecycle.handleCloseDocument}
       handleRenameDocument={docLifecycle.handleRenameDocument}
       handleSave={docLifecycle.handleSave}
+      handleSaveIncremental={docLifecycle.handleSaveIncremental}
       handleSaveAs={docLifecycle.handleSaveAs}
       handleClearActiveLayer={collab.handleClearActiveLayer}
       handleMergeDown={handleMergeDown}
@@ -2604,6 +2614,7 @@ export function App() {
       handleSoloLayer={handleGuardedSoloLayer}
       handleExitSoloLayer={layerMgr.exitSoloLayer}
       setLayerColorLabel={handleGuardedSetLayerColorLabel}
+      setBackgroundColor={handleGuardedSetBackgroundColor}
       handleSetOpacity={handleRecordedSetOpacity}
       setBlendMode={handleRecordedSetBlendMode}
       toggleLock={collab.handleToggleLock}
@@ -2651,6 +2662,7 @@ export function App() {
         resetToNewCanvas={layerMgr.resetToNewCanvas}
         onSelectDocument={docLifecycle.handleSelectDocument}
         onOpenFilePaths={docLifecycle.handleOpenFilePaths}
+        onCreateNewCanvas={docLifecycle.handleCreateNewCanvas}
       />
 
       <GlobalShortcutListener
@@ -2673,6 +2685,7 @@ export function App() {
         handleAddLayer={handleRecordedAddLayer}
         handleTriggerOpenFile={docLifecycle.handleTriggerOpenFile}
         handleSave={docLifecycle.handleSave}
+        handleSaveIncremental={docLifecycle.handleSaveIncremental}
         handleSaveAs={docLifecycle.handleSaveAs}
         duplicateLayer={handleRecordedDuplicateLayer}
         handleMergeDown={handleMergeDown}

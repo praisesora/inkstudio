@@ -302,6 +302,7 @@ export interface NativeLayerNodeMeta {
   parentId: string | null;
   isReference?: boolean;
   colorLabel?: LayerColorLabel;
+  backgroundColor?: string;
   thumbnailUrl?: string;
   isToneLayer?: boolean;
   toneEnabled?: boolean;
@@ -2441,6 +2442,32 @@ export async function saveNativeInkDocument(
   });
 }
 
+export interface NativeIncrementalSaveTarget {
+  path: string;
+  fileName: string;
+  extension: string;
+}
+
+export async function prepareNativeIncrementalSavePath(
+  sourcePath: string,
+  preferredExtension?: string | null
+): Promise<NativeIncrementalSaveTarget> {
+  return invokeNative<NativeIncrementalSaveTarget>('native_prepare_incremental_save_path', {
+    sourcePath,
+    preferredExtension: preferredExtension ?? null,
+  });
+}
+
+export async function saveNativeInkDocumentIncremental(
+  docId: string,
+  sourcePath: string
+): Promise<NativeSaveInkResult> {
+  return invokeNative<NativeSaveInkResult>('native_engine_save_ink_incremental', {
+    docId,
+    sourcePath,
+  });
+}
+
 export async function saveNativeInkDocumentWithDialog(
   docId: string,
   suggestedName: string,
@@ -2672,6 +2699,21 @@ export async function clearNativeLayer(
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_clear_layer', {
     docId,
     layerId,
+    recordHistory,
+  });
+}
+
+export async function setNativeBackgroundColor(
+  docId: string,
+  layerId: string,
+  hex: string,
+  recordHistory: boolean = true
+): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_set_background_color', {
+    docId,
+    layerId,
+    hex,
     recordHistory,
   });
 }

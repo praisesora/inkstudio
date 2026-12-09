@@ -505,6 +505,7 @@ export const DEFAULT_QUICK_ACCESS_ITEMS: QuickAccessItem[] = [
 
 export const DEFAULT_COMMAND_BAR_IDS: CommandActionId[] = [
   'save',
+  'save-incremental',
   'undo',
   'redo',
   'flip-h',
@@ -2844,6 +2845,7 @@ export function createDefaultPersistedWorkspace(): PersistedWorkspaceState {
     navigatorSplitRatio: DEFAULT_NAVIGATOR_SPLIT_RATIO,
     migratedPanels: [...AUTO_MIGRATED_PANELS],
     migratedQuickBrushDefaults: true,
+    migratedCommandBarSaveIncremental: true,
   };
 }
 
@@ -2921,7 +2923,19 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
         keepVisibleWhenPalettesHidden: focusHud.keepQuickBrushPanel,
       };
     }
-    const commandBarIds = sanitizeCommandBarIds(parsed.commandBarIds);
+    let commandBarIds = sanitizeCommandBarIds(parsed.commandBarIds);
+    const alreadyMigratedSaveIncremental = parsed.migratedCommandBarSaveIncremental === true;
+    if (!alreadyMigratedSaveIncremental) {
+      const saveIdx = commandBarIds.indexOf('save');
+      if (saveIdx >= 0 && !commandBarIds.includes('save-incremental')) {
+        commandBarIds = [
+          ...commandBarIds.slice(0, saveIdx + 1),
+          'save-incremental',
+          ...commandBarIds.slice(saveIdx + 1),
+        ];
+      }
+      shouldPersistMigration = true;
+    }
     const navigatorPreviewMode: NavigatorPreviewMode =
       parsed.navigatorPreviewMode === 'bw' || parsed.navigatorPreviewMode === 'split'
         ? parsed.navigatorPreviewMode
@@ -2954,6 +2968,7 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       navigatorSplitRatio,
       migratedPanels: Array.from(existingMigrated),
       migratedQuickBrushDefaults: true,
+      migratedCommandBarSaveIncremental: true,
     };
 
     if (shouldPersistMigration) {

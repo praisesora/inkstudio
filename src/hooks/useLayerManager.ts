@@ -145,7 +145,7 @@ export function useLayerManager({
       const structSig = layers
         .map(
           (l) =>
-            `${l.id}:${l.name}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.locked ? 1 : 0}:${l.clipped ? 1 : 0}:${l.alphaLocked ? 1 : 0}:${l.colorLabel || ''}:${l.parentId || ''}:${l.expressionColor || ''}:${l.toneEnabled ? 1 : 0}:${l.hasMask || l.maskCanvas ? 1 : 0}:${l.maskEnabled === false ? 0 : 1}:${l.maskLinked === false ? 0 : 1}`
+            `${l.id}:${l.name}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.locked ? 1 : 0}:${l.clipped ? 1 : 0}:${l.alphaLocked ? 1 : 0}:${l.colorLabel || ''}:${l.backgroundColor || ''}:${l.parentId || ''}:${l.expressionColor || ''}:${l.toneEnabled ? 1 : 0}:${l.hasMask || l.maskCanvas ? 1 : 0}:${l.maskEnabled === false ? 0 : 1}:${l.maskLinked === false ? 0 : 1}`
         )
         .join(';');
 
@@ -430,6 +430,7 @@ export function useLayerManager({
     getEffectiveOpacity: crud.getEffectiveOpacity,
     isLayerEffectivelyVisible: crud.isLayerEffectivelyVisible,
     clearActiveLayer: documentOps.clearActiveLayer,
+    setBackgroundColor: documentOps.setBackgroundColor,
     mergeDown: documentOps.mergeDown,
     mergeFolder: documentOps.mergeFolder,
     resetToNewCanvas: documentOps.resetToNewCanvas,
