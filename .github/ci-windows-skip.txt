@@ -1,0 +1,48 @@
+# Tests skipped on the GitHub windows-latest runner only (read by .github/workflows/ci.yml).
+#
+# The runner has no GPU, so wgpu's only DX12 adapter there is WARP (Microsoft Basic Render
+# Driver). The app never draws on WARP: window targets without a hardware DX12 GPU use the CPU
+# renderer instead. These tests pass on hardware DX12 GPUs (run them locally) and on Linux CI
+# (lavapipe). Same results on main before the Linux port (checked one test per process on WARP).
+#
+# One full test name per line; blank lines and lines starting with # are ignored.
+
+# Needs a hardware DX12 adapter: without one the engine correctly picks the CPU renderer,
+# but this test expects backend "DX12".
+dcomp_host::imp::tests::test_direct_composition_wgpu_dx12_swapchain_configure_and_present
+
+# The test process crashes on WARP (STATUS_ACCESS_VIOLATION, 0xC0000005) in GPU brush rendering.
+brush_parity_dx12_tests::test_all_10_brush_pipelines_tile_boundary_visual_parity_and_cow_undo_redo
+brush_parity_dx12_tests::test_wave1_dx12_mipmaps_opacity_ceiling_darken_compare_sdf_aa_and_bayer_commit
+brush_parity_dx12_tests::test_wave1_dx12_oklab_wet_edge_yellow_large_radius_and_cmix_reraster_use_blur
+brush_quality_perf_tests::test_paged_stroke_pool_spans_pages_without_losing_tiles
+phase4_tests::test_p4_gpu_binary_manga_inking_and_dualtone_compare_tips
+phase4_tests::test_p4_gpu_watercolor_wet_edge_seamless_across_tile_boundary
+phase4_tests::test_phase4_benchmark_4k_300px_textured_dual_brush
+phase5_tests::natural_paint_presets::test_chalk_blender_preserves_tooth_and_gaussian_blur_blends_cleanly_dx12
+phase5_tests::natural_paint_presets::test_matte_satin_impasto_avoids_plastic_glare_and_portrait_linen_tooth_shows_dx12
+phase5_tests::natural_paint_presets::test_np_every_builtin_preset_paints_solid_textured_strokes
+phase5_tests::natural_paint_presets::test_np_loaded_brush_keeps_color_then_marbles_wet_underpaint
+phase5_tests::natural_paint_presets::test_pigment_scrub_over_same_color_is_stable_dx12
+phase5_tests::natural_paint_presets::test_pure_blender_preview_renders_visible_smear_dx12
+phase5_tests::test_benchmark_4k_250px_impasto_and_wet_filbert
+phase5_tests::test_live_direct_replace_projection_binarizes_monochrome_when_zoomed_out
+phase5_tests::test_live_direct_replace_projection_reads_single_page_slots_past_255
+phase5_tests::test_p5_color_mixing_stamp_subrect_perf_and_csp_parity
+phase5_tests::test_p5_gpu_dry_brush_valley_skipping_and_watercolor_granulation
+phase5_tests::test_p5_gpu_impasto_r16f_cow_undo_ink_roundtrip_and_live_relief_lighting
+phase5_tests::test_p5_gpu_spatial_bristle_mixing_depletion_autoclean_and_profiles
+phase5_tests::test_p5_gpu_zero_readback_pickup_ground_mix_and_all_4_modes
+phase5_tests::test_p5_native_mask_mode_stroke_and_gpu_brush_preview
+phase5_tests::test_p5_natural_paint_per_tile_capsule_binning_and_wet_edge
+phase5_tests::test_p5_underbed_bands_do_not_corrupt_bristles_0_to_4
+regression_dx12_tests::test_dx12_multi_tile_darken_brush_distinct_tiles
+
+# Fail on WARP: the GPU brush stroke does not commit in time (one of them only sometimes:
+# test_wave2b_native_symmetry_rulers_and_pull_string_tether_dx12 failed 2 of 5 runs).
+brush_parity_dx12_tests::test_navigation_interrupts_active_stroke_cleanly_without_spurious_resume
+regression_dx12_tests::test_dx12_4k_100frame_batched_live_stroke_benchmark
+regression_dx12_tests::test_dx12_mouse_120hz_stream_and_active_mouse_up_never_dropped
+regression_dx12_tests::test_dx12_reset_active_interactions_unblocks_next_pen_stroke_after_deactivation
+wave2b_tests::test_wave2b_bare_alt_suppresses_stylus_and_remapped_modifiers_work
+wave2b_tests::test_wave2b_native_symmetry_rulers_and_pull_string_tether_dx12

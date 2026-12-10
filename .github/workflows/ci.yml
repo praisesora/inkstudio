@@ -75,7 +75,18 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --workspace --no-fail-fast 2>&1 | tee cargo-test.log
+          # windows-latest has no GPU (only WARP): skip the tests that need a hardware DX12
+          # adapter. The list and the reasons are in .github/ci-windows-skip.txt.
+          skip_args=()
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            while IFS= read -r name || [ -n "$name" ]; do
+              name="${name%$'\r'}"
+              case "$name" in ''|'#'*) continue ;; esac
+              skip_args+=(--skip "$name")
+            done < .github/ci-windows-skip.txt
+            echo "Skipping $(( ${#skip_args[@]} / 2 )) tests that need a hardware DX12 GPU"
+          fi
+          cargo test --workspace --no-fail-fast -- "${skip_args[@]}" 2>&1 | tee cargo-test.log
 
       # Job logs need repository admin rights; annotations are visible to anyone, so failing
       # tests, panics and build errors are repeated there.
