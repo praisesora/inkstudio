@@ -28,6 +28,37 @@ export function getActiveNativeWebviewZoom(): number {
 }
 
 /**
+ * `true` inside the Tauri desktop app on Linux, where the page runs in WebKitGTK. There the
+ * native `setZoom` (WebKit page zoom) shrinks CSS pixels but leaves `window.devicePixelRatio`
+ * as it was; Chromium / WebView2 fold the zoom into `devicePixelRatio`. Always `false` on
+ * Windows and macOS.
+ */
+export function isWebKitGtkRuntime(): boolean {
+  if (!isTauriEnvironment() || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const platform = navigator.platform || '';
+  return (
+    (ua.includes('Linux') || platform.includes('Linux')) &&
+    ua.includes('AppleWebKit') &&
+    !ua.includes('Chrome') &&
+    !ua.includes('Edg')
+  );
+}
+
+/**
+ * Physical pixels per CSS pixel, for converting DOM coordinates into the native engine's
+ * physical space (viewport, occluders, pen / touch samples).
+ * - Windows / Chromium: `window.devicePixelRatio || 1`, which already includes the UI zoom.
+ * - Linux / WebKitGTK: the same times the active native WebView zoom.
+ */
+export function getEffectivePhysicalDpr(): number {
+  const raw = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  if (!isWebKitGtkRuntime()) return raw;
+  const zoom = activeNativeWebviewZoom;
+  return Number.isFinite(zoom) && zoom > 0 ? raw * zoom : raw;
+}
+
+/**
  * Returns the active root CSS `zoom` factor in web mode (1.0 when at 100% or when Tauri native
  * WebView zoom is active). Used to keep the WebGL2/2D viewport compositor and pointer-to-canvas
  * transforms aligned with CSS-zoomed artboard overlays (including the 3D viewport stage).

@@ -5,7 +5,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 #[serde(rename_all = "camelCase")]
 pub struct TabletStatus {
     pub active: bool,
-    pub backend: String, // "wintab" | "windows-ink" | "none"
+    pub backend: String, // "wintab" | "windows-ink" | "wayland-tablet" | "xinput2" | "none"
     pub wintab_available: bool,
     pub windows_ink_available: bool,
     pub device_name: Option<String>,
@@ -6014,7 +6014,523 @@ mod win_impl {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: GDK3 stylus packets from `linux_input` (Wayland `zwp_tablet_v2` or X11 XInput2) go
+/// to the engine's first tablet ring with `backend = 1`; the WebKitGTK DOM fallback goes to the
+/// second ring with `backend = 2` (pen) and `backend = 4` (touch), as on Windows.
+///
+/// The native ring is written from the GTK main thread only, the DOM ring from IPC threads:
+/// each sits behind its own mutex, so neither path waits for the other.
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+    use std::sync::LazyLock;
+
+    struct NativeShared {
+        tx: Option<ink_engine::TabletRingProducer>,
+        hit_test: Option<ink_engine::SharedHitTest>,
+        stroke_owned: bool,
+        was_hovering_canvas: bool,
+        last_contact_phys: Option<(f32, f32)>,
+    }
+
+    struct WebviewShared {
+        tx: Option<ink_engine::TabletRingProducer>,
+        hit_test: Option<ink_engine::SharedHitTest>,
+        native_stroke_owned: bool,
+        was_hovering_canvas: bool,
+        cadence: PacketCadenceEstimator,
+        last_ts_ms: f64,
+        last_dom_ts_ms: f64,
+        last_contact_phys: Option<(f32, f32)>,
+        stroke_active: bool,
+        stroke_last_ms: f64,
+        touch_stroke_owned: bool,
+        touch_cadence: PacketCadenceEstimator,
+        touch_last_ts_ms: f64,
+        touch_last_dom_ts_ms: f64,
+        touch_last_contact_phys: Option<(f32, f32)>,
+    }
+
+    impl WebviewShared {
+        const fn empty() -> Self {
+            Self {
+                tx: None,
+                hit_test: None,
+                native_stroke_owned: false,
+                was_hovering_canvas: false,
+                cadence: PacketCadenceEstimator { samples: [4.0; 16], len: 0, cursor: 0 },
+                last_ts_ms: 0.0,
+                last_dom_ts_ms: 0.0,
+                last_contact_phys: None,
+                stroke_active: false,
+                stroke_last_ms: 0.0,
+                touch_stroke_owned: false,
+                touch_cadence: PacketCadenceEstimator { samples: [4.0; 16], len: 0, cursor: 0 },
+                touch_last_ts_ms: 0.0,
+                touch_last_dom_ts_ms: 0.0,
+                touch_last_contact_phys: None,
+            }
+        }
+    }
+
+    static NATIVE: parking_lot::Mutex<NativeShared> = parking_lot::const_mutex(NativeShared {
+        tx: None,
+        hit_test: None,
+        stroke_owned: false,
+        was_hovering_canvas: false,
+        last_contact_phys: None,
+    });
+    static WEBVIEW: parking_lot::Mutex<WebviewShared> = parking_lot::const_mutex(WebviewShared::empty());
+    static ENGINE_ATTACHED: AtomicBool = AtomicBool::new(false);
+    /// `false` after `start_tablet_input(mode = "off")`: GDK stylus packets are left to WebKit.
+    static NATIVE_ENABLED: AtomicBool = AtomicBool::new(true);
+    static NATIVE_STROKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static WEBVIEW_STROKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LAST_NATIVE_PACKET_MS_BITS: AtomicU64 = AtomicU64::new(0);
+    static LAST_NATIVE_CONTACT_MS_BITS: AtomicU64 = AtomicU64::new(0);
+    /// Keyboard modifiers as `NativeInputSample::buttons` high bits, kept by `linux_input`.
+    static MODIFIER_BITS: AtomicU16 = AtomicU16::new(0);
+    /// `"wayland-tablet"` or `"xinput2"`, set when `linux_input` attaches.
+    static SESSION_BACKEND: parking_lot::Mutex<&'static str> = parking_lot::const_mutex("none");
+    static DEVICE_NAME: LazyLock<parking_lot::Mutex<Option<String>>> =
+        LazyLock::new(|| parking_lot::Mutex::new(None));
+
+    fn load_ms(bits: &AtomicU64) -> f64 {
+        f64::from_bits(bits.load(Ordering::Relaxed))
+    }
+
+    fn sync_webview_contact(eng: &WebviewShared) {
+        WEBVIEW_STROKE_ACTIVE.store(eng.stroke_active, Ordering::Release);
+    }
+
+    pub fn attach_engine_rings(
+        native_tx: ink_engine::TabletRingProducer,
+        webview_tx: ink_engine::TabletRingProducer,
+        hit_test: ink_engine::SharedHitTest,
+    ) {
+        {
+            let mut n = NATIVE.lock();
+            n.tx = Some(native_tx);
+            n.hit_test = Some(hit_test.clone());
+            n.stroke_owned = false;
+            n.was_hovering_canvas = false;
+            n.last_contact_phys = None;
+        }
+        {
+            let mut w = WEBVIEW.lock();
+            *w = WebviewShared::empty();
+            w.tx = Some(webview_tx);
+            w.hit_test = Some(hit_test);
+            sync_webview_contact(&w);
+        }
+        NATIVE_STROKE_ACTIVE.store(false, Ordering::Release);
+        LAST_NATIVE_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+        LAST_NATIVE_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+        ENGINE_ATTACHED.store(true, Ordering::Release);
+    }
+
+    pub fn detach_engine_rings() {
+        ENGINE_ATTACHED.store(false, Ordering::SeqCst);
+        {
+            let mut n = NATIVE.lock();
+            n.tx = None;
+            n.hit_test = None;
+            n.stroke_owned = false;
+            n.was_hovering_canvas = false;
+            n.last_contact_phys = None;
+        }
+        {
+            let mut w = WEBVIEW.lock();
+            *w = WebviewShared::empty();
+            sync_webview_contact(&w);
+        }
+        NATIVE_STROKE_ACTIVE.store(false, Ordering::Release);
+        LAST_NATIVE_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+        LAST_NATIVE_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+        MODIFIER_BITS.store(0, Ordering::Relaxed);
+    }
+
+    pub fn set_session_backend(backend: &'static str) {
+        *SESSION_BACKEND.lock() = backend;
+    }
+
+    pub fn note_stylus_device(name: &str) {
+        let mut guard = DEVICE_NAME.lock();
+        if guard.as_deref() != Some(name) {
+            *guard = Some(name.to_string());
+        }
+    }
+
+    pub fn set_modifier_bits(bits: u16) {
+        MODIFIER_BITS.store(bits, Ordering::Relaxed);
+    }
+
+    pub fn native_enabled() -> bool {
+        NATIVE_ENABLED.load(Ordering::Relaxed) && ENGINE_ATTACHED.load(Ordering::Acquire)
+    }
+
+    pub fn is_stylus_in_contact() -> bool {
+        NATIVE_STROKE_ACTIVE.load(Ordering::Acquire) || WEBVIEW_STROKE_ACTIVE.load(Ordering::Acquire)
+    }
+
+    /// Routes one GDK stylus sample (`backend = 1`) into the engine. Returns `true` when the
+    /// engine owns it (a stroke or a stylus navigation gesture), so GTK must not pass it on.
+    pub fn push_native_stylus_sample(sample: ink_engine::NativeInputSample) -> bool {
+        if !native_enabled() {
+            return false;
+        }
+        let now_ms = ink_engine::clock::now_ms();
+        LAST_NATIVE_PACKET_MS_BITS.store(now_ms.to_bits(), Ordering::Relaxed);
+        let mut guard = NATIVE.lock();
+        let n = &mut *guard;
+        if n.tx.is_none() {
+            return false;
+        }
+        let (ring, owned) = route_and_filter_native_sample(
+            sample,
+            n.hit_test.as_ref(),
+            &mut n.stroke_owned,
+            &mut n.was_hovering_canvas,
+        );
+        match sample.phase {
+            1 | 2 if owned => {
+                n.last_contact_phys = Some((sample.phys_x, sample.phys_y));
+                NATIVE_STROKE_ACTIVE.store(true, Ordering::Release);
+                LAST_NATIVE_CONTACT_MS_BITS.store(now_ms.to_bits(), Ordering::Relaxed);
+            }
+            3 | 4 => {
+                n.last_contact_phys = None;
+                NATIVE_STROKE_ACTIVE.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+        if let (Some(s), Some(tx)) = (ring, n.tx.as_mut()) {
+            tx.push(s);
+        }
+        owned
+    }
+
+    /// Ends a native stroke the GDK stream can no longer finish (focus loss, broken grab):
+    /// `phase = 3` at the last contact point, then `phase = 4`. Returns `true` if one was active.
+    pub fn cancel_native_stroke() -> bool {
+        let mut guard = NATIVE.lock();
+        let n = &mut *guard;
+        let was_owned = n.stroke_owned;
+        let hovering = n.was_hovering_canvas;
+        let anchor = n.last_contact_phys.take().unwrap_or((0.0, 0.0));
+        n.stroke_owned = false;
+        n.was_hovering_canvas = false;
+        NATIVE_STROKE_ACTIVE.store(false, Ordering::Release);
+        if !was_owned && !hovering {
+            return false;
+        }
+        let now_ms = ink_engine::clock::now_ms();
+        let base = ink_engine::NativeInputSample {
+            phys_x: anchor.0,
+            phys_y: anchor.1,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            timestamp_ms: now_ms,
+            buttons: 0,
+            phase: 3,
+            backend: 1,
+        };
+        if let Some(tx) = n.tx.as_mut() {
+            if was_owned {
+                tx.push(base);
+            }
+            tx.push(ink_engine::NativeInputSample { phase: 4, timestamp_ms: now_ms + 0.01, ..base });
+        }
+        was_owned
+    }
+
+    pub fn start(
+        _window: &tauri::WebviewWindow,
+        mode: &str,
+        _channel: Channel<InvokeResponseBody>,
+    ) -> Result<TabletStatus, String> {
+        NATIVE_ENABLED.store(!mode.eq_ignore_ascii_case("off"), Ordering::Relaxed);
+        Ok(get_status())
+    }
+
+    pub fn stop() {}
+
+    pub fn get_status() -> TabletStatus {
+        let backend = *SESSION_BACKEND.lock();
+        let active = native_enabled() && backend != "none";
+        TabletStatus {
+            active,
+            backend: if active { backend } else { "none" }.to_string(),
+            wintab_available: false,
+            windows_ink_available: false,
+            device_name: DEVICE_NAME.lock().clone(),
+            // zwp_tablet_tool_v2 pressure is 0..65535; GDK normalizes either session to 0..1.
+            max_pressure: if backend == "wayland-tablet" { 65535 } else { 1024 },
+        }
+    }
+
+    /// DOM pen samples from WebKitGTK. GDK packets win whenever they are live: the DOM only
+    /// sees pen events the native handler let through, plus hover, which this drops.
+    pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
+        if !ENGINE_ATTACHED.load(Ordering::Acquire) {
+            return false;
+        }
+        if samples.is_empty() {
+            return true;
+        }
+        let now_ms = ink_engine::clock::now_ms();
+        let has_down = samples.iter().any(|s| s.phase == 1);
+        let has_move = samples.iter().any(|s| s.phase == 2);
+        let has_up = samples.iter().any(|s| s.phase == 3);
+        let is_hover_or_leave_only =
+            !has_down && !has_move && !has_up && samples.iter().all(|s| s.phase == 0 || s.phase == 4);
+        let native_running = NATIVE_ENABLED.load(Ordering::Relaxed);
+        let mod_bits = MODIFIER_BITS.load(Ordering::Relaxed);
+
+        let mut guard = WEBVIEW.lock();
+        let eng = &mut *guard;
+        if eng.tx.is_none() {
+            return false;
+        }
+        let decision = evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+            now_ms,
+            has_down,
+            has_move,
+            has_up,
+            is_hover_or_leave_only,
+            wt_running: native_running,
+            wt_stroke_active: NATIVE_STROKE_ACTIVE.load(Ordering::Acquire),
+            last_wt_pkt_ms: load_ms(&LAST_NATIVE_PACKET_MS_BITS),
+            last_wt_contact_ms: load_ms(&LAST_NATIVE_CONTACT_MS_BITS),
+            win32_stroke_active: false,
+            win32_contact_ref_ms: 0.0,
+            webview_stroke_active: eng.stroke_active,
+            webview_stroke_last_ms: eng.stroke_last_ms,
+            native_stroke_owned: eng.native_stroke_owned,
+        });
+        let mut promote_first_move_to_down = match decision {
+            WebviewArbitrationDecision::Reject => return false,
+            WebviewArbitrationDecision::YieldOrphanedAndReject => {
+                let anchor = eng.last_contact_phys.take().unwrap_or((0.0, 0.0));
+                if let Some(tx) = eng.tx.as_mut() {
+                    tx.push(ink_engine::NativeInputSample {
+                        phys_x: anchor.0,
+                        phys_y: anchor.1,
+                        pressure: 0.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                        timestamp_ms: now_ms,
+                        buttons: 0,
+                        phase: 3,
+                        backend: 2,
+                    });
+                }
+                eng.stroke_active = false;
+                eng.stroke_last_ms = 0.0;
+                eng.native_stroke_owned = false;
+                sync_webview_contact(eng);
+                return false;
+            }
+            WebviewArbitrationDecision::Accept { release_stalled_wintab, promote_first_move_to_down, .. } => {
+                if release_stalled_wintab {
+                    NATIVE_STROKE_ACTIVE.store(false, Ordering::Release);
+                    LAST_NATIVE_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+                }
+                promote_first_move_to_down
+            }
+        };
+
+        let dom_ts: Vec<f64> = samples.iter().map(|s| s.timestamp_ms).collect();
+        let timestamps =
+            assign_webview_burst_timestamps(&dom_ts, now_ms, eng.last_ts_ms, eng.last_dom_ts_ms, &mut eng.cadence);
+        if let Some(&final_ts) = timestamps.last() {
+            eng.last_ts_ms = final_ts;
+        }
+        if let Some(last_valid_dom) = dom_ts.iter().rev().copied().find(|t| t.is_finite()) {
+            eng.last_dom_ts_ms = last_valid_dom;
+        }
+
+        let mut batch = Vec::with_capacity(samples.len());
+        for (idx, s) in samples.iter().enumerate() {
+            if !s.phys_x.is_finite() || !s.phys_y.is_finite() {
+                continue;
+            }
+            let mut phase = s.phase.min(4);
+            if phase == 2 && promote_first_move_to_down {
+                phase = 1;
+                promote_first_move_to_down = false;
+            }
+            let (emit_x, emit_y) = match phase {
+                1 | 2 => (s.phys_x, s.phys_y),
+                3 => eng.last_contact_phys.take().unwrap_or((s.phys_x, s.phys_y)),
+                _ => {
+                    if phase == 4 {
+                        eng.last_contact_phys = None;
+                    }
+                    (s.phys_x, s.phys_y)
+                }
+            };
+            let pressure = if phase == 1 || phase == 2 {
+                if s.pressure.is_finite() && s.pressure > 0.0 {
+                    s.pressure.clamp(0.006, 1.0)
+                } else {
+                    0.006
+                }
+            } else {
+                0.0
+            };
+            let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let ns = ink_engine::NativeInputSample {
+                phys_x: emit_x,
+                phys_y: emit_y,
+                pressure,
+                tilt_x: finite_or_zero(s.tilt_x).clamp(-90.0, 90.0),
+                tilt_y: finite_or_zero(s.tilt_y).clamp(-90.0, 90.0),
+                twist: finite_or_zero(s.twist).rem_euclid(360.0),
+                timestamp_ms: timestamps[idx],
+                buttons: decode_webview_pen_buttons(phase, s.is_eraser) | mod_bits | decode_webview_pen_modifiers(s),
+                phase,
+                backend: 2,
+            };
+            let (ring_opt, owned) = route_and_filter_native_sample(
+                ns,
+                eng.hit_test.as_ref(),
+                &mut eng.native_stroke_owned,
+                &mut eng.was_hovering_canvas,
+            );
+            if owned && (phase == 1 || phase == 2) {
+                eng.last_contact_phys = Some((emit_x, emit_y));
+                eng.stroke_active = true;
+                eng.stroke_last_ms = now_ms;
+            } else if !eng.native_stroke_owned || phase == 3 || phase == 4 {
+                eng.stroke_active = false;
+                if phase == 3 || phase == 4 {
+                    eng.stroke_last_ms = 0.0;
+                    eng.last_contact_phys = None;
+                }
+            }
+            if let Some(filtered) = ring_opt {
+                batch.push(filtered);
+            }
+        }
+        sync_webview_contact(eng);
+        if !batch.is_empty() {
+            if let Some(tx) = eng.tx.as_mut() {
+                tx.push_batch(&batch);
+            }
+        }
+        true
+    }
+
+    /// DOM single-finger touch samples from WebKitGTK, `backend = 4`. Touch never interrupts a
+    /// stylus in contact, but a lift/cancel always finishes a touch stroke already running.
+    pub fn push_webview_touch_samples(samples: &[WebviewTouchSample]) -> bool {
+        if !ENGINE_ATTACHED.load(Ordering::Acquire) {
+            return false;
+        }
+        if samples.is_empty() {
+            return true;
+        }
+        let stylus_down = is_stylus_in_contact();
+        let filtered: Vec<WebviewTouchSample>;
+        let effective: &[WebviewTouchSample] = if stylus_down {
+            filtered = samples.iter().copied().filter(|s| s.phase == 3 || s.phase == 4).collect();
+            if filtered.is_empty() {
+                return false;
+            }
+            &filtered
+        } else {
+            samples
+        };
+        let now_ms = ink_engine::clock::now_ms();
+        let mod_bits = MODIFIER_BITS.load(Ordering::Relaxed);
+
+        let mut guard = WEBVIEW.lock();
+        let eng = &mut *guard;
+        if eng.tx.is_none() {
+            return false;
+        }
+        if stylus_down && !eng.touch_stroke_owned {
+            return false;
+        }
+        let dom_ts: Vec<f64> = effective.iter().map(|s| s.timestamp_ms).collect();
+        let timestamps = assign_webview_burst_timestamps(
+            &dom_ts,
+            now_ms,
+            eng.touch_last_ts_ms,
+            eng.touch_last_dom_ts_ms,
+            &mut eng.touch_cadence,
+        );
+        if let Some(&final_ts) = timestamps.last() {
+            eng.touch_last_ts_ms = final_ts;
+        }
+        if let Some(last_valid_dom) = dom_ts.iter().rev().copied().find(|t| t.is_finite()) {
+            eng.touch_last_dom_ts_ms = last_valid_dom;
+        }
+
+        let mut batch = Vec::with_capacity(effective.len());
+        let mut dummy_hover = false;
+        for (idx, s) in effective.iter().enumerate() {
+            if !s.phys_x.is_finite() || !s.phys_y.is_finite() {
+                continue;
+            }
+            let phase = s.phase.clamp(1, 4);
+            let (emit_x, emit_y) = match phase {
+                1 | 2 => (s.phys_x, s.phys_y),
+                3 => eng.touch_last_contact_phys.take().unwrap_or((s.phys_x, s.phys_y)),
+                _ => {
+                    eng.touch_last_contact_phys = None;
+                    (s.phys_x, s.phys_y)
+                }
+            };
+            let pressure = if phase == 1 || phase == 2 { normalize_touch_pressure(s.pressure) } else { 0.0 };
+            let mut buttons = decode_webview_pen_buttons(phase, s.is_eraser) | mod_bits;
+            if s.shift_key {
+                buttons |= 0x0100;
+            }
+            if s.alt_key {
+                buttons |= 0x0200;
+            }
+            if s.ctrl_key {
+                buttons |= 0x0800;
+            }
+            let ns = ink_engine::NativeInputSample {
+                phys_x: emit_x,
+                phys_y: emit_y,
+                pressure,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                timestamp_ms: timestamps[idx],
+                buttons,
+                phase,
+                backend: 4,
+            };
+            let (ring_opt, owned) =
+                route_and_filter_native_sample(ns, eng.hit_test.as_ref(), &mut eng.touch_stroke_owned, &mut dummy_hover);
+            if owned && (phase == 1 || phase == 2) {
+                eng.touch_last_contact_phys = Some((emit_x, emit_y));
+            } else if phase == 3 || phase == 4 {
+                eng.touch_last_contact_phys = None;
+            }
+            if let Some(filtered) = ring_opt {
+                batch.push(filtered);
+            }
+        }
+        if !batch.is_empty() {
+            if let Some(tx) = eng.tx.as_mut() {
+                tx.push_batch(&batch);
+            }
+        }
+        true
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod fallback_impl {
     use super::*;
 
@@ -6057,7 +6573,11 @@ pub fn start_tablet_input(
     {
         win_impl::start(window, mode, channel)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::start(window, mode, channel)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         fallback_impl::start(window, mode, channel)
     }
@@ -6066,7 +6586,9 @@ pub fn start_tablet_input(
 pub fn stop_tablet_input() {
     #[cfg(target_os = "windows")]
     win_impl::stop();
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    linux_impl::stop();
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     fallback_impl::stop();
 }
 
@@ -6075,7 +6597,11 @@ pub fn get_tablet_status() -> TabletStatus {
     {
         win_impl::get_status()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::get_status()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         fallback_impl::get_status()
     }
@@ -6086,7 +6612,11 @@ pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
     {
         win_impl::push_webview_pen_samples(samples)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::push_webview_pen_samples(samples)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         fallback_impl::push_webview_pen_samples(samples)
     }
@@ -6097,11 +6627,35 @@ pub fn push_webview_touch_samples(samples: &[WebviewTouchSample]) -> bool {
     {
         win_impl::push_webview_touch_samples(samples)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::push_webview_touch_samples(samples)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         fallback_impl::push_webview_touch_samples(samples)
     }
 }
+
+#[cfg(target_os = "linux")]
+pub fn attach_engine_rings(
+    native_tx: ink_engine::TabletRingProducer,
+    webview_tx: ink_engine::TabletRingProducer,
+    hit_test: ink_engine::SharedHitTest,
+) {
+    linux_impl::attach_engine_rings(native_tx, webview_tx, hit_test);
+}
+
+#[cfg(target_os = "linux")]
+pub fn detach_engine_rings() {
+    linux_impl::detach_engine_rings();
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_impl::{
+    cancel_native_stroke, is_stylus_in_contact, note_stylus_device,
+    push_native_stylus_sample, set_modifier_bits, set_session_backend,
+};
 
 #[cfg(target_os = "windows")]
 pub fn attach_engine_rings(

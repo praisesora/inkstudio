@@ -19,6 +19,7 @@ import {
   resolveDropZoneAtPoint,
   resolveDropZoneFromElement,
 } from '../utils/fileDropImport';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 import { t } from '../i18n';
 
 function formatDroppedImportSummary(
@@ -387,7 +388,7 @@ export function useExternalFileDrop({
     let unlisten: (() => void) | null = null;
 
     const toLogicalPoint = (pos: { x: number; y: number }) => {
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = getEffectivePhysicalDpr();
       return { x: pos.x / dpr, y: pos.y / dpr };
     };
 

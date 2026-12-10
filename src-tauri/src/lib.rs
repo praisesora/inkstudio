@@ -4,6 +4,13 @@ mod deep_link;
 mod doc_wire;
 mod file_open;
 mod gpu_guard;
+#[cfg(target_os = "linux")]
+mod linux_input;
+/// The Linux input mapping rules are pure: their unit tests also run on the other OSes.
+#[cfg(all(test, not(target_os = "linux")))]
+#[path = "linux_input/mapping.rs"]
+#[allow(dead_code)]
+mod linux_input_mapping;
 mod native_docs;
 mod native_engine;
 mod native_tools;

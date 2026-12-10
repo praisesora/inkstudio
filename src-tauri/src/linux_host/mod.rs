@@ -9,10 +9,12 @@
 //!   engine hands finished frames to a sink that repaints only the changed area ([`overlay`]).
 //!
 //! GTK objects live on the GTK main thread only (`HOST`, `overlay::OVERLAY`). IPC threads
-//! talk to it through `glib::MainContext::invoke`. Input (tablets, touch, the nav ring) comes
-//! in stage 3; the engine's ring producers are kept alive here until then.
+//! talk to it through `glib::MainContext::invoke`. Input goes straight from GTK into the
+//! engine's rings: `crate::linux_input` (GDK events, nav ring) and `crate::tablet_input`
+//! (stylus and DOM fallback rings).
 //!
-//! Shutdown order: detach GTK handlers -> stop and join the render thread -> destroy the
+//! Shutdown order: detach the input handlers and rings -> detach the other GTK handlers ->
+//! stop and join the render thread -> destroy the
 //! `wp_viewport`, `wl_subsurface` and canvas `wl_surface` -> detach the frame sink.
 
 use super::*;
@@ -37,8 +39,6 @@ struct NativeEngineRuntime {
     engine: Arc<EngineHandle>,
     composition_mode: String,
     event_thread: Option<JoinHandle<()>>,
-    /// Ring producers for stage 3 (tablet / touch / nav input); kept so the rings stay open.
-    _producers: Option<InputProducers>,
     sink: Option<Arc<overlay::OverlaySink>>,
     last_viewport: ViewportRect,
     ui_visible: bool,
@@ -564,6 +564,7 @@ fn spawn_engine_init<F>(
 
             *STROKE_ACTIVE_FLAG.write() = Some(engine.stroke_active_flag());
             crate::native_docs::attach_engine_documents(engine.documents());
+            attach_input(&app_handle, &engine, producers);
 
             let event_thread = spawn_event_bridge(app_handle.clone(), engine.events().clone());
             let engine_arc = Arc::new(engine);
@@ -573,7 +574,6 @@ fn spawn_engine_init<F>(
                     engine: Arc::clone(&engine_arc),
                     composition_mode,
                     event_thread,
-                    _producers: Some(producers),
                     sink,
                     last_viewport: ViewportRect::default(),
                     ui_visible: false,
@@ -611,6 +611,30 @@ fn spawn_engine_init<F>(
         let err = format!("Failed to spawn native engine init thread: {e}");
         fail_init(&app_for_err, &err);
     }
+}
+
+/// Bumped by every shutdown, so an input attach queued for an engine that is already gone
+/// never runs.
+static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Hands the stylus and DOM rings to `tablet_input` now and the nav ring to `linux_input` on
+/// the GTK main thread, where its handlers live.
+fn attach_input(app_handle: &tauri::AppHandle, engine: &EngineHandle, producers: InputProducers) {
+    let InputProducers { wintab, winink, nav } = producers;
+    let hit_test = engine.hit_test();
+    crate::tablet_input::attach_engine_rings(wintab, winink, hit_test.clone());
+    let generation = INPUT_GENERATION.load(Ordering::Acquire);
+    let app = app_handle.clone();
+    on_main_thread(move || {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || INPUT_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let Some((webview, window)) = with_host(|h| (h.webview.clone(), h.window.clone())) else {
+            return;
+        };
+        crate::linux_input::attach(app, webview, window, nav, hit_test);
+        log_engine_line("Linux input attached (GDK stylus / mouse / touchpad)");
+    });
 }
 
 fn replay_pending(engine: &EngineHandle, pending: PendingStartupCommands) {
@@ -785,7 +809,16 @@ pub fn shutdown() {
     *STROKE_ACTIVE_FLAG.write() = None;
     crate::native_docs::detach_engine_documents();
 
-    // 1. Detach the GTK handlers (Exit runs on the GTK main thread).
+    // 1. Detach input first: no event may reach a ring once the engine starts stopping.
+    INPUT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if glib::MainContext::default().is_owner() {
+        crate::linux_input::detach();
+    } else {
+        on_main_thread(crate::linux_input::detach);
+    }
+    crate::tablet_input::detach_engine_rings();
+
+    // 2. Detach the other GTK handlers (Exit runs on the GTK main thread).
     let host = if glib::MainContext::default().is_owner() {
         HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut g| g.take()))
     } else {
@@ -802,7 +835,7 @@ pub fn shutdown() {
         canvas = host.canvas.take();
     }
 
-    // 2. Stop and join the render thread (drops the swapchain / shm buffers).
+    // 3. Stop and join the render thread (drops the swapchain / shm buffers).
     let runtime = RUNTIME.lock().ok().and_then(|mut g| g.take());
     let mut sink = None;
     if let Some(mut rt) = runtime {
@@ -813,11 +846,11 @@ pub fn shutdown() {
         sink = rt.sink.take();
     }
 
-    // 3. Only now destroy the Wayland objects the swapchain lived on.
+    // 4. Only now destroy the Wayland objects the swapchain lived on.
     if let Some(canvas) = canvas {
         canvas.destroy();
     }
-    // 4. Detach the frame sink.
+    // 5. Detach the frame sink.
     if let Some(sink) = sink {
         sink.detach();
     }

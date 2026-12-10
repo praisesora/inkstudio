@@ -25,6 +25,7 @@ import {
   type SampleColorCallOptions,
 } from '../../hooks/drawing/useShapeAndFillTools';
 import { screenToCanvas } from '../../utils/canvasUtils';
+import { getEffectivePhysicalDpr } from '../../utils/interfaceScale';
 import { resolvePointerModifierAction } from '../../utils/shortcutManager';
 import {
   EYEDROPPER_OPTIONS_CHANGE_EVENT,
@@ -352,7 +353,7 @@ export function useCanvasPointerHandlers({
     phase: 1 | 2 | 3 | 4,
     isEraser: boolean = false
   ): NativeWebviewTouchSample => {
-    const dpr = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    const dpr = getEffectivePhysicalDpr();
     const sample: NativeWebviewTouchSample = {
       physX: ev.clientX * dpr,
       physY: ev.clientY * dpr,
@@ -640,7 +641,7 @@ export function useCanvasPointerHandlers({
       altKey?: boolean;
     }
   ): NativeWebviewPenSample => {
-    const dpr = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    const dpr = getEffectivePhysicalDpr();
     const isEraser = ev.button === 5 || ((ev.buttons ?? 0) & 32) !== 0;
     const sample: NativeWebviewPenSample = {
       physX: ev.clientX * dpr,
