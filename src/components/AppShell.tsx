@@ -37,7 +37,8 @@ import {
   ExternalFileDropTarget,
 } from '../utils/fileDropImport';
 import { HalftoneDotShape } from '../utils/screentoneEngine';
-import { applyInterfaceScale, DEFAULT_INTERFACE_SCALE } from '../utils/interfaceScale';
+import { applyInterfaceScale, DEFAULT_INTERFACE_SCALE, getEffectivePhysicalDpr } from '../utils/interfaceScale';
+import { LinuxWindowIntegration } from './LinuxWindowIntegration';
 import { isNativeCanvasActive, setNativeViewport } from '../utils/nativeEngineBridge';
 import { useTouchPaletteController } from '../hooks/useTouchPaletteController';
 import {
@@ -762,7 +763,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
           yPx: 0,
           widthPx: 0,
           heightPx: 0,
-          dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+          dpr: getEffectivePhysicalDpr(),
           visible: false,
         });
       }
@@ -1164,6 +1165,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         />
 
         <AppearanceRootSync />
+        <LinuxWindowIntegration />
 
         {/* Consolidated Single Slim 36px Header Bar (retracted in Focus Mode when hideHeaderInFocus is on) */}
         {!hideHeaderNow && (

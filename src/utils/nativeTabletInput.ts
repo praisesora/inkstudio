@@ -1,5 +1,5 @@
 /**
- * Native Windows tablet packet unpacking and WebView zoom coordinate helpers.
+ * Native tablet status types, Windows tablet packet unpacking and WebView zoom coordinate helpers.
  *
  * Native raster/mask brush strokes are consumed directly in Rust `ink-engine` via its lock-free
  * WinTab / Windows Ink SPSC ring (zero WebView IPC). Non-native tools and vector layers use
@@ -12,7 +12,7 @@ export type TabletInputMode = 'auto' | 'wintab' | 'windows-ink' | 'off';
 
 export interface NativeTabletStatus {
   active: boolean;
-  backend: 'wintab' | 'windows-ink' | 'none';
+  backend: 'wintab' | 'windows-ink' | 'wayland-tablet' | 'xinput2' | 'none';
   wintabAvailable: boolean;
   windowsInkAvailable: boolean;
   deviceName: string | null;

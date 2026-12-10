@@ -120,6 +120,8 @@ jobs:
           kill "$weston_pid" || true
           timeout -k 10 600 xvfb-run -a cargo test -p ink-studio --lib -- --ignored \
             linux_host::overlay::tests 2>&1 | tee -a cargo-test.log || status=1
+          timeout -k 10 600 xvfb-run -a cargo test -p ink-studio --lib -- --ignored \
+            linux_input::display_tests 2>&1 | tee -a cargo-test.log || status=1
           exit $status
 
       # Job logs need repository admin rights; annotations are visible to anyone, so failing

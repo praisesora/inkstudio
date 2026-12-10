@@ -24,12 +24,21 @@ import {
   subscribeNativeDiagnostics,
 } from '../../utils/nativeEngineBridge';
 import { useDocumentStore, useUiStore } from '../../stores';
+import { getEffectivePhysicalDpr, INTERFACE_SCALE_APPLIED_EVENT, isWebKitGtkRuntime } from '../../utils/interfaceScale';
 import {
   computeEffectiveCursorAngleDeg,
   CursorConfig,
   formatArtboardTransform,
   formatCursorRingTransform,
 } from './types';
+
+// Physical pixels per CSS pixel. WebKitGTK (Linux) keeps the UI zoom out of `devicePixelRatio`,
+// so it is folded in there; elsewhere this is `devicePixelRatio` exactly as before.
+function readRawDpr(): number {
+  if (typeof window === 'undefined') return 1;
+  if (isWebKitGtkRuntime()) return getEffectivePhysicalDpr();
+  return Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+}
 
 export interface UseCompositorViewportParams {
   viewportRef: React.RefObject<HTMLDivElement | null>;
@@ -196,24 +205,19 @@ export function useCompositorViewport({
     return animationTimeline.currentFrame;
   }, [animationTimeline, validLayerIds]);
 
-  const [rawDpr, setRawDpr] = useState<number>(() =>
-    typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-      ? window.devicePixelRatio
-      : 1
-  );
+  const [rawDpr, setRawDpr] = useState<number>(readRawDpr);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const syncDpr = () => {
-      const next =
-        Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-          ? window.devicePixelRatio
-          : 1;
+      const next = readRawDpr();
       setRawDpr((prev) => (Math.abs(prev - next) > 0.001 ? next : prev));
     };
     window.addEventListener('resize', syncDpr);
+    window.addEventListener(INTERFACE_SCALE_APPLIED_EVENT, syncDpr);
     return () => {
       window.removeEventListener('resize', syncDpr);
+      window.removeEventListener(INTERFACE_SCALE_APPLIED_EVENT, syncDpr);
     };
   }, []);
 

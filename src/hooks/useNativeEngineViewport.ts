@@ -14,6 +14,7 @@ import {
 import {
   DEFAULT_INTERFACE_SCALE,
   INTERFACE_SCALE_APPLIED_EVENT,
+  getEffectivePhysicalDpr,
 } from '../utils/interfaceScale';
 import {
   CURSOR_PRO_OPTIONS_CHANGE_EVENT,
@@ -739,7 +740,7 @@ export function useNativeEngineViewport({
       yPx: 0,
       widthPx: 0,
       heightPx: 0,
-      dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      dpr: getEffectivePhysicalDpr(),
       visible: false,
     });
   }, [nativeActive, isWorkspaceVisible]);
@@ -755,7 +756,7 @@ export function useNativeEngineViewport({
         yPx: 0,
         widthPx: 0,
         heightPx: 0,
-        dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        dpr: getEffectivePhysicalDpr(),
         visible: false,
       });
     };
@@ -879,7 +880,7 @@ export function useNativeEngineViewport({
       const vp = viewportRef.current;
       if (!vp) return;
 
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = getEffectivePhysicalDpr();
       const rect = vp.getBoundingClientRect();
       const { xPx: leftPx, yPx: topPx, widthPx, heightPx } = computePhysicalPixelRect(rect, dpr);
       const visible = widthPx > 0 && heightPx > 0;
