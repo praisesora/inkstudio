@@ -23,7 +23,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -67,8 +67,31 @@ pub struct WaylandCanvas {
     subsurface: Option<WlSubsurface>,
     parent_ptr: usize,
     position: Option<(i32, i32)>,
-    /// GDK scale of the toplevel, read by the render thread for `set_destination`.
+    /// GDK scale of the toplevel, shared with the host (which updates it on the GTK main
+    /// thread the moment GTK changes it), read by the render thread for `set_destination`.
     scale: Arc<AtomicI32>,
+    /// Last destination sent, so the per-present callback only talks to the compositor
+    /// when the logical size actually changes.
+    last_destination: Arc<DestinationCache>,
+}
+
+/// The last `wp_viewport` destination sent, packed in one atomic (render thread and GTK
+/// main thread may both offer sizes).
+#[derive(Debug)]
+pub struct DestinationCache(AtomicU64);
+
+impl Default for DestinationCache {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+impl DestinationCache {
+    /// Records `d`; true when it differs from the last one (i.e. it must be sent).
+    pub fn update(&self, d: (i32, i32)) -> bool {
+        let packed = (u64::from(d.0 as u32) << 32) | u64::from(d.1 as u32);
+        self.0.swap(packed, Ordering::AcqRel) != packed
+    }
 }
 
 fn connection_for(wl_display: usize) -> Connection {
@@ -97,7 +120,7 @@ pub fn probe_caps(wl_display: usize) -> WaylandCaps {
 impl WaylandCanvas {
     /// Creates the canvas surface (empty input region, so pointer input always reaches the
     /// web view above it) and its viewport. Main thread only.
-    pub fn new(wl_display: usize, initial_scale: i32) -> Result<Self, String> {
+    pub fn new(wl_display: usize, scale: Arc<AtomicI32>) -> Result<Self, String> {
         if wl_display == 0 {
             return Err("GDK has no wl_display".to_string());
         }
@@ -131,7 +154,8 @@ impl WaylandCanvas {
             subsurface: None,
             parent_ptr: 0,
             position: None,
-            scale: Arc::new(AtomicI32::new(geometry::sanitize_scale(initial_scale))),
+            scale,
+            last_destination: Arc::new(DestinationCache::default()),
         })
     }
 
@@ -144,17 +168,23 @@ impl WaylandCanvas {
         self.scale.store(geometry::sanitize_scale(scale), Ordering::Release);
     }
 
-    /// Render-thread callback for a new buffer size: stage the logical destination size so
-    /// it lands in the same commit as the first buffer of that size. Never 0 (fatal
-    /// `bad_value`), see [`geometry::viewport_destination`].
+    /// Render-thread callback, called with the buffer size right before every commit of
+    /// the canvas: stages the logical destination size for that very commit, so a new
+    /// buffer size or a new monitor scale is right from the first frame. A no-op when the
+    /// logical size did not change. Never 0 (fatal `bad_value`), see
+    /// [`geometry::viewport_destination`].
     pub fn resize_callback(&self) -> Arc<dyn Fn(u32, u32) + Send + Sync> {
         let viewport = self.viewport.clone();
         let scale = Arc::clone(&self.scale);
+        let last = Arc::clone(&self.last_destination);
         let conn = self.conn.clone();
         Arc::new(move |w, h| {
             let (dw, dh) = geometry::viewport_destination(w, h, scale.load(Ordering::Acquire));
-            viewport.set_destination(dw.max(1), dh.max(1));
-            let _ = conn.flush();
+            let (dw, dh) = (dw.max(1), dh.max(1));
+            if last.update((dw, dh)) {
+                viewport.set_destination(dw, dh);
+                let _ = conn.flush();
+            }
         })
     }
 
@@ -236,6 +266,18 @@ impl WaylandCanvas {
 mod tests {
     use super::*;
 
+    #[test]
+    fn destination_cache_sends_only_changes() {
+        let c = DestinationCache::default();
+        assert!(c.update((1, 1)), "first value is always sent");
+        assert!(!c.update((1, 1)));
+        assert!(c.update((961, 541)));
+        assert!(!c.update((961, 541)));
+        assert!(c.update((1921, 1081)), "1x monitor after 2x: same buffer, new size");
+        assert!(c.update((i32::MAX, 1)));
+        assert!(!c.update((i32::MAX, 1)));
+    }
+
     /// Runs under `weston --backend=headless` on CI (`WAYLAND_DISPLAY` set): the canvas
     /// keeps its surface across role destroy/recreate, and parents can change.
     #[test]
@@ -247,7 +289,8 @@ mod tests {
         let caps = probe_caps(display);
         assert!(caps.subcompositor && caps.viewporter, "{caps:?}");
 
-        let mut canvas = WaylandCanvas::new(display, 2).expect("canvas");
+        let scale = Arc::new(AtomicI32::new(2));
+        let mut canvas = WaylandCanvas::new(display, Arc::clone(&scale)).expect("canvas");
         let canvas_ptr = canvas.surface_ptr();
         assert_ne!(canvas_ptr, 0);
 
@@ -275,6 +318,10 @@ mod tests {
         let resize = canvas.resize_callback();
         resize(0, 0);
         resize(1921, 1081);
+        resize(1921, 1081); // cached: no request
+        canvas.set_scale(1); // window moved to a 1x monitor
+        assert_eq!(scale.load(Ordering::Acquire), 1, "the host and the canvas share the scale");
+        resize(1921, 1081); // same buffer, new destination
         canvas.dispatch_pending();
         // A roundtrip proves the compositor accepted every request (a protocol error
         // would fail it).

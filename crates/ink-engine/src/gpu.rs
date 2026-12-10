@@ -4301,6 +4301,24 @@ impl GpuRenderer {
         }
     }
 
+    /// Wayland: re-offers the current swapchain size to the host before every present. The
+    /// host's callback only sends `wp_viewport.set_destination` when the logical size
+    /// changed, so this is free per frame and fixes the scale right away when the window
+    /// moves between 1x and 2x monitors without a buffer resize.
+    #[inline]
+    fn stage_wayland_destination(&self) {
+        #[cfg(target_os = "linux")]
+        if let OutputTarget::Surface {
+            configured: true,
+            wayland: Some(binding),
+            config,
+            ..
+        } = &self.output
+        {
+            (binding.on_resize)(config.width, config.height);
+        }
+    }
+
     /// Marks the swapchain for reconfiguration on the next frame acquire (using the latest
     /// viewport dimensions rather than stale pre-resize dimensions).
     pub fn schedule_reconfigure(&mut self) {
@@ -5342,6 +5360,7 @@ impl GpuRenderer {
         self.queue.submit(Some(encoder.finish()));
 
         if let Some(frame) = acquired_surface_tex {
+            self.stage_wayland_destination();
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {
@@ -5556,6 +5575,7 @@ impl GpuRenderer {
         self.queue.submit(Some(encoder.finish()));
 
         if let Some(frame) = acquired_surface_tex {
+            self.stage_wayland_destination();
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {

@@ -304,10 +304,9 @@ impl Connected {
         let copy = self.damage.take_for_present(slot, dirty);
         copy_rect_rows(pixels, width, copy, self.slots[slot].shm.bytes_mut(), stride);
 
-        if resized {
-            // Stage the logical size (wp_viewport) for this very commit.
-            on_resize(width, height);
-        }
+        // Stage the logical size (wp_viewport) for this very commit. Called on every
+        // present: the host only sends a request when the size or the scale changed.
+        on_resize(width, height);
         self.surface.attach(Some(&self.slots[slot].buffer), 0, 0);
         let damage = if resized { PxRect::full(width, height) } else { dirty };
         if self.surface.version() >= 4 {
@@ -591,7 +590,10 @@ mod tests {
         }
         let px2 = vec![0xFF00_0000u32; 80 * 40];
         assert_eq!(p.present(&px2, 80, 40, None), PresentResult::Presented);
-        assert_eq!(*sizes.lock().unwrap(), [(64, 32), (80, 40)], "on_resize once per new size");
+        let mut seen_sizes = sizes.lock().unwrap().clone();
+        assert_eq!(seen_sizes.len(), 6, "the host is offered the size before every commit");
+        seen_sizes.dedup();
+        assert_eq!(seen_sizes, [(64, 32), (80, 40)]);
         drop(p);
         queue.roundtrip(&mut Host).expect("no protocol error");
         surface.destroy();

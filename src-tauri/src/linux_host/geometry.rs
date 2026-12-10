@@ -202,8 +202,9 @@ mod tests {
     fn physical_to_logical_covers_every_physical_pixel() {
         assert_eq!(physical_to_logical(10, 20, 300, 200, 1), LogicalRect { x: 10, y: 20, width: 300, height: 200 });
         assert_eq!(physical_to_logical(10, 20, 300, 200, 2), LogicalRect { x: 5, y: 10, width: 150, height: 100 });
-        // Odd physical edges round outwards.
-        assert_eq!(physical_to_logical(11, 21, 301, 201, 2), LogicalRect { x: 5, y: 10, width: 152, height: 102 });
+        // Odd physical edges round outwards: x 11..312 -> 5..156, y 21..222 -> 10..111.
+        assert_eq!(physical_to_logical(11, 21, 301, 201, 2), LogicalRect { x: 5, y: 10, width: 151, height: 101 });
+        assert_eq!(physical_to_logical(11, 21, 302, 202, 2), LogicalRect { x: 5, y: 10, width: 152, height: 102 });
         assert_eq!(physical_to_logical(-3, -1, 4, 2, 2), LogicalRect { x: -2, y: -1, width: 3, height: 2 });
         // Invalid scale behaves like 1.
         assert_eq!(physical_to_logical(4, 4, 4, 4, 0), LogicalRect { x: 4, y: 4, width: 4, height: 4 });

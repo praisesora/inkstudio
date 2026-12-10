@@ -22,7 +22,7 @@ use ink_engine::{
     EngineConfig, EngineEvent, EngineHandle, InputProducers, LinuxRawSurfaceHandles, SurfaceTarget,
 };
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
 use std::thread::JoinHandle;
 use tauri::Emitter;
 
@@ -86,6 +86,10 @@ static VIEW_W_PX: AtomicU32 = AtomicU32::new(0);
 static VIEW_H_PX: AtomicU32 = AtomicU32::new(0);
 static WINDOW_MAPPED: AtomicBool = AtomicBool::new(false);
 static WINDOW_ICONIFIED: AtomicBool = AtomicBool::new(false);
+/// GDK scale of `main`, shared with the Wayland canvas's `set_destination` callback. Written
+/// on the GTK main thread as soon as GTK reports a new scale, which is before WebKit (and so
+/// the frontend) sees it: a `SetViewport` measured at the new scale never meets a stale one.
+static WINDOW_SCALE: LazyLock<Arc<AtomicI32>> = LazyLock::new(|| Arc::new(AtomicI32::new(1)));
 
 const NOT_ACTIVE: &str = "Native engine is not active";
 
@@ -183,7 +187,8 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
 
     let mut canvas = None;
     if tier == CompositionTier::WaylandSubsurface {
-        match wayland::WaylandCanvas::new(wl_display, window.scale_factor()) {
+        WINDOW_SCALE.store(geometry::sanitize_scale(window.scale_factor()), Ordering::Release);
+        match wayland::WaylandCanvas::new(wl_display, Arc::clone(&WINDOW_SCALE)) {
             Ok(c) => canvas = Some(c),
             Err(e) => {
                 log_engine_line(&format!("Wayland canvas surface failed ({e}); using the GTK overlay"));
@@ -232,12 +237,19 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
     ));
     handlers.push((
         win_obj.clone(),
-        window.connect_map_event(|_, _| {
+        // `map` after GtkWindow's own handler, not `map-event`: GDK_MAP is an X11 notion
+        // that GTK3 on Wayland does not deliver reliably, while after GtkWindow::map the
+        // GdkWindow is shown and its wl_surface exists.
+        window.connect_local("map", true, |_| {
             WINDOW_MAPPED.store(true, Ordering::Release);
             rebind_canvas_parent();
             reapply_last_viewport();
-            glib::Propagation::Proceed
+            None
         }),
+    ));
+    handlers.push((
+        win_obj.clone(),
+        window.connect_scale_factor_notify(|w| on_scale_factor_changed(w.scale_factor())),
     ));
     handlers.push((
         win_obj.clone(),
@@ -352,6 +364,36 @@ fn paint_toplevel(window: &gtk::Window, cr: &gtk::cairo::Context) {
             let _ = region.union_rectangle(&cairo::RectangleInt::new(band.x, band.y, band.width, band.height));
         }
         gdk_window.set_opaque_region(Some(&region));
+    }
+}
+
+/// The window moved to a monitor with another scale (or the scale setting changed). Main
+/// thread only. The buffer may keep its size, so the canvas's logical destination, the
+/// cutout and the web view's physical size are all redone, and the engine re-presents.
+fn on_scale_factor_changed(scale: i32) {
+    let scale = geometry::sanitize_scale(scale);
+    WINDOW_SCALE.store(scale, Ordering::Release);
+    with_host(|h| {
+        if let Some(c) = h.canvas.as_ref() {
+            c.set_scale(scale);
+        }
+        let a = h.webview.allocation();
+        VIEW_W_PX.store(a.width().max(0) as u32 * scale as u32, Ordering::Release);
+        VIEW_H_PX.store(a.height().max(0) as u32 * scale as u32, Ordering::Release);
+    });
+    log_engine_line(&format!("Window scale changed to {scale}"));
+    reapply_last_viewport();
+    // The logical cutout / frame position changed even if the physical viewport did not.
+    let last = RUNTIME
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|rt| (rt.last_effective_viewport, rt.last_effective_visible)));
+    if let Some((vp, vis)) = last {
+        apply_view_on_main(vp, vis);
+    }
+    if let Some(engine) = engine() {
+        // Re-render and re-present: the next commit carries the new `set_destination`.
+        engine.send_command(EngineCommand::NotifySurfaceInvalidated);
     }
 }
 
@@ -830,7 +872,10 @@ fn effective_view(viewport: ViewportRect, visible: bool) -> (ViewportRect, bool)
     (clamped, visible && shown && has_area)
 }
 
-/// `set_viewport` body; callers must hold `VIEWPORT_APPLY_LOCK`.
+/// `set_viewport` body; callers must hold `VIEWPORT_APPLY_LOCK`. On Wayland the canvas's
+/// scale is not set here: it is the shared [`WINDOW_SCALE`], already current when a viewport
+/// measured at a new scale arrives, so the render thread's `set_destination` for the
+/// resized buffer (and every later present) uses the right scale.
 fn set_viewport_serialized(viewport: ViewportRect, visible: bool) -> Result<(), String> {
     let (engine, prev_vp, prev_visible) = {
         let mut guard = RUNTIME.lock().map_err(|_| "Native engine runtime lock poisoned".to_string())?;

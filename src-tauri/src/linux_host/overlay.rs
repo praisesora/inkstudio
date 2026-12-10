@@ -144,6 +144,9 @@ impl OverlayUi {
             .ok_or_else(|| "web view is not a child of the window box".to_string())?;
         let overlay = gtk::Overlay::new();
         let area = gtk::DrawingArea::new();
+        // Paint-only: never takes focus, clicks or keyboard input from the web view above.
+        area.set_sensitive(false);
+        area.set_can_focus(false);
         area.set_hexpand(true);
         area.set_vexpand(true);
         overlay.set_hexpand(true);
@@ -360,11 +363,34 @@ mod tests {
         });
         let sink = OverlaySink::new(Arc::clone(&store), Arc::clone(&queued));
         let bytes = frame_bytes(16, 8, 64, |_, _| [0, 0, 255, 255]); // red
+        // This thread owns the GTK main context, so `invoke` runs the repaint request at once
+        // (from the render thread it is queued instead); either way it must take the
+        // pending area and clear the flag.
         sink.present(&ExternalFrame { bytes: &bytes, stride: 64, width: 16, height: 8, dirty: None });
-        assert!(queued.load(Ordering::Acquire), "a repaint is queued on the main loop");
         let ctx = glib::MainContext::default();
         while ctx.iteration(false) {}
         assert!(!queued.load(Ordering::Acquire), "the main loop flushed the repaint");
+        assert_eq!(store.lock().unwrap().pending, None, "the changed area went to queue_draw_area");
+        assert_eq!((store.lock().unwrap().width, store.lock().unwrap().height), (16, 8));
+
+        // From another thread the request waits for the main loop.
+        let bytes2 = frame_bytes(16, 8, 64, |_, _| [0, 0, 255, 255]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sink.present(&ExternalFrame {
+                    bytes: &bytes2,
+                    stride: 64,
+                    width: 16,
+                    height: 8,
+                    dirty: Some(FrameDirtyRect { x: 2, y: 2, width: 4, height: 4 }),
+                })
+            });
+        });
+        assert!(queued.load(Ordering::Acquire), "queued until the main loop runs");
+        assert_eq!(store.lock().unwrap().pending, Some(FrameDirtyRect { x: 2, y: 2, width: 4, height: 4 }));
+        while ctx.iteration(false) {}
+        assert!(!queued.load(Ordering::Acquire));
+        assert_eq!(store.lock().unwrap().pending, None);
 
         // Paint the drawing area into an image and check the frame landed at the viewport.
         let mut target = cairo::ImageSurface::create(cairo::Format::Rgb24, 64, 48).unwrap();
