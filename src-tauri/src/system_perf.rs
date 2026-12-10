@@ -674,9 +674,181 @@ fn detect_gpus() -> Vec<GpuAdapterInfo> {
     adapters
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 fn detect_gpus() -> Vec<GpuAdapterInfo> {
     Vec::new()
+}
+
+/// Linux: Vulkan adapters from `ink-engine` (no window, no device), enriched from
+/// `/sys/class/drm` (AMD `mem_info_vram_total`, `boot_vga` for the primary GPU). Cached: a
+/// Vulkan instance costs tens of milliseconds and the hardware does not change at run time.
+#[cfg(target_os = "linux")]
+fn detect_gpus() -> Vec<GpuAdapterInfo> {
+    static CACHE: std::sync::OnceLock<Vec<GpuAdapterInfo>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let probes: Vec<LinuxAdapterProbe> = ink_engine::enumerate_gpu_adapters()
+                .into_iter()
+                .map(|a| LinuxAdapterProbe {
+                    name: a.name,
+                    vendor_id: a.vendor_id,
+                    device_id: a.device_id,
+                    kind: match a.kind {
+                        ink_engine::GpuAdapterKind::Discrete => "discrete",
+                        ink_engine::GpuAdapterKind::Integrated => "integrated",
+                        ink_engine::GpuAdapterKind::Cpu => "software",
+                        ink_engine::GpuAdapterKind::Virtual | ink_engine::GpuAdapterKind::Other => {
+                            "unknown"
+                        }
+                    },
+                    device_local_bytes: a.device_local_bytes,
+                })
+                .collect();
+            let cards = read_drm_cards(Path::new("/sys/class/drm"));
+            merge_linux_gpus(&probes, &cards)
+        })
+        .clone()
+}
+
+/// One Vulkan adapter, platform-neutral so the merge logic is tested on every OS.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+struct LinuxAdapterProbe {
+    name: String,
+    vendor_id: u32,
+    device_id: u32,
+    /// "discrete" | "integrated" | "software" | "unknown"
+    kind: &'static str,
+    device_local_bytes: u64,
+}
+
+/// One `/sys/class/drm/cardN` PCI device.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrmCardInfo {
+    vendor_id: u32,
+    device_id: u32,
+    /// amdgpu `mem_info_vram_total` (dedicated VRAM, or the APU carve-out); 0 when absent.
+    vram_bytes: u64,
+    /// `boot_vga == 1`: the GPU the firmware booted on (the primary display adapter).
+    boot_vga: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_sysfs_hex(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    let digits = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Reads `cardN/device/{vendor,device,mem_info_vram_total,boot_vga}` for every `cardN`
+/// (connector entries such as `card0-DP-1` are skipped).
+#[cfg(any(target_os = "linux", test))]
+fn read_drm_cards(drm_root: &Path) -> Vec<DrmCardInfo> {
+    let Ok(entries) = std::fs::read_dir(drm_root) else {
+        return Vec::new();
+    };
+    let mut named: Vec<(u32, DrmCardInfo)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let index: u32 = name.strip_prefix("card")?.parse().ok()?;
+            let dev = entry.path().join("device");
+            let read = |f: &str| std::fs::read_to_string(dev.join(f)).ok();
+            let vendor_id = parse_sysfs_hex(&read("vendor")?)?;
+            let device_id = read("device").and_then(|s| parse_sysfs_hex(&s)).unwrap_or(0);
+            let vram_bytes = read("mem_info_vram_total")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let boot_vga = read("boot_vga").is_some_and(|s| s.trim() == "1");
+            Some((index, DrmCardInfo { vendor_id, device_id, vram_bytes, boot_vga }))
+        })
+        .collect();
+    named.sort_by_key(|(index, _)| *index);
+    named.into_iter().map(|(_, card)| card).collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn vendor_name_from_pci_id(vendor_id: u32, adapter_name: &str) -> String {
+    match vendor_id {
+        0x10DE => "NVIDIA".to_string(),
+        0x1002 | 0x1022 => "AMD".to_string(),
+        0x8086 => "Intel".to_string(),
+        0x5143 => "Qualcomm".to_string(),
+        0x13B5 => "ARM".to_string(),
+        0x10005 => "Mesa".to_string(),
+        _ => infer_vendor_from_name(adapter_name),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn merge_linux_gpus(probes: &[LinuxAdapterProbe], cards: &[DrmCardInfo]) -> Vec<GpuAdapterInfo> {
+    const MB: u64 = 1024 * 1024;
+    let mut seen: HashSet<(u32, u32, String)> = HashSet::new();
+    let mut used_cards = vec![false; cards.len()];
+    let mut adapters: Vec<GpuAdapterInfo> = Vec::new();
+
+    for (idx, probe) in probes.iter().enumerate() {
+        // The same GPU can be listed by two ICDs (e.g. NVIDIA + a Mesa layer).
+        if !seen.insert((probe.vendor_id, probe.device_id, probe.name.to_ascii_lowercase())) {
+            continue;
+        }
+        let card_pos = (probe.vendor_id != 0)
+            .then(|| {
+                (0..cards.len()).find(|&i| {
+                    !used_cards[i]
+                        && cards[i].vendor_id == probe.vendor_id
+                        && (cards[i].device_id == probe.device_id || probe.device_id == 0)
+                })
+            })
+            .flatten();
+        if let Some(pos) = card_pos {
+            used_cards[pos] = true;
+        }
+        let card = card_pos.map(|pos| &cards[pos]);
+
+        let vendor = vendor_name_from_pci_id(probe.vendor_id, &probe.name);
+        let kind = match probe.kind {
+            "unknown" => classify_gpu_kind(&probe.name, &vendor),
+            known => known.to_string(),
+        };
+        let sysfs_vram = card.map(|c| c.vram_bytes).unwrap_or(0);
+        let vram_bytes = match kind.as_str() {
+            "discrete" if sysfs_vram > 0 => sysfs_vram,
+            "discrete" => probe.device_local_bytes,
+            // Integrated heaps are system RAM; only a firmware carve-out counts as VRAM.
+            "integrated" => sysfs_vram,
+            _ => 0,
+        };
+        adapters.push(GpuAdapterInfo {
+            id: format!("vk-{:04x}-{:04x}-{}", probe.vendor_id, probe.device_id, idx),
+            name: probe.name.clone(),
+            vendor,
+            vram_mb: vram_bytes / MB,
+            kind,
+            is_primary: card.is_some_and(|c| c.boot_vga),
+        });
+    }
+
+    // A software rasterizer next to real GPUs is noise in the hardware list.
+    if adapters.iter().any(|a| a.kind != "software") {
+        adapters.retain(|a| a.kind != "software");
+    }
+
+    // Same order as Windows: discrete, integrated, unknown, software; primary first in a rank.
+    adapters.sort_by_key(|a| {
+        let rank = match a.kind.as_str() {
+            "discrete" => 0,
+            "integrated" => 1,
+            "unknown" => 2,
+            _ => 3,
+        };
+        (rank, if a.is_primary { 0 } else { 1 }, std::cmp::Reverse(a.vram_mb))
+    });
+    if !adapters.is_empty() && !adapters.iter().any(|a| a.is_primary) {
+        adapters[0].is_primary = true;
+    }
+    adapters
 }
 
 #[cfg(target_os = "windows")]
@@ -708,9 +880,37 @@ pub fn query_disk_space_mb(path: &Path) -> (u64, u64) {
     (0, 0)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 pub fn query_disk_space_mb(_path: &Path) -> (u64, u64) {
     (0, 0)
+}
+
+/// Linux: `statvfs` on the nearest existing ancestor (the scratch folder may not exist yet).
+#[cfg(target_os = "linux")]
+pub fn query_disk_space_mb(path: &Path) -> (u64, u64) {
+    use std::os::unix::ffi::OsStrExt;
+    let target = path
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let Ok(c_path) = std::ffi::CString::new(target.as_os_str().as_bytes()) else {
+        return (0, 0);
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return (0, 0);
+    }
+    statvfs_to_mb(st.f_bavail as u64, st.f_blocks as u64, st.f_frsize as u64)
+}
+
+/// `(free for unprivileged users, total)` in MiB; `f_bavail` excludes root-reserved blocks.
+#[cfg(any(target_os = "linux", test))]
+fn statvfs_to_mb(bavail: u64, blocks: u64, frsize: u64) -> (u64, u64) {
+    const MB: u128 = 1024 * 1024;
+    let free = (bavail as u128 * frsize as u128 / MB) as u64;
+    let total = (blocks as u128 * frsize as u128 / MB) as u64;
+    (free, total)
 }
 
 fn is_reparse_point_or_symlink(meta: &std::fs::Metadata) -> bool {
@@ -835,6 +1035,128 @@ pub fn collect_system_hardware_info() -> SystemHardwareInfo {
         undo_cache_used_bytes: usage.undo_cache_used_bytes,
         active_cpu_worker_threads: get_active_cpu_worker_threads(),
         startup_config,
+    }
+}
+
+#[cfg(test)]
+mod linux_hw_tests {
+    use super::*;
+
+    fn probe(name: &str, vendor: u32, device: u32, kind: &'static str, heap_mb: u64) -> LinuxAdapterProbe {
+        LinuxAdapterProbe {
+            name: name.to_string(),
+            vendor_id: vendor,
+            device_id: device,
+            kind,
+            device_local_bytes: heap_mb * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn sysfs_hex_ids_parse_with_or_without_prefix() {
+        assert_eq!(parse_sysfs_hex("0x1002\n"), Some(0x1002));
+        assert_eq!(parse_sysfs_hex("10de"), Some(0x10DE));
+        assert_eq!(parse_sysfs_hex("nope"), None);
+    }
+
+    #[test]
+    fn drm_cards_are_read_from_a_sysfs_tree() {
+        let root = std::env::temp_dir().join(format!("ink_fake_drm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |card: &str, file: &str, value: &str| {
+            let dir = root.join(card).join("device");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), value).unwrap();
+        };
+        write("card1", "vendor", "0x1002\n");
+        write("card1", "device", "0x73bf\n");
+        write("card1", "mem_info_vram_total", "17163091968\n");
+        write("card1", "boot_vga", "0\n");
+        write("card0", "vendor", "0x8086\n");
+        write("card0", "device", "0x4680\n");
+        write("card0", "boot_vga", "1\n");
+        // Connector entries and cards without a vendor file are ignored.
+        write("card0-DP-1", "vendor", "0x8086\n");
+        std::fs::create_dir_all(root.join("card7").join("device")).unwrap();
+
+        let cards = read_drm_cards(&root);
+        assert_eq!(
+            cards,
+            vec![
+                DrmCardInfo { vendor_id: 0x8086, device_id: 0x4680, vram_bytes: 0, boot_vga: true },
+                DrmCardInfo { vendor_id: 0x1002, device_id: 0x73bf, vram_bytes: 17_163_091_968, boot_vga: false },
+            ]
+        );
+        assert!(read_drm_cards(&root.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_prefers_sysfs_vram_marks_boot_vga_and_sorts_like_windows() {
+        let probes = vec![
+            probe("Intel(R) UHD Graphics 770", 0x8086, 0x4680, "integrated", 7800),
+            probe("AMD Radeon RX 6800", 0x1002, 0x73bf, "discrete", 16368),
+            probe("NVIDIA GeForce RTX 3060", 0x10DE, 0x2504, "discrete", 12288),
+            probe("NVIDIA GeForce RTX 3060", 0x10DE, 0x2504, "discrete", 12288), // second ICD
+            probe("llvmpipe (LLVM 15.0.7, 256 bits)", 0x10005, 0, "software", 32000),
+        ];
+        let cards = vec![
+            DrmCardInfo { vendor_id: 0x8086, device_id: 0x4680, vram_bytes: 0, boot_vga: true },
+            DrmCardInfo { vendor_id: 0x1002, device_id: 0x73bf, vram_bytes: 16 * 1024 * 1024 * 1024, boot_vga: false },
+        ];
+        let gpus = merge_linux_gpus(&probes, &cards);
+        let summary: Vec<(&str, &str, u64, bool)> = gpus
+            .iter()
+            .map(|g| (g.name.as_str(), g.kind.as_str(), g.vram_mb, g.is_primary))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("AMD Radeon RX 6800", "discrete", 16384, false),
+                ("NVIDIA GeForce RTX 3060", "discrete", 12288, false),
+                // Integrated: Vulkan's heap is system RAM, so no VRAM figure without sysfs.
+                ("Intel(R) UHD Graphics 770", "integrated", 0, true),
+            ]
+        );
+        assert_eq!(gpus[0].vendor, "AMD");
+        assert_eq!(gpus[1].vendor, "NVIDIA");
+        assert_eq!(gpus[2].vendor, "Intel");
+    }
+
+    #[test]
+    fn merge_keeps_a_lone_software_adapter_as_primary() {
+        let gpus = merge_linux_gpus(&[probe("llvmpipe (LLVM 15)", 0x10005, 0, "software", 2048)], &[]);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!((gpus[0].kind.as_str(), gpus[0].vram_mb, gpus[0].is_primary), ("software", 0, true));
+        assert_eq!(gpus[0].vendor, "Mesa");
+        assert!(merge_linux_gpus(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn statvfs_math_uses_fragment_size_and_does_not_overflow() {
+        assert_eq!(statvfs_to_mb(256, 1024, 4096), (1, 4));
+        assert_eq!(statvfs_to_mb(u64::MAX, u64::MAX, 4096).0, u64::MAX / 256);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_disk_space_and_gpu_detection_work_on_this_machine() {
+        let (free, total) = query_disk_space_mb(Path::new("/"));
+        assert!(total > 0 && free <= total, "statvfs(/) gave free={free} total={total}");
+        // A path that does not exist yet resolves to its nearest existing ancestor.
+        let (_, total_missing) = query_disk_space_mb(Path::new("/definitely/not/here/scratch"));
+        assert!(total_missing > 0);
+
+        let gpus = detect_gpus();
+        for g in &gpus {
+            assert!(!g.name.is_empty());
+            assert!(["discrete", "integrated", "software", "unknown"].contains(&g.kind.as_str()));
+            eprintln!("[detect_gpus] {g:?}");
+        }
+        assert!(gpus.is_empty() || gpus.iter().filter(|g| g.is_primary).count() == 1);
+        if std::env::var_os("CI").is_some() {
+            assert!(!gpus.is_empty(), "lavapipe should be listed on CI");
+        }
     }
 }
 

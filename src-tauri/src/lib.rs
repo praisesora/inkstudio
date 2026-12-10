@@ -15,10 +15,13 @@ mod recovery;
 mod save_dialog;
 mod scratch_disk;
 mod server;
+mod system_fonts;
 mod system_perf;
 mod tablet_input;
 mod timelapse;
 mod wic_codec;
+#[cfg(any(target_os = "linux", test))]
+mod xdg_dirs;
 
 use server::{
     download_cloudflared as server_download_cloudflared, get_local_ip, get_server_status,
@@ -2661,6 +2664,15 @@ async fn get_system_hardware_info() -> Result<system_perf::SystemHardwareInfo, S
         .map_err(|e| format!("Failed to query system hardware info: {}", e))
 }
 
+/// Installed font family names for the Text tool, for WebViews without `queryLocalFonts`
+/// (WebKitGTK). Empty on platforms whose WebView has that API.
+#[tauri::command]
+async fn list_system_fonts() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(system_fonts::list_system_font_families)
+        .await
+        .map_err(|e| format!("Failed to list system fonts: {}", e))
+}
+
 #[tauri::command]
 async fn get_scratch_disk_usage() -> Result<system_perf::ScratchDiskUsageReport, String> {
     tokio::task::spawn_blocking(system_perf::collect_scratch_disk_usage)
@@ -3365,6 +3377,7 @@ pub fn run() {
             os_hotkeys_sync,
             os_hotkeys_stop,
             get_system_hardware_info,
+            list_system_fonts,
             get_scratch_disk_usage,
             apply_performance_config,
             purge_unused_scratch_files,

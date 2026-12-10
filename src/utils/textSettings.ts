@@ -1,5 +1,6 @@
 import { TextSettings } from '../types/editor';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from './safeStorage';
+import { isTauriEnvironment } from './tauriEnv';
 
 export const TEXT_SETTINGS_STORAGE_KEY = 'ink_studio_text_settings';
 
@@ -285,7 +286,20 @@ export async function queryInstalledSystemFonts(): Promise<string[]> {
       queryLocalFonts?: () => Promise<Array<{ family?: string }>>;
     }
   ).queryLocalFonts;
-  if (typeof queryLocalFonts !== 'function') return [];
+  if (typeof queryLocalFonts !== 'function') {
+    // WebKitGTK (Linux) has no Local Font Access API: ask the Rust side (Fontconfig dirs).
+    if (!isTauriEnvironment()) return [];
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const families = await invoke<string[]>('list_system_fonts');
+      cachedSystemFonts = Array.isArray(families)
+        ? families.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+        : [];
+      return cachedSystemFonts;
+    } catch {
+      return [];
+    }
+  }
   try {
     const fonts = await queryLocalFonts();
     const families = new Set<string>();

@@ -77,6 +77,20 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Pure-Rust image codecs where Windows WIC is unavailable (JPEG encode, JPEG/WebP/BMP/GIF/ICO/TIFF decode).
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "ico", "tiff"] }
+
+# Linux system services. gtk/gio match the versions Tauri already links (Cargo.lock gtk 0.19.0,
+# gio 0.22.11), so no second gtk-sys (`links = "gtk-3"`) enters the build.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+gio = "0.22"
+libc = "0.2"
+# XDG Desktop Portal file dialogs: libdbus is loaded at run time, no gtk-sys, no zbus.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+fontdb = "0.24"
+
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"

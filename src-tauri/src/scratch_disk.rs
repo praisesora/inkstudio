@@ -221,7 +221,92 @@ pub fn get_scratch_base_dir() -> PathBuf {
             return custom.join("inkstudio_scratch");
         }
     }
+    default_scratch_base_dir()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_scratch_base_dir() -> PathBuf {
     std::env::temp_dir().join("inkstudio_scratch")
+}
+
+/// Linux keeps scratch tiles off `/tmp`, which is often a RAM-backed `tmpfs`: spilling tiles
+/// there under memory pressure would only hasten an OOM kill. Resolved once per process.
+#[cfg(target_os = "linux")]
+fn default_scratch_base_dir() -> PathBuf {
+    static DEFAULT_BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DEFAULT_BASE
+        .get_or_init(|| {
+            let uid = unsafe { libc::getuid() };
+            resolve_linux_scratch_base(
+                crate::xdg_dirs::app_cache_dir(),
+                uid,
+                |dir| crate::xdg_dirs::ensure_private_dir(dir, uid),
+                std::env::temp_dir(),
+            )
+        })
+        .clone()
+}
+
+/// Order: `$XDG_CACHE_HOME`/`~/.cache` app folder, then a private per-UID folder on the
+/// disk-backed `/var/tmp`, and only then the system temp dir. `inkstudio_undo` sits next to
+/// the returned folder (see `system_perf::get_undo_cache_base_dir`), so each candidate's parent
+/// is per-user too.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_scratch_base(
+    cache_dir: Option<PathBuf>,
+    uid: u32,
+    var_tmp_usable: impl FnOnce(&std::path::Path) -> bool,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    if let Some(cache) = cache_dir {
+        return cache.join("inkstudio_scratch");
+    }
+    let var_tmp = crate::xdg_dirs::var_tmp_user_dir(uid);
+    if var_tmp_usable(&var_tmp) {
+        return var_tmp.join("inkstudio_scratch");
+    }
+    temp_dir.join("inkstudio_scratch")
+}
+
+#[cfg(test)]
+mod linux_scratch_base_tests {
+    use super::resolve_linux_scratch_base;
+    use std::path::PathBuf;
+
+    #[test]
+    fn prefers_xdg_cache_folder() {
+        let base = resolve_linux_scratch_base(
+            Some(PathBuf::from("/home/u/.cache/com.inkstudio.app")),
+            1000,
+            |_| panic!("/var/tmp must not be probed when a cache dir exists"),
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(base, PathBuf::from("/home/u/.cache/com.inkstudio.app/inkstudio_scratch"));
+    }
+
+    #[test]
+    fn without_home_uses_private_var_tmp_folder() {
+        let base = resolve_linux_scratch_base(None, 1000, |_| true, PathBuf::from("/tmp"));
+        assert_eq!(base, PathBuf::from("/var/tmp/inkstudio_1000/inkstudio_scratch"));
+        assert!(!base.starts_with("/tmp"));
+    }
+
+    #[test]
+    fn falls_back_to_temp_dir_only_when_var_tmp_is_unsafe() {
+        let base = resolve_linux_scratch_base(None, 1000, |_| false, PathBuf::from("/tmp"));
+        assert_eq!(base, PathBuf::from("/tmp/inkstudio_scratch"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_base_is_not_in_tmp_when_home_is_set() {
+        if std::env::var_os("HOME").is_none() {
+            return;
+        }
+        let base = super::default_scratch_base_dir();
+        assert!(!base.starts_with(std::env::temp_dir()), "scratch base {base:?} is in temp dir");
+        assert!(base.ends_with("inkstudio_scratch"));
+    }
 }
 
 const MAX_UNCOMPRESSED_TILE_BYTES: usize = 4 * 1024 * 1024; // 4 MB max per 256x256 tile
