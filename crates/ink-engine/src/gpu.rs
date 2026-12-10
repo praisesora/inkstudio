@@ -5291,6 +5291,7 @@ mod startup_resilience_tests {
             renderer.composition_mode_label(),
             elapsed_ms
         );
+        #[cfg(target_os = "windows")]
         assert!(
             renderer
                 .adapter_name()
@@ -5298,6 +5299,14 @@ mod startup_resilience_tests {
                 .contains("basic render")
                 || renderer.composition_mode_label().contains("WARP"),
             "Expected Microsoft Basic Render Driver (WARP), got '{}' ({})",
+            renderer.adapter_name(),
+            renderer.composition_mode_label()
+        );
+        // Linux: Mesa lavapipe, the software Vulkan driver (adapter name "llvmpipe ...").
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            renderer.is_software_adapter(),
+            "Expected a software Vulkan adapter (lavapipe), got '{}' ({})",
             renderer.adapter_name(),
             renderer.composition_mode_label()
         );

@@ -3289,7 +3289,14 @@ fn test_phase1_vram_pool_bounded_growth_lazy_mask_shrink_and_in_place_budget() {
         id_before_budget,
         "Budget increase on small-start pool must update max_grow_capacity in-place without reallocation"
     );
-    assert!(renderer.tile_pool().max_grow_capacity() >= 1024);
+    // A software adapter (WARP / lavapipe) keeps its 64 MiB cap however high the budget goes.
+    if renderer.is_software_adapter() {
+        let cap_slots = crate::gpu::SOFTWARE_ADAPTER_VRAM_CAP_BYTES
+            / crate::memory::gpu_pool::ATLAS_SLOT_BYTES as u64;
+        assert!(u64::from(renderer.tile_pool().max_grow_capacity()) <= cap_slots);
+    } else {
+        assert!(renderer.tile_pool().max_grow_capacity() >= 1024);
+    }
 
     // 5. GpuRenderer::set_vram_budget shrinks cleanly below allocated capacity AND preserves mipmap_pipeline
     {
