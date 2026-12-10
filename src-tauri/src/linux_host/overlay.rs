@@ -382,7 +382,9 @@ mod tests {
         let ctx = glib::MainContext::default();
         pump_until(&ctx, "the first repaint", || !queued.load(Ordering::Acquire));
         assert_eq!(store.lock().unwrap().pending, None, "the changed area went to queue_draw_area");
-        assert_eq!((store.lock().unwrap().width, store.lock().unwrap().height), (16, 8));
+        // One guard: locking the store twice in one statement would deadlock this thread.
+        let size = store.lock().map(|s| (s.width, s.height)).unwrap();
+        assert_eq!(size, (16, 8));
 
         // From another thread (the render thread) the request waits for the main loop.
         let render_sink = OverlaySink::new(Arc::clone(&store), Arc::clone(&queued));
