@@ -422,6 +422,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   // Settings Modal — Modifier Keys Tab
   // =========================================================================
   'Modifier Key Settings': 'Ajustes de las teclas modificadoras',
+  'On many Linux desktops (KDE Plasma, Xfce, Cinnamon, MATE) Alt + drag moves the whole window, so the canvas never receives it. Change the window-move modifier to Super (Meta) in your desktop settings, or assign the action to a different key here.': 'En muchos escritorios Linux (KDE Plasma, Xfce, Cinnamon, MATE), Alt + arrastrar mueve toda la ventana, así que el lienzo nunca lo recibe. Cambia el modificador para mover ventanas a Super (Meta) en los ajustes de tu escritorio, o asigna la acción a otra tecla aquí.',
   'Configure hold-to-act keys, mouse buttons, stylus barrel buttons, and scroll wheel':
     'Configura las teclas de acción mantenida, los botones del ratón, los botones laterales del lápiz y la rueda de desplazamiento',
   'Modifier keys reset to defaults': 'Teclas modificadoras restablecidas a los valores predeterminados',
@@ -482,6 +483,9 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Failed to check for updates': 'No se pudieron buscar actualizaciones',
   'Check for Updates': 'Buscar actualizaciones',
   'View Update': 'Ver la actualización',
+  'A new version of Ink Studio is available': 'Hay una nueva versión de Ink Studio disponible',
+  'Open GitHub Releases': 'Abrir GitHub Releases',
+  'This copy of Ink Studio is managed by your package manager. Download the new version from GitHub Releases.': 'Esta copia de Ink Studio la gestiona tu gestor de paquetes. Descarga la nueva versión desde GitHub Releases.',
   'View Progress': 'Ver el progreso',
   'Automatically check for updates on startup': 'Buscar actualizaciones automáticamente al iniciar',
   'What\'s New in v{version}': 'Novedades de la versión v{version}',
@@ -976,6 +980,10 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Always Sharp (Nearest)': 'Siempre nítido (vecino más cercano)',
   'Desktop Graphics API': 'API gráfica de escritorio',
   'Interface Graphics API (ANGLE)': 'API gráfica de la interfaz (ANGLE)',
+  'Interface Renderer (WebKit)': 'Renderizador de la interfaz (WebKit)',
+  'WebKit DMA-BUF Renderer': 'Renderizador DMA-BUF de WebKit',
+  'Disable DMA-BUF (NVIDIA Wayland fix)': 'Desactivar DMA-BUF (solución para NVIDIA en Wayland)',
+  'Disabling DMA-BUF fixes a blank or flickering window on NVIDIA drivers under Wayland. The WEBKIT_DISABLE_DMABUF_RENDERER environment variable, when set, takes priority. Applies after a restart.': 'Desactivar DMA-BUF corrige una ventana en blanco o con parpadeo con los controladores de NVIDIA en Wayland. Si la variable de entorno WEBKIT_DISABLE_DMABUF_RENDERER está definida, tiene prioridad. Se aplica tras reiniciar.',
   'Auto (OS Default)': 'Automático (predeterminado del sistema)',
   'WARP (Software)': 'WARP (software)',
   'CPU (Compatibility)': 'CPU (compatibilidad)',

@@ -12,6 +12,8 @@ import { updaterService } from '../updaterService';
 const mockCheck = vi.fn();
 const mockRelaunch = vi.fn();
 const mockGetVersion = vi.fn();
+const mockInvoke = vi.fn();
+const mockOpenUrl = vi.fn();
 
 vi.mock('@tauri-apps/plugin-updater', () => ({
   check: (...args: unknown[]) => mockCheck(...args),
@@ -23,6 +25,14 @@ vi.mock('@tauri-apps/plugin-process', () => ({
 
 vi.mock('@tauri-apps/api/app', () => ({
   getVersion: (...args: unknown[]) => mockGetVersion(...args),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+vi.mock('@tauri-apps/plugin-opener', () => ({
+  openUrl: (...args: unknown[]) => mockOpenUrl(...args),
 }));
 
 interface MockUpdateHandle {
@@ -83,6 +93,11 @@ describe('updaterService & useUpdaterStore', () => {
     mockRelaunch.mockReset();
     mockGetVersion.mockReset();
     mockGetVersion.mockResolvedValue('1.0.0');
+    mockInvoke.mockReset();
+    // Windows / AppImage default: the updater may replace the installation.
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === 'can_self_update' ? true : undefined));
+    mockOpenUrl.mockReset();
+    mockOpenUrl.mockResolvedValue(undefined);
     mockRelaunch.mockResolvedValue(undefined);
 
     useUiStore.reset();
@@ -300,5 +315,31 @@ describe('updaterService & useUpdaterStore', () => {
     expect(useUpdaterStore.getState().isModalOpen).toBe(false);
     expect(useUpdaterStore.getState().isBannerDismissed).toBe(true);
     expect(selectIsAnyModalOpen(useUiStore.getState())).toBe(false);
+  });
+  it('links to GitHub Releases instead of self-updating a package-manager install', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === 'can_self_update' ? false : undefined));
+    const update = createMockUpdate({ version: '1.4.0' });
+    mockCheck.mockResolvedValueOnce(update);
+
+    // The new version is still found and announced.
+    expect(await updaterService.checkForUpdates({ silent: true })).toBe(true);
+    expect(useUpdaterStore.getState().status).toBe('available');
+    expect(useUpdaterStore.getState().availableVersion).toBe('1.4.0');
+    expect(useUpdaterStore.getState().canSelfUpdate).toBe(false);
+
+    // "Install" opens the release page and never downloads or relaunches.
+    expect(await updaterService.downloadAndInstallUpdate()).toBe(false);
+    expect(update.downloadAndInstall).not.toHaveBeenCalled();
+    expect(mockRelaunch).not.toHaveBeenCalled();
+    expect(mockOpenUrl).toHaveBeenCalledWith('https://github.com/praisesora/inkstudio/releases/latest');
+    expect(useUpdaterStore.getState().status).toBe('available');
+  });
+
+  it('keeps self-update on when the host answers true or lacks the command', async () => {
+    expect(await updaterService.resolveSelfUpdateCapability()).toBe(true);
+    await updaterService.resetUpdaterService();
+    mockInvoke.mockRejectedValue(new Error('unknown command can_self_update'));
+    expect(await updaterService.resolveSelfUpdateCapability()).toBe(true);
+    expect(useUpdaterStore.getState().canSelfUpdate).toBe(true);
   });
 });

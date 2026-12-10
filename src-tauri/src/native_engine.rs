@@ -3291,6 +3291,9 @@ mod linux_host;
 pub use linux_host::webkit::prepare_environment as prepare_linux_webkit_environment;
 
 #[cfg(target_os = "linux")]
+pub use linux_host::capture::capture_app_window as capture_linux_app_window;
+
+#[cfg(target_os = "linux")]
 #[allow(unused_imports)]
 pub use linux_host::{
     barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,

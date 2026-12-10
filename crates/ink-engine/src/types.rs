@@ -625,6 +625,11 @@ pub struct ScratchpadStrokeInput {
 /// Reply channel for offscreen GPU RGBA8 image renders (`(width, height, rgba8)`).
 pub type Rgba8ImageReply = crossbeam_channel::Sender<Result<(u32, u32, Vec<u8>), String>>;
 
+/// Reply channel for [`EngineCommand::CaptureViewportFrame`]: `(width, height, bgra8)`, rows
+/// tightly packed (`width * 4` bytes), opaque.
+#[cfg(target_os = "linux")]
+pub type ViewportFrameReply = crossbeam_channel::Sender<Result<(u32, u32, Vec<u8>), String>>;
+
 /// Typed control commands sent from the host UI/window layer into `ink-engine`.
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
@@ -809,6 +814,11 @@ pub enum EngineCommand {
     /// (enabled only when multiplayer collaboration is connected, avoiding per-stroke cloning &
     /// JSON serialization overhead during solo sketching).
     SetCollabPointsEnabled(bool),
+    /// Linux: copies the canvas viewport frame as shown on screen (camera, matte, overlays,
+    /// cursor) into RAM, for the time-lapse "app window" capture. The GPU renderer reads back
+    /// the next frame it renders (and schedules one); the CPU renderer copies its last frame.
+    #[cfg(target_os = "linux")]
+    CaptureViewportFrame { reply: ViewportFrameReply },
     /// Requests a graceful shutdown of the engine thread.
     Shutdown,
 }

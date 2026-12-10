@@ -22,6 +22,11 @@ export interface UpdaterStoreState {
   errorMessage: string | null;
   isBannerDismissed: boolean;
   isModalOpen: boolean;
+  /**
+   * `false` when this installation cannot replace itself (Linux `.deb` / `.rpm`): the UI then
+   * links to the GitHub release instead of downloading and installing.
+   */
+  canSelfUpdate: boolean;
 }
 
 const createInitialUpdaterState = (): UpdaterStoreState => ({
@@ -36,6 +41,7 @@ const createInitialUpdaterState = (): UpdaterStoreState => ({
   errorMessage: null,
   isBannerDismissed: false,
   isModalOpen: false,
+  canSelfUpdate: true,
 });
 
 export const useUpdaterStore = createStore<UpdaterStoreState>(createInitialUpdaterState);

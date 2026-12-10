@@ -51,6 +51,7 @@ import { hitTestEditableVectorLayer } from '../../utils/vectorLayerRenderer';
 import { extractPersistableTextStyle, normalizeTextSettings } from '../../utils/textSettings';
 import { useToolStore, toolStoreActions } from '../../stores';
 import { t } from '../../i18n';
+import { liquifyNeedsGpuMessage } from '../../utils/nativeGpuApi';
 import { PushHistoryStepFn } from './types';
 
 export type EyedropperSampleRadius = 0 | 1 | 2 | 5;
@@ -1012,7 +1013,7 @@ export function useShapeAndFillTools({
               cancelAnimationFrame(liquifyRafIdRef.current);
               liquifyRafIdRef.current = null;
             }
-            showToast?.(t('Liquify needs the graphics card (DirectX 12). It is not available in CPU Compatibility Mode.'));
+            showToast?.(liquifyNeedsGpuMessage());
           });
 
         const mode = liquifySettings.mode;

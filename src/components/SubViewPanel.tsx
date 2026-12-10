@@ -63,6 +63,7 @@ import {
 } from '../utils/subViewEngine';
 import { computePerceptualLuminanceByte } from '../utils/valueCheck';
 import { isImeComposing, t as translate, tc as translateCtx, useI18n } from '../i18n';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 
 export type { PixelCoord };
 export { subViewPointToImagePixel, computeSubViewFitZoom };
@@ -632,7 +633,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         if (!ctx) return;
 
         const { width: sw, height: sh } = stageSizeRef.current;
-        const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+        const dpr = Math.min(2, getEffectivePhysicalDpr());
         const targetW = Math.max(1, Math.round(sw * dpr));
         const targetH = Math.max(1, Math.round(sh * dpr));
         if (display.width !== targetW || display.height !== targetH) {

@@ -125,7 +125,7 @@ pub use types::{
 };
 #[cfg(target_os = "linux")]
 pub use types::{
-    ExternalFrame, ExternalFrameSink, FrameDirtyRect, LinuxRawSurfaceHandles,
+    ExternalFrame, ExternalFrameSink, FrameDirtyRect, LinuxRawSurfaceHandles, ViewportFrameReply,
 };
 
 /// Serializes DX12 GPU test device allocations across all test modules so default parallel

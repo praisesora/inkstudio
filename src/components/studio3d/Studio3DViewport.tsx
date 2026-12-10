@@ -51,6 +51,7 @@ import { studio3DStoreActions, useStudio3DStore } from '../../stores/useStudio3D
 import { toolStoreActions } from '../../stores/useToolStore';
 import { CanvasColorMode } from '../../types/editor';
 import { useI18n } from '../../i18n';
+import { getEffectivePhysicalDpr } from '../../utils/interfaceScale';
 
 export interface Studio3DSnapshotOptions {
   width?: number;
@@ -106,7 +107,7 @@ function getShadowMapSize(quality: Studio3DQuality): number {
 }
 
 function getTargetDpr(quality: Studio3DQuality): number {
-  const native = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const native = getEffectivePhysicalDpr();
   if (quality === 'low') return 1;
   if (quality === 'medium') return Math.min(native, 1.5);
   return Math.min(native, 2.0);

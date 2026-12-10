@@ -893,6 +893,7 @@ export function useDocumentLifecycle({
       prev.renderBackend !== newSettings.renderBackend ||
       prev.gpuPowerPreference !== newSettings.gpuPowerPreference ||
       prev.desktopGraphicsApi !== newSettings.desktopGraphicsApi ||
+      prev.webkitDmabufRenderer !== newSettings.webkitDmabufRenderer ||
       prev.scratchDiskPath !== newSettings.scratchDiskPath ||
       prev.scratchDiskCompression !== newSettings.scratchDiskCompression ||
       prev.cpuWorkerThreads !== newSettings.cpuWorkerThreads

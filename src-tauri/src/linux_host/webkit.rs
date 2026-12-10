@@ -3,12 +3,19 @@
 /// Decides whether to set `WEBKIT_DISABLE_DMABUF_RENDERER=1` before any web view exists.
 /// The DMA-BUF renderer shows blank or flickering windows on NVIDIA's proprietary driver
 /// under Wayland, and after a crash at GPU start-up (the CPU fallback launch) it is not
-/// worth the risk either. A value the user set is always kept.
-pub fn should_disable_dmabuf(user_value: Option<&str>, nvidia_driver: bool, wayland_session: bool, gpu_crash_fallback: bool) -> bool {
+/// worth the risk either. `setting_disables` is the Performance setting
+/// (`webkitDmabuf: "disable"`). A value the user set in the environment is always kept.
+pub fn should_disable_dmabuf(
+    user_value: Option<&str>,
+    setting_disables: bool,
+    nvidia_driver: bool,
+    wayland_session: bool,
+    gpu_crash_fallback: bool,
+) -> bool {
     if user_value.is_some() {
         return false;
     }
-    (nvidia_driver && wayland_session) || gpu_crash_fallback
+    setting_disables || (nvidia_driver && wayland_session) || gpu_crash_fallback
 }
 
 /// `WAYLAND_DISPLAY` set (or `XDG_SESSION_TYPE=wayland`) and not forced to X11 via
@@ -25,8 +32,8 @@ pub fn is_wayland_session(wayland_display: Option<&str>, session_type: Option<&s
 }
 
 /// Applies the DMA-BUF decision to the process environment. Call before `tauri::Builder`
-/// (no threads, no web views yet).
-pub fn prepare_environment(gpu_crash_fallback: bool) {
+/// (no threads, no web views yet). `webkit_dmabuf` is the persisted Performance setting.
+pub fn prepare_environment(gpu_crash_fallback: bool, webkit_dmabuf: &str) {
     let var = |k: &str| std::env::var(k).ok();
     let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
     let wayland = is_wayland_session(
@@ -34,7 +41,13 @@ pub fn prepare_environment(gpu_crash_fallback: bool) {
         var("XDG_SESSION_TYPE").as_deref(),
         var("GDK_BACKEND").as_deref(),
     );
-    if should_disable_dmabuf(var("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(), nvidia, wayland, gpu_crash_fallback) {
+    if should_disable_dmabuf(
+        var("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(),
+        webkit_dmabuf == "disable",
+        nvidia,
+        wayland,
+        gpu_crash_fallback,
+    ) {
         // Main thread, before any other thread or web view exists.
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
@@ -62,12 +75,18 @@ mod tests {
 
     #[test]
     fn dmabuf_renderer_is_disabled_only_for_nvidia_wayland_or_the_crash_fallback() {
-        assert!(should_disable_dmabuf(None, true, true, false));
-        assert!(!should_disable_dmabuf(None, true, false, false), "NVIDIA on X11 is fine");
-        assert!(!should_disable_dmabuf(None, false, true, false), "Mesa on Wayland is fine");
-        assert!(should_disable_dmabuf(None, false, false, true), "crash fallback launch");
-        assert!(!should_disable_dmabuf(Some("0"), true, true, true), "the user's value wins");
-        assert!(!should_disable_dmabuf(Some(""), true, true, true));
+        assert!(should_disable_dmabuf(None, false, true, true, false));
+        assert!(!should_disable_dmabuf(None, false, true, false, false), "NVIDIA on X11 is fine");
+        assert!(!should_disable_dmabuf(None, false, false, true, false), "Mesa on Wayland is fine");
+        assert!(should_disable_dmabuf(None, false, false, false, true), "crash fallback launch");
+        assert!(!should_disable_dmabuf(Some("0"), false, true, true, true), "the user's value wins");
+        assert!(!should_disable_dmabuf(Some(""), false, true, true, true));
+    }
+
+    #[test]
+    fn dmabuf_setting_disables_the_renderer_unless_the_environment_says_otherwise() {
+        assert!(should_disable_dmabuf(None, true, false, false, false), "setting alone");
+        assert!(!should_disable_dmabuf(Some("0"), true, false, false, false), "env var wins over the setting");
     }
 
     #[test]

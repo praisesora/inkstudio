@@ -364,6 +364,16 @@ impl EngineThreadState {
             EngineCommand::RemoteNotifyTileDelta { .. } => {
                 self.dirty = true;
             }
+            // The CPU frame is always current: hand over a copy of the last one.
+            #[cfg(target_os = "linux")]
+            EngineCommand::CaptureViewportFrame { reply } => {
+                let res = match self.cpu.as_ref() {
+                    Some(cpu) if self.visible => cpu_frame_to_bgra(&cpu.viewport.canvas, cpu.frame_size()),
+                    Some(_) => Err("The canvas is not visible".to_string()),
+                    None => Err("The canvas renderer is not ready".to_string()),
+                };
+                let _ = reply.send(res);
+            }
             other => return Some(other),
         }
         None
@@ -1315,4 +1325,32 @@ fn downscale_box_rgba(src: &[u8], sw: u32, sh: u32, max_dim: u32) -> (u32, u32, 
         }
     }
     (dw, dh, out)
+}
+
+/// The CPU frame (`0xAARRGGBB` words, `w * h`) as tightly packed opaque BGRA bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn cpu_frame_to_bgra(canvas: &[u32], (w, h): (u32, u32)) -> Result<(u32, u32, Vec<u8>), String> {
+    let n = w as usize * h as usize;
+    if n == 0 || canvas.len() < n {
+        return Err("The canvas has not been drawn yet".to_string());
+    }
+    let mut out = Vec::with_capacity(n * 4);
+    for &px in &canvas[..n] {
+        out.extend_from_slice(&(px | 0xFF00_0000).to_le_bytes());
+    }
+    Ok((w, h, out))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod viewport_capture_tests {
+    use super::cpu_frame_to_bgra;
+
+    #[test]
+    fn cpu_frame_becomes_opaque_bgra_bytes() {
+        let (w, h, bgra) = cpu_frame_to_bgra(&[0x0011_2233, 0x80AA_BBCC], (2, 1)).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(bgra, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF]);
+        assert!(cpu_frame_to_bgra(&[], (0, 0)).is_err());
+        assert!(cpu_frame_to_bgra(&[1], (2, 2)).is_err(), "short buffer");
+    }
 }

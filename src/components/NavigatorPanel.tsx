@@ -44,6 +44,7 @@ import {
 } from '../hooks/useCanvasNavigation';
 import { IconButton, ScrubSlider, SegmentedControl, type ScrubSliderHandle } from './ui';
 import { useI18n } from '../i18n';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 
 // Stable per-object ids for the Navigator's layer signature: layer sub-objects (styles,
 // adjustment data, text, vector strokes, …) are replaced immutably on change, so their identity
@@ -417,7 +418,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         if (!ctx) return;
 
         const m = metricsRef.current;
-        const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+        const dpr = Math.min(2, getEffectivePhysicalDpr());
         const targetW = Math.max(1, Math.round(m.stageW * dpr));
         const targetH = Math.max(1, Math.round(m.stageH * dpr));
         if (overlay.width !== targetW || overlay.height !== targetH) {

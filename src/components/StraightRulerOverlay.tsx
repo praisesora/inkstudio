@@ -10,6 +10,7 @@ import {
   snapAngleToStep,
 } from '../utils/straightRulerMath';
 import { useI18n } from '../i18n';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 
 interface StraightRulerOverlayProps {
   ruler: StraightRuler;
@@ -110,7 +111,7 @@ export const StraightRulerOverlay: React.FC<StraightRulerOverlayProps> = ({
     if (!canvas || !viewport) return;
 
     const vRect = viewport.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = getEffectivePhysicalDpr();
     const targetW = Math.max(1, Math.round(vRect.width * dpr));
     const targetH = Math.max(1, Math.round(vRect.height * dpr));
     if (canvas.width !== targetW || canvas.height !== targetH) {

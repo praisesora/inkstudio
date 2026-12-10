@@ -194,6 +194,87 @@ fn cpu_renderer_presents_viewport_frames_into_an_external_sink() {
 }
 
 #[test]
+fn capture_helpers_pick_copy_src_and_pack_bgra_rows() {
+    use wgpu::{TextureFormat as F, TextureUsages as U};
+    assert_eq!(crate::gpu::linux_swapchain_usage(U::RENDER_ATTACHMENT), U::RENDER_ATTACHMENT);
+    assert_eq!(
+        crate::gpu::linux_swapchain_usage(U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST),
+        U::RENDER_ATTACHMENT | U::COPY_SRC
+    );
+    // Two 1-pixel rows padded to 8 bytes; alpha is forced opaque.
+    let rows = [1u8, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9];
+    assert_eq!(
+        crate::gpu::readback_rows_to_bgra(&rows, 1, 2, 8, F::Bgra8UnormSrgb).unwrap(),
+        vec![1, 2, 3, 255, 5, 6, 7, 255]
+    );
+    assert_eq!(
+        crate::gpu::readback_rows_to_bgra(&rows, 1, 2, 8, F::Rgba8Unorm).unwrap(),
+        vec![3, 2, 1, 255, 7, 6, 5, 255]
+    );
+    assert!(crate::gpu::readback_rows_to_bgra(&rows, 1, 2, 8, F::Rgba16Float).is_err());
+    assert!(crate::gpu::readback_rows_to_bgra(&rows[..10], 1, 2, 8, F::Bgra8Unorm).is_err());
+}
+
+#[test]
+fn gpu_viewport_capture_reads_back_the_next_rendered_frame() {
+    let _gpu = crate::lock_dx12_test();
+    let sink = Arc::new(RecordingSink::default());
+    let prefs = GpuInitPreferences { force_software_adapter: true, ..Default::default() };
+    let mut renderer = match GpuRenderer::new_with_options(
+        SurfaceTarget::ExternalFrame { sink: sink.clone(), width: 64, height: 32 },
+        128,
+        64,
+        64 * 1024 * 1024,
+        prefs,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Skipping viewport capture GPU test (no Vulkan adapter): {e}");
+            return;
+        }
+    };
+    let doc = red_doc(128, 64);
+    let display = CompositorDisplayConfig { show_checkerboard: false, ..Default::default() };
+    let cam = CameraState { pan_x: 64.0, pan_y: 32.0, zoom: 1.0, ..Default::default() };
+    let vp = ViewportRect { x_px: 0, y_px: 0, width_px: 64, height_px: 32, dpr: 1.0 };
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    renderer.request_viewport_capture(tx);
+    renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    let (w, h, bgra) = rx.try_recv().expect("answered by the rendered frame").expect("capture");
+    assert_eq!((w, h, bgra.len()), (64, 32, 64 * 32 * 4));
+    let o = (16 * 64 + 32) * 4;
+    assert!(bgra[o + 2] > 240 && bgra[o] < 16 && bgra[o + 1] < 16 && bgra[o + 3] == 255, "{:?}", &bgra[o..o + 4]);
+    assert!(!renderer.take_viewport_capture_redraw(), "no swapchain frame was skipped");
+    // The frame still reached the host, and a capture is one-shot.
+    assert_eq!(sink.frames().len(), 1);
+    renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn engine_capture_answers_on_an_idle_canvas() {
+    let _gpu = crate::lock_dx12_test();
+    for prefs in [
+        GpuInitPreferences { force_cpu_renderer: true, ..Default::default() },
+        GpuInitPreferences { force_software_adapter: true, ..Default::default() },
+    ] {
+        let sink = Arc::new(RecordingSink::default());
+        let handle = spawn_external_engine(sink.clone(), prefs);
+        assert!(!wait_for_frames(&sink, Duration::from_secs(20)).is_empty(), "first frame");
+        // Let the render loop go idle before asking: the capture must schedule its own frame.
+        std::thread::sleep(Duration::from_millis(300));
+        let res = handle.capture_viewport_frame(Duration::from_secs(10));
+        let backend = handle.diagnostics().backend;
+        handle.shutdown();
+        let (w, h, bgra) = res.unwrap_or_else(|e| panic!("capture on {backend}: {e}"));
+        assert_eq!((w, h, bgra.len()), (80, 48, 80 * 48 * 4), "{backend}");
+        // White paper at the viewport centre, opaque.
+        let o = (24 * 80 + 40) * 4;
+        assert!(bgra[o..o + 4].iter().all(|&c| c > 240), "{backend}: {:?}", &bgra[o..o + 4]);
+    }
+}
+
+#[test]
 fn window_target_never_falls_back_to_the_software_vulkan_rasterizer() {
     let _gpu = crate::lock_dx12_test();
     let sink = Arc::new(RecordingSink::default());

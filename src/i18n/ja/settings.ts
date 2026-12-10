@@ -422,6 +422,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   // Settings Modal — Modifier Keys Tab
   // =========================================================================
   'Modifier Key Settings': '修飾キー設定',
+  'On many Linux desktops (KDE Plasma, Xfce, Cinnamon, MATE) Alt + drag moves the whole window, so the canvas never receives it. Change the window-move modifier to Super (Meta) in your desktop settings, or assign the action to a different key here.': '多くのLinuxデスクトップ（KDE Plasma、Xfce、Cinnamon、MATE）では Alt + ドラッグでウィンドウ全体が移動するため、キャンバスに届きません。デスクトップの設定でウィンドウ移動の修飾キーを Super (Meta) に変更するか、ここで別のキーに操作を割り当ててください。',
   'Configure hold-to-act keys, mouse buttons, stylus barrel buttons, and scroll wheel':
     '長押しキー、マウスボタン、ペンサイドスイッチ、マウスホイールの動作を設定します',
   'Modifier keys reset to defaults': '修飾キー設定を初期設定に戻しました',
@@ -482,6 +483,9 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Failed to check for updates': 'アップデートの確認に失敗しました',
   'Check for Updates': 'アップデートを確認',
   'View Update': '詳細を表示',
+  'A new version of Ink Studio is available': 'Ink Studio の新しいバージョンがあります',
+  'Open GitHub Releases': 'GitHub Releases を開く',
+  'This copy of Ink Studio is managed by your package manager. Download the new version from GitHub Releases.': 'この Ink Studio はパッケージマネージャーで管理されています。新しいバージョンは GitHub Releases からダウンロードしてください。',
   'View Progress': '進捗を表示',
   'Automatically check for updates on startup': '起動時にアップデートを自動確認する',
   'What\'s New in v{version}': 'v{version} の新機能',
@@ -976,6 +980,10 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Always Sharp (Nearest)': '常にシャープ（ニアレスト）',
   'Desktop Graphics API': 'デスクトップ描画API',
   'Interface Graphics API (ANGLE)': 'インターフェース描画API (ANGLE)',
+  'Interface Renderer (WebKit)': 'インターフェースレンダラー (WebKit)',
+  'WebKit DMA-BUF Renderer': 'WebKit DMA-BUFレンダラー',
+  'Disable DMA-BUF (NVIDIA Wayland fix)': 'DMA-BUFを無効化（NVIDIA + Waylandの不具合対策）',
+  'Disabling DMA-BUF fixes a blank or flickering window on NVIDIA drivers under Wayland. The WEBKIT_DISABLE_DMABUF_RENDERER environment variable, when set, takes priority. Applies after a restart.': 'DMA-BUFを無効にすると、Wayland上のNVIDIAドライバーでウィンドウが真っ白になる・ちらつく問題が解消します。環境変数 WEBKIT_DISABLE_DMABUF_RENDERER が設定されている場合はそちらが優先されます。再起動後に反映されます。',
   'Auto (OS Default)': '自動（OS標準）',
   'WARP (Software)': 'WARP（ソフトウェア）',
   'CPU (Compatibility)': 'CPU（互換モード）',

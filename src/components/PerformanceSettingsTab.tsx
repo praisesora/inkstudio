@@ -24,6 +24,7 @@ import {
   RenderBackend,
   ScratchDiskCompression,
   ViewportResolutionScale,
+  WebkitDmabufMode,
 } from '../types/settings';
 import {
   GPU_TEXTURE_POOL_CONFIGS,
@@ -36,6 +37,7 @@ import {
   computeRecommendedSettings,
   memoryMbToPercent,
   memoryPercentToMb,
+  nativeEngineGenericName,
   performanceManager,
 } from '../utils/performanceManager';
 import { useI18n } from '../i18n';
@@ -278,10 +280,11 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
 
   const needsRestart = performanceManager.needsRestartForDesktopGpuFlags(settings);
   // Without a mounted canvas (Home screen) telemetry only has the generic 'Native DX12 Engine'
+  // ('Native Vulkan Engine' on Linux)
   // label, so show the adapter the engine reported instead.
   const telemetryRendererName = telemetry?.compositor?.rendererName;
   const activeRendererName =
-    (telemetryRendererName && telemetryRendererName !== 'Native DX12 Engine'
+    (telemetryRendererName && telemetryRendererName !== nativeEngineGenericName()
       ? telemetryRendererName
       : null) ||
     nativeAdapter?.name ||
@@ -707,7 +710,31 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
                 </select>
               </div>
 
-              {isDesktopTauri && (
+              {isDesktopTauri && hwInfo?.osPlatform === 'linux' && (
+                <div className="flex items-center justify-between gap-3">
+                  <span
+                    className="text-xs text-ui-primary"
+                    title={t(
+                      'Disabling DMA-BUF fixes a blank or flickering window on NVIDIA drivers under Wayland. The WEBKIT_DISABLE_DMABUF_RENDERER environment variable, when set, takes priority. Applies after a restart.'
+                    )}
+                  >
+                    {t('Interface Renderer (WebKit)')}
+                  </span>
+                  <select
+                    aria-label={t('WebKit DMA-BUF Renderer')}
+                    value={settings.webkitDmabufRenderer}
+                    onChange={(e) =>
+                      patchManual({ webkitDmabufRenderer: e.target.value as WebkitDmabufMode })
+                    }
+                    className="bg-ui-input text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default cursor-pointer"
+                  >
+                    <option value="auto">{t('Auto')}</option>
+                    <option value="disable">{t('Disable DMA-BUF (NVIDIA Wayland fix)')}</option>
+                  </select>
+                </div>
+              )}
+
+              {isDesktopTauri && hwInfo?.osPlatform !== 'linux' && (
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs text-ui-primary">{t('Interface Graphics API (ANGLE)')}</span>
                   <select

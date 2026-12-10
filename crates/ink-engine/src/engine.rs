@@ -710,6 +710,27 @@ impl EngineHandle {
             .map_err(|_| "Timed out waiting for GPU document flatten".to_string())?
     }
 
+    /// Linux: the canvas viewport frame as shown on screen, as `(width, height, bgra8)` with
+    /// tightly packed opaque rows. A GPU renderer reads back the next frame it renders, so an
+    /// idle canvas is redrawn once for it; the CPU renderer copies its last frame.
+    #[cfg(target_os = "linux")]
+    pub fn capture_viewport_frame(&self, timeout: Duration) -> Result<(u32, u32, Vec<u8>), String> {
+        if !self.is_running() {
+            return Err("Native engine is not running".to_string());
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.send_command(EngineCommand::CaptureViewportFrame { reply: tx });
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                Err("Timed out waiting for the canvas frame".to_string())
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                Err("The canvas renderer was reset before the frame was captured".to_string())
+            }
+        }
+    }
+
     /// Executes a GPU-accurate single-layer thumbnail render on the running DX12 render thread.
     pub fn render_layer_thumbnail_gpu(
         &self,
@@ -4310,6 +4331,18 @@ impl EngineThreadState {
                         self.dirty = true;
                     }
                 }
+                #[cfg(target_os = "linux")]
+                EngineCommand::CaptureViewportFrame { reply } => {
+                    if !(self.visible && self.viewport.width_px > 0 && self.viewport.height_px > 0) {
+                        let _ = reply.send(Err("The canvas is not visible".to_string()));
+                    } else if !self.renderer.is_present() {
+                        let _ = reply.send(Err("The canvas renderer is not ready".to_string()));
+                    } else {
+                        // Rendered (and read back) by the next frame, even on an idle canvas.
+                        self.renderer.request_viewport_capture(reply);
+                        self.dirty = true;
+                    }
+                }
                 EngineCommand::ResetActiveInteractions => {
                     let mut changed = false;
                     if let Some(ts) = self.pending_post_present_commit_ms.take() {
@@ -5410,6 +5443,11 @@ impl EngineThreadState {
 
         // Swapchain backbuffer has now been presented & released!
         self.inside_acquired_frame = false;
+        // A capture rendered offscreen left this frame unpresented: draw it on screen next.
+        #[cfg(target_os = "linux")]
+        if self.renderer.is_present() && self.renderer.take_viewport_capture_redraw() {
+            self.dirty = true;
+        }
         add_elapsed_ns(&self.perf_counters.ns_render, t_render);
         if let Some(renderer) = self.renderer.0.as_ref() {
             self.perf_counters
