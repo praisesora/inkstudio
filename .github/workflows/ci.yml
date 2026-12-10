@@ -70,5 +70,29 @@ jobs:
 
       # Runs even when a frontend test fails, so one run reports both suites.
       - name: Rust tests
+        id: rust-tests
         if: ${{ !cancelled() && steps.build-frontend.outcome == 'success' }}
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee cargo-test.log
+
+      # Job logs need repository admin rights; annotations are visible to anyone, so failing
+      # tests, panics and build errors are repeated there.
+      - name: Report Rust test failures
+        if: ${{ failure() && steps.rust-tests.outcome == 'failure' }}
+        shell: bash
+        run: |
+          grep -E -B2 -A6 "panicked at|^error(\[[A-Z0-9]+\])?:|^test .* FAILED$|STATUS_|didn't exit successfully|^failures:$" \
+            cargo-test.log > failures.txt || true
+          [ -s failures.txt ] || tail -c 6000 cargo-test.log > failures.txt
+          size=$(wc -c < failures.txt)
+          offset=0
+          part=1
+          while [ "$offset" -lt "$size" ] && [ "$part" -le 8 ]; do
+            chunk=$(tail -c +$((offset + 1)) failures.txt | head -c 3500 | tr -d '\r' \
+              | sed -e 's/%/%25/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')
+            echo "::error title=cargo test output (part $part)::$chunk"
+            offset=$((offset + 3500))
+            part=$((part + 1))
+          done
