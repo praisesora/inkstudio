@@ -44,3 +44,5 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+# Same ash as wgpu-hal's Vulkan backend (Cargo.lock 0.38.0): reads adapter memory heaps.
+ash = "0.38"

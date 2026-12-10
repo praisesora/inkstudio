@@ -90,7 +90,38 @@ pub fn is_process_running(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: `kill(pid, 0)` succeeding or failing with `EPERM` (alive, another user's process)
+/// both mean the PID exists; a zombie (state `Z` in `/proc/<pid>/stat`) has exited and only
+/// waits to be reaped, so it does not hold the session lock.
+#[cfg(target_os = "linux")]
+pub fn is_process_running(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    let exists = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !exists {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !matches!(parse_proc_stat_state(&stat), Some('Z') | Some('X')),
+        // /proc hidden (hidepid) or a race with exit: trust kill().
+        Err(_) => true,
+    }
+}
+
+/// The state letter of a `/proc/<pid>/stat` line. The command name sits in parentheses and
+/// may itself contain spaces and `)`, so the state is read after the LAST `)`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_state(stat: &str) -> Option<char> {
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    after_comm.split_whitespace().next()?.chars().next()
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 pub fn is_process_running(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -856,6 +887,43 @@ pub fn decode_replay_data(bytes: &[u8]) -> Result<RecoveryReplayData, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_stat_state_is_read_after_the_last_paren() {
+        assert_eq!(parse_proc_stat_state("1234 (ink-studio) S 1 1234 1234 0"), Some('S'));
+        assert_eq!(parse_proc_stat_state("42 (my (weird) proc) Z 1 42"), Some('Z'));
+        assert_eq!(parse_proc_stat_state("7 (a) b) X 0"), Some('X'));
+        assert_eq!(parse_proc_stat_state("garbage without parens"), None);
+        assert_eq!(parse_proc_stat_state("9 (trailing)"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_liveness_ignores_zombies_and_dead_pids() {
+        assert!(is_process_running(std::process::id()));
+        assert!(!is_process_running(0));
+        // PID 1 always exists; for an unprivileged runner kill() returns EPERM.
+        assert!(is_process_running(1));
+
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        // Not reaped yet → the child turns into a zombie once it exits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| parse_proc_stat_state(&s));
+            if state == Some('Z') {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "child never became a zombie");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!is_process_running(pid), "a zombie must not count as running");
+
+        child.wait().expect("reap child");
+        assert!(!is_process_running(pid), "a reaped PID must not count as running");
+    }
 
     #[test]
     fn test_crc32_standard_vector() {

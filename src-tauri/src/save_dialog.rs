@@ -258,6 +258,14 @@ pub fn write_file_atomic(target: &Path, data: &[u8]) -> Result<(), String> {
                 err
             ));
         }
+        // Persist the rename itself (the directory entry) for crash consistency on
+        // ext4/btrfs/xfs; the file data was already synced before the rename.
+        #[cfg(unix)]
+        if let Some(dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir_handle) = std::fs::File::open(dir) {
+                let _ = dir_handle.sync_all();
+            }
+        }
     }
 
     Ok(())
@@ -705,6 +713,359 @@ where
         .map_err(|_| "File dialog worker thread terminated unexpectedly".to_string())?
 }
 
+// ---------------------------------------------------------------------------------------------
+// Linux dialogs: pure helpers (compiled for tests on every OS) + the portal / GTK backends.
+// ---------------------------------------------------------------------------------------------
+
+/// Filter extensions as bare lowercase tokens (`".PNG"`, `"*.png"` → `"png"`), empties dropped.
+#[cfg(any(target_os = "linux", test))]
+fn clean_filter_extensions(extensions: &[String]) -> Vec<String> {
+    extensions
+        .iter()
+        .map(|e| {
+            e.trim()
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+/// Filters cleaned for the portal / GTK: NUL-free names, bare extensions, no empty filters.
+/// `index` keeps the position in the caller's list so `filter_index` maps back unchanged.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinuxDialogFilter {
+    index: usize,
+    name: String,
+    extensions: Vec<String>,
+}
+
+/// The caller's filters, default one first: XDG portals and GTK preselect the first filter, and
+/// neither reports which filter was active, so the default must lead.
+#[cfg(any(target_os = "linux", test))]
+fn linux_dialog_filters(filters: &[SaveFilterSpec], default_filter_index: usize) -> Vec<LinuxDialogFilter> {
+    let mut out: Vec<LinuxDialogFilter> = filters
+        .iter()
+        .enumerate()
+        .filter_map(|(index, f)| {
+            let extensions = clean_filter_extensions(&f.extensions);
+            if extensions.is_empty() {
+                return None;
+            }
+            let name = f.name.replace('\0', "").trim().to_string();
+            let name = if name.is_empty() {
+                extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(", ")
+            } else {
+                name
+            };
+            Some(LinuxDialogFilter { index, name, extensions })
+        })
+        .collect();
+    if let Some(pos) = out.iter().position(|f| f.index == default_filter_index) {
+        let default = out.remove(pos);
+        out.insert(0, default);
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn clamp_filter_index(filters: &[SaveFilterSpec], default_filter_index: usize) -> usize {
+    if filters.is_empty() {
+        0
+    } else {
+        default_filter_index.min(filters.len() - 1)
+    }
+}
+
+/// Which filter a chosen path belongs to: the dialog's own answer when it has one (GTK), else
+/// the default filter if it lists the path's extension, else the first filter that does, else
+/// the default filter (the extension is then appended by `normalize_chosen_save_path`).
+#[cfg(any(target_os = "linux", test))]
+fn infer_filter_index(
+    chosen: &Path,
+    filters: &[SaveFilterSpec],
+    default_filter_index: usize,
+    reported: Option<usize>,
+) -> usize {
+    let clamped = clamp_filter_index(filters, default_filter_index);
+    if let Some(idx) = reported.filter(|&i| i < filters.len()) {
+        return idx;
+    }
+    let Some(ext) = chosen.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
+    else {
+        return clamped;
+    };
+    let lists_ext = |i: &usize| clean_filter_extensions(&filters[*i].extensions).contains(&ext);
+    std::iter::once(clamped)
+        .chain(0..filters.len())
+        .filter(|i| *i < filters.len())
+        .find(lists_ext)
+        .unwrap_or(clamped)
+}
+
+/// Initial file name for a Save dialog: GTK and portals do not append a default extension the
+/// way Win32 `lpstrDefExt` does, so it is shown up front (`"Untitled"` → `"Untitled.ink"`).
+#[cfg(any(target_os = "linux", test))]
+fn linux_suggested_save_name(
+    suggested_name: &str,
+    filters: &[SaveFilterSpec],
+    default_filter_index: usize,
+) -> String {
+    let safe = sanitize_suggested_filename(suggested_name);
+    let expected = filters
+        .get(clamp_filter_index(filters, default_filter_index))
+        .map(|f| clean_filter_extensions(&f.extensions))
+        .unwrap_or_default();
+    if expected.is_empty() {
+        return safe;
+    }
+    normalize_chosen_save_path(Path::new(&safe), &expected)
+        .to_string_lossy()
+        .to_string()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn path_parts(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let file_name = path.file_name().and_then(|s| s.to_str()).map(str::to_string);
+    let directory = path.parent().map(|p| p.to_string_lossy().to_string());
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()));
+    (file_name, directory, extension)
+}
+
+/// Same contract as the Win32 Save path: normalized extension, `filter_index` into `filters`.
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_save_result(
+    chosen: Option<(PathBuf, Option<usize>)>,
+    filters: &[SaveFilterSpec],
+    default_filter_index: usize,
+) -> NativePickSavePathResult {
+    let clamped = clamp_filter_index(filters, default_filter_index);
+    let Some((raw_path, reported)) = chosen else {
+        return NativePickSavePathResult {
+            canceled: true,
+            file_name: None,
+            path: None,
+            directory: None,
+            extension: None,
+            filter_index: clamped,
+        };
+    };
+    let filter_index = infer_filter_index(&raw_path, filters, default_filter_index, reported);
+    let expected = filters
+        .get(filter_index)
+        .map(|f| clean_filter_extensions(&f.extensions))
+        .unwrap_or_default();
+    let normalized = normalize_chosen_save_path(&raw_path, &expected);
+    let (file_name, directory, extension) = path_parts(&normalized);
+    NativePickSavePathResult {
+        canceled: false,
+        file_name,
+        path: Some(normalized.to_string_lossy().to_string()),
+        directory,
+        extension,
+        filter_index,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_open_result(chosen: Option<PathBuf>) -> NativePickOpenPathResult {
+    match chosen {
+        None => NativePickOpenPathResult {
+            canceled: true,
+            file_name: None,
+            path: None,
+            directory: None,
+            extension: None,
+        },
+        Some(path) => {
+            let (file_name, directory, extension) = path_parts(&path);
+            NativePickOpenPathResult {
+                canceled: false,
+                file_name,
+                path: Some(path.to_string_lossy().to_string()),
+                directory,
+                extension,
+            }
+        }
+    }
+}
+
+/// Linux file dialogs. The XDG Desktop Portal (`rfd`, D-Bus, no gtk-sys) is used when its
+/// FileChooser is reachable: native KDE/GNOME dialogs, sandbox-friendly. Without a portal
+/// (minimal WMs such as i3/dwm) the already-linked GTK 3 `FileChooserNative` is shown on the GTK
+/// main thread, non-blocking (`show` + `response`), so no nested main loop is spun.
+#[cfg(target_os = "linux")]
+mod linux_dialog {
+    use super::LinuxDialogFilter;
+    use std::path::PathBuf;
+    use tauri::Manager;
+
+    pub struct Request {
+        /// `Some(initial name)` for Save, `None` for Open.
+        pub save_name: Option<String>,
+        pub filters: Vec<LinuxDialogFilter>,
+        pub title: Option<String>,
+        pub initial_dir: Option<PathBuf>,
+    }
+
+    /// `Ok(None)` = canceled. The `usize` is the caller's filter index when the dialog reports it.
+    pub async fn run(
+        app: &tauri::AppHandle,
+        req: Request,
+    ) -> Result<Option<(PathBuf, Option<usize>)>, String> {
+        let portal = tokio::task::spawn_blocking(portal_file_chooser_available)
+            .await
+            .unwrap_or(false);
+        if portal {
+            let app = app.clone();
+            tokio::task::spawn_blocking(move || run_portal(&app, req))
+                .await
+                .map_err(|e| format!("File dialog worker failed: {e}"))
+        } else {
+            run_gtk(app, req).await
+        }
+    }
+
+    /// Whether `org.freedesktop.portal.Desktop` answers for the FileChooser interface. Checked
+    /// once per launch; a portal service without a FileChooser backend counts as absent.
+    fn portal_file_chooser_available() -> bool {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            use gio::glib::variant::ToVariant;
+            let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+                return false;
+            };
+            let args = ("org.freedesktop.portal.FileChooser", "version").to_variant();
+            conn.call_sync(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                Some(&args),
+                None,
+                gio::DBusCallFlags::NONE,
+                5_000,
+                gio::Cancellable::NONE,
+            )
+            .is_ok()
+        })
+    }
+
+    fn run_portal(app: &tauri::AppHandle, req: Request) -> Option<(PathBuf, Option<usize>)> {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(title) = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            dialog = dialog.set_title(title.replace('\0', ""));
+        }
+        if let Some(dir) = &req.initial_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        for f in &req.filters {
+            dialog = dialog.add_filter(f.name.clone(), f.extensions.as_slice());
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let chosen = match req.save_name {
+            Some(name) => dialog.set_file_name(name.replace('\0', "")).save_file(),
+            None => dialog.pick_file(),
+        };
+        // Portals do not report the active filter.
+        chosen.map(|p| (p, None))
+    }
+
+    type Reply = Option<(PathBuf, Option<usize>)>;
+
+    async fn run_gtk(app: &tauri::AppHandle, req: Request) -> Result<Reply, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Reply>();
+        let window = app.get_webview_window("main");
+        app.run_on_main_thread(move || show_gtk_dialog(window, req, tx))
+            .map_err(|e| format!("Failed to schedule the file dialog: {e}"))?;
+        rx.await
+            .map_err(|_| "File dialog closed unexpectedly".to_string())
+    }
+
+    /// Runs on the GTK main thread. Returns at once; the reply is sent from `response`.
+    fn show_gtk_dialog(
+        window: Option<tauri::WebviewWindow>,
+        req: Request,
+        tx: tokio::sync::oneshot::Sender<Reply>,
+    ) {
+        use gtk::prelude::*;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let parent = window.as_ref().and_then(|w| w.gtk_window().ok());
+        let is_save = req.save_name.is_some();
+        let action = if is_save {
+            gtk::FileChooserAction::Save
+        } else {
+            gtk::FileChooserAction::Open
+        };
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.replace('\0', ""));
+        let dialog = gtk::FileChooserNative::new(title.as_deref(), parent.as_ref(), action, None, None);
+        dialog.set_modal(true);
+
+        let mut gtk_filters: Vec<(gtk::FileFilter, usize)> = Vec::with_capacity(req.filters.len());
+        for f in &req.filters {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some(&f.name));
+            for ext in &f.extensions {
+                filter.add_pattern(&format!("*.{ext}"));
+                filter.add_pattern(&format!("*.{}", ext.to_ascii_uppercase()));
+            }
+            dialog.add_filter(filter.clone());
+            gtk_filters.push((filter, f.index));
+        }
+        if let Some((first, _)) = gtk_filters.first() {
+            dialog.set_filter(first);
+        }
+        if let Some(dir) = &req.initial_dir {
+            let _ = dialog.set_current_folder(dir);
+        }
+        if let Some(name) = &req.save_name {
+            dialog.set_do_overwrite_confirmation(true);
+            dialog.set_current_name(&name.replace('\0', ""));
+        }
+
+        // GTK does not keep a native dialog alive: hold it here and release it on `response`,
+        // which also breaks the dialog → closure → dialog reference cycle.
+        let keep_alive: Rc<RefCell<Option<gtk::FileChooserNative>>> =
+            Rc::new(RefCell::new(Some(dialog.clone())));
+        let tx = RefCell::new(Some(tx));
+        dialog.connect_response(move |dlg, response| {
+            let reply = if response == gtk::ResponseType::Accept {
+                dlg.filename().map(|path| {
+                    let reported = dlg
+                        .filter()
+                        .and_then(|active| gtk_filters.iter().find(|(f, _)| *f == active))
+                        .map(|(_, idx)| *idx);
+                    (path, reported)
+                })
+            } else {
+                None
+            };
+            if let Some(tx) = tx.borrow_mut().take() {
+                let _ = tx.send(reply);
+            }
+            keep_alive.borrow_mut().take();
+        });
+        dialog.show();
+    }
+}
+
 pub async fn pick_open_path_with_dialog(
     app: &tauri::AppHandle,
     filters: Vec<SaveFilterSpec>,
@@ -733,7 +1094,19 @@ pub async fn pick_open_path_with_dialog(
         .await
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let request = linux_dialog::Request {
+            save_name: None,
+            filters: linux_dialog_filters(&filters, default_filter_index),
+            title,
+            initial_dir: validate_existing_dir(initial_dir_raw.as_deref()),
+        };
+        let chosen = linux_dialog::run(app, request).await?;
+        Ok(build_linux_open_result(chosen.map(|(path, _)| path)))
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
     {
         let _ = (app, filters, default_filter_index, title, initial_dir_raw);
         Err("Native Open dialog is not supported on this platform".to_string())
@@ -770,7 +1143,19 @@ pub async fn pick_save_path_with_dialog(
         .await
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let request = linux_dialog::Request {
+            save_name: Some(linux_suggested_save_name(&suggested_name, &filters, default_filter_index)),
+            filters: linux_dialog_filters(&filters, default_filter_index),
+            title,
+            initial_dir: validate_existing_dir(initial_dir_raw.as_deref()),
+        };
+        let chosen = linux_dialog::run(app, request).await?;
+        Ok(build_linux_save_result(chosen, &filters, default_filter_index))
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
     {
         let _ = (
             app,
@@ -821,7 +1206,55 @@ pub async fn save_file_with_dialog(
         .await
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let extensions = parse_filter_extensions(&extensions_raw);
+        let filters = if extensions.is_empty() {
+            Vec::new()
+        } else {
+            vec![SaveFilterSpec {
+                name: filter_name,
+                extensions,
+            }]
+        };
+        let picked = pick_save_path_with_dialog(
+            app,
+            suggested_name.clone(),
+            filters,
+            0,
+            title,
+            initial_dir_raw,
+        )
+        .await?;
+        if picked.canceled {
+            return Ok(NativeSaveDialogResult {
+                saved: false,
+                canceled: true,
+                file_name: sanitize_suggested_filename(&suggested_name),
+                path: None,
+                directory: None,
+            });
+        }
+        let chosen_str = picked
+            .path
+            .ok_or_else(|| "Save dialog returned no path".to_string())?;
+        let target = PathBuf::from(&chosen_str);
+        tokio::task::spawn_blocking(move || write_file_atomic(&target, &data))
+            .await
+            .map_err(|e| format!("File write worker failed: {e}"))??;
+
+        Ok(NativeSaveDialogResult {
+            saved: true,
+            canceled: false,
+            file_name: picked
+                .file_name
+                .unwrap_or_else(|| sanitize_suggested_filename(&suggested_name)),
+            path: Some(chosen_str),
+            directory: picked.directory,
+        })
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
     {
         let _ = (
             app,
@@ -839,6 +1272,120 @@ pub async fn save_file_with_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec(name: &str, exts: &[&str]) -> SaveFilterSpec {
+        SaveFilterSpec {
+            name: name.to_string(),
+            extensions: exts.iter().map(|e| e.to_string()).collect(),
+        }
+    }
+
+    fn project_filters() -> Vec<SaveFilterSpec> {
+        vec![
+            spec("Ink Studio Project", &["ink"]),
+            spec("Photoshop Document", &["psd"]),
+            spec("PNG Image", &["png"]),
+            spec("JPEG Image", &["jpg", "jpeg"]),
+        ]
+    }
+
+    #[test]
+    fn linux_filters_put_default_first_and_keep_caller_indices() {
+        let filters = vec![
+            spec("Ink\0 Project", &[".INK"]),
+            spec("Empty", &["", "*."]),
+            spec("", &["*.png"]),
+        ];
+        let out = linux_dialog_filters(&filters, 2);
+        assert_eq!(
+            out,
+            vec![
+                LinuxDialogFilter { index: 2, name: "*.png".into(), extensions: vec!["png".into()] },
+                LinuxDialogFilter { index: 0, name: "Ink Project".into(), extensions: vec!["ink".into()] },
+            ]
+        );
+        // Out-of-range default keeps the caller's order.
+        assert_eq!(linux_dialog_filters(&filters, 9)[0].index, 0);
+    }
+
+    #[test]
+    fn linux_filter_index_follows_dialog_then_extension_then_default() {
+        let filters = project_filters();
+        // GTK reported the active filter.
+        assert_eq!(infer_filter_index(Path::new("/d/a.png"), &filters, 0, Some(3)), 3);
+        // Portal: no report → by extension (case-insensitive, multi-extension filters too).
+        assert_eq!(infer_filter_index(Path::new("/d/a.PNG"), &filters, 0, None), 2);
+        assert_eq!(infer_filter_index(Path::new("/d/a.jpeg"), &filters, 0, None), 3);
+        // Unknown or missing extension → default (clamped).
+        assert_eq!(infer_filter_index(Path::new("/d/a.txt"), &filters, 1, None), 1);
+        assert_eq!(infer_filter_index(Path::new("/d/noext"), &filters, 99, None), 3);
+        // Bogus report ignored.
+        assert_eq!(infer_filter_index(Path::new("/d/a.psd"), &filters, 0, Some(42)), 1);
+        assert_eq!(infer_filter_index(Path::new("/d/a.png"), &[], 5, None), 0);
+    }
+
+    #[test]
+    fn linux_save_result_normalizes_extension_like_win32() {
+        let filters = project_filters();
+        // Expected paths are built with `Path::join` so the test also holds on Windows.
+        let path_of = |r: &NativePickSavePathResult| r.path.as_deref().map(PathBuf::from);
+        let r = build_linux_save_result(Some((PathBuf::from("/home/u/art/Pic"), None)), &filters, 0);
+        assert!(!r.canceled);
+        assert_eq!(path_of(&r), Some(Path::new("/home/u/art").join("Pic.ink")));
+        assert_eq!(r.file_name.as_deref(), Some("Pic.ink"));
+        assert_eq!(r.directory.as_deref(), Some("/home/u/art"));
+        assert_eq!(r.extension.as_deref(), Some(".ink"));
+        assert_eq!(r.filter_index, 0);
+
+        let r = build_linux_save_result(Some((PathBuf::from("/d/Pic.ink.ink"), None)), &filters, 0);
+        assert_eq!(path_of(&r), Some(Path::new("/d").join("Pic.ink")));
+
+        // User typed .png in a dialog that started on the project filter.
+        let r = build_linux_save_result(Some((PathBuf::from("/d/Pic.png"), None)), &filters, 0);
+        assert_eq!(path_of(&r), Some(Path::new("/d").join("Pic.png")));
+        assert_eq!(r.filter_index, 2);
+
+        let canceled = build_linux_save_result(None, &filters, 7);
+        assert!(canceled.canceled && canceled.path.is_none());
+        assert_eq!(canceled.filter_index, 3);
+    }
+
+    #[test]
+    fn linux_suggested_name_carries_default_extension() {
+        let filters = project_filters();
+        assert_eq!(linux_suggested_save_name("Untitled", &filters, 0), "Untitled.ink");
+        assert_eq!(linux_suggested_save_name("Sketch.ink", &filters, 2), "Sketch.png");
+        assert_eq!(linux_suggested_save_name("../x/Name", &[], 0), "Name");
+    }
+
+    #[test]
+    fn linux_open_result_reports_parts_or_cancel() {
+        let r = build_linux_open_result(Some(PathBuf::from("/home/u/A Drawing.PSD")));
+        assert!(!r.canceled);
+        assert_eq!(r.file_name.as_deref(), Some("A Drawing.PSD"));
+        assert_eq!(r.directory.as_deref(), Some("/home/u"));
+        assert_eq!(r.extension.as_deref(), Some(".psd"));
+        assert!(build_linux_open_result(None).canceled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_replaces_existing_file_on_unix() {
+        let dir = std::env::temp_dir().join(format!("ink_atomic_unix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("doc.ink");
+        std::fs::write(&target, b"old contents that are longer").unwrap();
+        write_file_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".inkstudio_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_sanitize_suggested_filename() {

@@ -205,14 +205,60 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
     }
 }
 
+/// Pure-Rust JPEG encoder (`image`) for platforms without WIC. Same contract as the Windows
+/// encoder: alpha is flattened onto white, quality is clamped to `0.1..=1.0`.
 #[cfg(not(target_os = "windows"))]
-fn encode_jpeg_rgba8(
-    _width: u32,
-    _height: u32,
-    _rgba: &[u8],
-    _quality: f32,
-) -> Result<Vec<u8>, String> {
-    Err("JPEG encoding requires Windows WIC".to_string())
+fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+
+    let max_dim = ink_engine::MAX_CANVAS_DIM;
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
+        return Err(format!("Invalid JPEG dimensions: {width}x{height}"));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "JPEG buffer size overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "JPEG RGBA buffer mismatch: expected {expected}, got {}",
+            rgba.len()
+        ));
+    }
+
+    let w_usize = width as usize;
+    let mut rgb = vec![0u8; w_usize * height as usize * 3];
+    let convert_row = |(y, dst_row): (usize, &mut [u8])| {
+        let src_row = &rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
+        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            let a = src_px[3] as u32;
+            if a == 255 {
+                dst_px.copy_from_slice(&src_px[..3]);
+            } else if a == 0 {
+                dst_px.fill(255);
+            } else {
+                let inv_a = 255 - a;
+                for c in 0..3 {
+                    dst_px[c] = ((src_px[c] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+                }
+            }
+        }
+    };
+    if w_usize * height as usize >= 65_536 {
+        use rayon::prelude::*;
+        crate::system_perf::run_on_worker_pool(|| {
+            rgb.par_chunks_mut(w_usize * 3).enumerate().for_each(convert_row);
+        });
+    } else {
+        rgb.chunks_mut(w_usize * 3).enumerate().for_each(convert_row);
+    }
+
+    let q = (quality.clamp(0.1, 1.0) * 100.0).round() as u8;
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q)
+        .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out)
 }
 
 #[cfg(target_os = "windows")]
@@ -286,7 +332,119 @@ fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
+/// Pure-Rust decoder (`image`) for JPEG, WebP, BMP, GIF (first frame), ICO, TIFF and PNG on
+/// platforms without WIC. Dimensions are capped at `MAX_CANVAS_DIM`, like the WIC path.
 #[cfg(not(target_os = "windows"))]
 fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    ink_engine::io::decode_png_rgba8(bytes)
+    if bytes.is_empty() {
+        return Err("Empty image payload".to_string());
+    }
+    let max_dim = ink_engine::MAX_CANVAS_DIM;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Image format detection failed: {e}"))?;
+    if reader.format().is_none() {
+        return Err("Unsupported image format".to_string());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    // Room for a 16-bit RGBA intermediate at the largest canvas size.
+    limits.max_alloc = Some(max_dim as u64 * max_dim as u64 * 8);
+    reader.limits(limits);
+
+    let img = reader
+        .decode()
+        .map_err(|e| format!("Image decode failed: {e}"))?;
+    let (width, height) = (img.width(), img.height());
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
+        return Err(format!("Unsupported image dimensions: {width}x{height}"));
+    }
+    Ok((width, height, img.into_rgba8().into_raw()))
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod pure_rust_codec_tests {
+    use super::*;
+
+    fn sample_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                px.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 96, 255]);
+            }
+        }
+        px
+    }
+
+    fn encode_with(format: image::ImageFormat, w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_raw(w, h, sample_rgba(w, h)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img).write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn jpeg_encode_then_decode_round_trips_dimensions() {
+        let (w, h) = (64, 40);
+        let jpeg = encode_image_rgba8(w, h, &sample_rgba(w, h), "jpg", 0.9).unwrap();
+        assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF], "JPEG SOI marker");
+        let (dw, dh, rgba) = decode_image_rgba8(&jpeg).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn jpeg_flattens_alpha_onto_white() {
+        let (w, h) = (16, 16);
+        // Fully transparent black everywhere: must come out white, not black.
+        let rgba = vec![0u8; (w * h * 4) as usize];
+        let jpeg = encode_image_rgba8(w, h, &rgba, "jpeg", 1.0).unwrap();
+        let (_, _, decoded) = decode_image_rgba8(&jpeg).unwrap();
+        assert!(
+            decoded.chunks_exact(4).all(|p| p[..3].iter().all(|&c| c >= 250)),
+            "transparent pixels were not flattened onto white"
+        );
+    }
+
+    #[test]
+    fn jpeg_rejects_bad_dimensions_and_buffers() {
+        assert!(encode_image_rgba8(0, 10, &[], "jpg", 0.9).is_err());
+        assert!(encode_image_rgba8(4, 4, &[0u8; 10], "jpg", 0.9).is_err());
+        let too_wide = ink_engine::MAX_CANVAS_DIM + 1;
+        assert!(encode_image_rgba8(too_wide, 1, &[], "jpg", 0.9).is_err());
+    }
+
+    #[test]
+    fn decodes_bmp_gif_webp_tiff_ico() {
+        for format in [
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Gif,
+            image::ImageFormat::WebP,
+            image::ImageFormat::Tiff,
+            image::ImageFormat::Ico,
+        ] {
+            let bytes = encode_with(format, 32, 24);
+            let (w, h, rgba) = decode_image_rgba8(&bytes)
+                .unwrap_or_else(|e| panic!("{format:?} decode failed: {e}"));
+            assert_eq!((w, h), (32, 24), "{format:?}");
+            assert_eq!(rgba.len(), 32 * 24 * 4, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn lossless_formats_keep_exact_pixels() {
+        let src = sample_rgba(20, 12);
+        for format in [image::ImageFormat::Bmp, image::ImageFormat::Tiff, image::ImageFormat::WebP] {
+            let (_, _, rgba) = decode_image_rgba8(&encode_with(format, 20, 12)).unwrap();
+            assert_eq!(rgba, src, "{format:?} changed pixels");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_unknown_payloads() {
+        assert!(decode_image_rgba8(&[]).is_err());
+        assert!(decode_image_rgba8(b"definitely not an image").is_err());
+    }
 }

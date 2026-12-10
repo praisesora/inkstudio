@@ -155,9 +155,38 @@ pub fn engine_log_path() -> PathBuf {
                 .join("engine.log");
         }
     }
-    std::env::temp_dir()
-        .join("inkstudio_config")
-        .join("engine.log")
+    // Linux: next to `performance.json` in the XDG data folder, so the log and the GPU crash
+    // guard (`gpu_guard::guard_dir`) survive reboots and are never shared through `/tmp`.
+    #[cfg(target_os = "linux")]
+    {
+        crate::system_perf::get_startup_config_path().with_file_name("engine.log")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::temp_dir()
+            .join("inkstudio_config")
+            .join("engine.log")
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_log_path_tests {
+    #[test]
+    fn engine_log_and_gpu_guard_live_next_to_performance_json() {
+        let config_dir = crate::system_perf::get_startup_config_path()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let log = super::engine_log_path();
+        assert_eq!(log.parent().unwrap(), config_dir);
+        assert_eq!(log.file_name().unwrap(), "engine.log");
+        assert_eq!(crate::gpu_guard::guard_path().parent().unwrap(), config_dir);
+        if std::env::var_os("HOME").is_some() {
+            let tmp = std::env::temp_dir();
+            assert!(!log.starts_with(&tmp), "engine.log {log:?} is under {tmp:?}");
+            assert!(!crate::gpu_guard::guard_path().starts_with(&tmp));
+        }
+    }
 }
 
 /// The previous launch's `engine.log`, moved aside by [`reset_engine_log`].

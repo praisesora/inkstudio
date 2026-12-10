@@ -111,10 +111,53 @@ const CONNECT_REFILL_PER_SEC: f64 = 5.0;
 
 // Pinned official Cloudflare release for explicit verified installation.
 pub const PINNED_CLOUDFLARED_VERSION: &str = "2026.11.1";
+#[cfg(target_os = "windows")]
 pub const PINNED_CLOUDFLARED_URL: &str =
     "https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-windows-amd64.exe";
+#[cfg(target_os = "windows")]
 pub const PINNED_CLOUDFLARED_SHA256: &str =
     "341deda3db5ec498a0482254d6c38c0b7cf01a30c37bb5dd95d2216d08955e35";
+// Linux hashes: the SHA256 list of the official 2026.11.1 release notes, cross-checked against
+// GitHub's per-asset digests for the same release.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const PINNED_CLOUDFLARED_URL: &str =
+    "https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-linux-amd64";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const PINNED_CLOUDFLARED_SHA256: &str =
+    "97bb3b02d23a5980fc9c15a1a270e692da1923f103f920d5b16d4931d5ab55e7";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const PINNED_CLOUDFLARED_URL: &str =
+    "https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-linux-arm64";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const PINNED_CLOUDFLARED_SHA256: &str =
+    "b155cec3e48e489cfb8e5c602769fb8c771083018d8881d68b4d18a791567c5a";
+
+/// The pinned download for this build target, if one exists.
+fn pinned_cloudflared_asset() -> Option<(&'static str, &'static str)> {
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    {
+        Some((PINNED_CLOUDFLARED_URL, PINNED_CLOUDFLARED_SHA256))
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
+    {
+        None
+    }
+}
+
+/// Executable name of cloudflared on this OS.
+const CLOUDFLARED_BIN_NAME: &str = if cfg!(target_os = "windows") {
+    "cloudflared.exe"
+} else {
+    "cloudflared"
+};
+/// The program used to download it (`curl.exe` ships with Windows 10+, `curl` on Linux).
+const CURL_PROGRAM: &str = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
 const MAX_CLOUDFLARED_BYTES: u64 = 100 * 1024 * 1024; // 100 MB ceiling
 
 static NEXT_CLIENT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -3899,23 +3942,54 @@ async fn invite_redirect_handler(
     (StatusCode::OK, resp_headers, html).into_response()
 }
 
+#[cfg(target_os = "windows")]
 fn cloudflared_install_path() -> PathBuf {
     let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(local_appdata)
         .join("InkStudio")
         .join("bin")
-        .join("cloudflared.exe")
+        .join(CLOUDFLARED_BIN_NAME)
+}
+
+/// Linux: `$XDG_DATA_HOME/com.inkstudio.app/bin/cloudflared` (else `~/.local/share/...`), never
+/// the working directory.
+#[cfg(target_os = "linux")]
+fn cloudflared_install_path() -> PathBuf {
+    crate::xdg_dirs::app_data_dir()
+        .unwrap_or_else(|| {
+            let uid = unsafe { libc::getuid() };
+            std::env::temp_dir().join(format!("inkstudio_{uid}"))
+        })
+        .join("bin")
+        .join(CLOUDFLARED_BIN_NAME)
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+fn cloudflared_install_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".inkstudio")
+        .join("bin")
+        .join(CLOUDFLARED_BIN_NAME)
+}
+
+/// Marks the verified download executable (`rwxr-xr-x`) before it is moved into place.
+#[cfg(unix)]
+fn make_executable(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Failed to mark cloudflared executable: {}", e))
 }
 
 async fn locate_cloudflared() -> Result<PathBuf, String> {
     // 1. Next to current executable or in its bin/
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(parent) = exe_path.parent() {
-            let next_to_exe = parent.join("cloudflared.exe");
+            let next_to_exe = parent.join(CLOUDFLARED_BIN_NAME);
             if next_to_exe.exists() {
                 return Ok(next_to_exe);
             }
-            let in_bin = parent.join("bin").join("cloudflared.exe");
+            let in_bin = parent.join("bin").join(CLOUDFLARED_BIN_NAME);
             if in_bin.exists() {
                 return Ok(in_bin);
             }
@@ -3923,11 +3997,11 @@ async fn locate_cloudflared() -> Result<PathBuf, String> {
     }
 
     // 2. Project development folders
-    let dev_bin_1 = PathBuf::from("src-tauri").join("bin").join("cloudflared.exe");
+    let dev_bin_1 = PathBuf::from("src-tauri").join("bin").join(CLOUDFLARED_BIN_NAME);
     if dev_bin_1.exists() {
         return Ok(dev_bin_1);
     }
-    let dev_bin_2 = PathBuf::from("bin").join("cloudflared.exe");
+    let dev_bin_2 = PathBuf::from("bin").join(CLOUDFLARED_BIN_NAME);
     if dev_bin_2.exists() {
         return Ok(dev_bin_2);
     }
@@ -3972,6 +4046,12 @@ fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<String, Strin
 
 /// Explicit user-initiated download of pinned cloudflared binary with mandatory SHA-256 verification.
 pub async fn download_cloudflared() -> Result<String, String> {
+    let Some((pinned_url, pinned_sha256)) = pinned_cloudflared_asset() else {
+        return Err(format!(
+            "No pinned cloudflared v{} build for this platform; install cloudflared manually.",
+            PINNED_CLOUDFLARED_VERSION
+        ));
+    };
     let target_path = cloudflared_install_path();
     if let Some(parent) = target_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -3979,10 +4059,14 @@ pub async fn download_cloudflared() -> Result<String, String> {
             .map_err(|e| format!("Failed to create bin directory: {}", e))?;
     }
 
-    let tmp_path = target_path.with_extension("exe.tmp");
+    let tmp_path = if cfg!(target_os = "windows") {
+        target_path.with_extension("exe.tmp")
+    } else {
+        target_path.with_extension("tmp")
+    };
     let _ = tokio::fs::remove_file(&tmp_path).await;
 
-    let mut download_proc = tokio::process::Command::new("curl.exe");
+    let mut download_proc = tokio::process::Command::new(CURL_PROGRAM);
     download_proc.args([
         "--proto",
         "=https",
@@ -3992,7 +4076,7 @@ pub async fn download_cloudflared() -> Result<String, String> {
         "-s",
         "--max-filesize",
         &MAX_CLOUDFLARED_BYTES.to_string(),
-        PINNED_CLOUDFLARED_URL,
+        pinned_url,
         "-o",
     ]);
     download_proc.arg(&tmp_path);
@@ -4002,7 +4086,7 @@ pub async fn download_cloudflared() -> Result<String, String> {
     let status = download_proc
         .status()
         .await
-        .map_err(|e| format!("Failed to execute curl.exe: {}", e))?;
+        .map_err(|e| format!("Failed to execute {}: {}", CURL_PROGRAM, e))?;
 
     if !status.success() || !tmp_path.exists() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -4024,7 +4108,13 @@ pub async fn download_cloudflared() -> Result<String, String> {
         .await
         .map_err(|e| format!("Failed to read downloaded binary: {}", e))?;
 
-    if let Err(err) = verify_sha256_bytes(&bytes, PINNED_CLOUDFLARED_SHA256) {
+    if let Err(err) = verify_sha256_bytes(&bytes, pinned_sha256) {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if let Err(err) = make_executable(&tmp_path) {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(err);
     }
@@ -8381,5 +8471,63 @@ mod tests {
         assert!(resp_ico.starts_with("HTTP/1.1 204"));
 
         server_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod cloudflared_pin_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_asset_matches_the_build_target() {
+        let Some((url, sha)) = pinned_cloudflared_asset() else {
+            // No pinned build for this target (e.g. macOS): nothing else to check.
+            return;
+        };
+        assert!(url.starts_with(&format!(
+            "https://github.com/cloudflare/cloudflared/releases/download/{}/",
+            PINNED_CLOUDFLARED_VERSION
+        )));
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        let asset = url.rsplit('/').next().unwrap();
+        let expected = if cfg!(target_os = "windows") {
+            "cloudflared-windows-amd64.exe"
+        } else if cfg!(target_arch = "aarch64") {
+            "cloudflared-linux-arm64"
+        } else {
+            "cloudflared-linux-amd64"
+        };
+        assert_eq!(asset, expected);
+    }
+
+    #[test]
+    fn install_path_uses_the_platform_binary_name() {
+        let path = cloudflared_install_path();
+        assert_eq!(path.file_name().unwrap(), CLOUDFLARED_BIN_NAME);
+        assert_eq!(path.parent().unwrap().file_name().unwrap(), "bin");
+        assert!(path.is_absolute(), "install path must not be relative: {path:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_install_path_lives_in_the_xdg_data_dir() {
+        if let Some(data) = crate::xdg_dirs::app_data_dir() {
+            assert_eq!(cloudflared_install_path(), data.join("bin").join("cloudflared"));
+        }
+        assert_eq!(CURL_PROGRAM, "curl");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_executable_sets_mode_0755() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("ink_cfd_mode_{}", std::process::id()));
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        make_executable(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let _ = std::fs::remove_file(&path);
     }
 }
