@@ -2127,6 +2127,7 @@ dependencies = [
  "crossbeam-channel",
  "flate2",
  "half",
+ "libc",
  "lz4_flex",
  "parking_lot",
  "pollster 0.4.0",
@@ -2134,6 +2135,8 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "wayland-backend",
+ "wayland-client",
  "wgpu",
  "windows",
  "windows-core",
@@ -2150,6 +2153,7 @@ dependencies = [
  "flate2",
  "fontdb",
  "futures-util",
+ "gdkwayland-sys",
  "getrandom 0.2.17",
  "gio",
  "gtk",
@@ -2175,6 +2179,10 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tower-http 0.5.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "webkit2gtk",
  "webview2-com",
  "windows",
  "windows-core",
@@ -5510,6 +5518,7 @@ checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
  "dlib",
  "log",
+ "once_cell",
  "pkg-config",
 ]
 

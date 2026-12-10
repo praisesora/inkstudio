@@ -1014,6 +1014,94 @@ pub enum SurfaceTarget {
     },
     /// Headless offscreen target for automated GPU/unit tests without a window.
     Headless { width: u32, height: u32 },
+    /// Linux Wayland: the host's own canvas `wl_surface` (a subsurface placed below the
+    /// WebKitGTK window). The GPU renderer creates its Vulkan swapchain on it; the CPU renderer
+    /// attaches `wl_shm` buffers to it.
+    ///
+    /// # Safety Contract
+    /// - `handles.wl_display` / `handles.wl_surface` must stay valid until
+    ///   `EngineHandle::shutdown()` has joined the render thread.
+    /// - The engine never dispatches the display's default event queue (the GTK main loop owns
+    ///   it); it only reads its own `wl_event_queue`.
+    /// - `on_resize(width_px, height_px)` runs on the render thread after the output buffers
+    ///   took a new size and BEFORE the first present at that size, so the host can stage
+    ///   `wp_viewport.set_destination` for the very commit that shows the resized buffer.
+    #[cfg(target_os = "linux")]
+    RawWindow {
+        handles: LinuxRawSurfaceHandles,
+        on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    },
+    /// Linux X11 (and fallback): the engine renders offscreen and hands every finished frame to
+    /// the host (`GtkOverlay` + `GtkDrawingArea`). `width`/`height` are the initial size; the
+    /// viewport drives it afterwards.
+    #[cfg(target_os = "linux")]
+    ExternalFrame {
+        sink: Arc<dyn ExternalFrameSink>,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Raw Wayland pointers of the canvas surface (`wl_display*`, `wl_surface*`) stored as
+/// integers so `SurfaceTarget` stays `Send + Sync`, like `visual_ptr` on Windows. See the safety
+/// contract on [`SurfaceTarget::RawWindow`].
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxRawSurfaceHandles {
+    pub wl_display: usize,
+    pub wl_surface: usize,
+}
+
+/// Rectangle of a frame that changed since the previous one, in frame pixels.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameDirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl FrameDirtyRect {
+    /// The rect clipped to a `width × height` frame; `None` when nothing is left.
+    pub fn clipped(self, width: u32, height: u32) -> Option<Self> {
+        let x0 = self.x.min(width);
+        let y0 = self.y.min(height);
+        let x1 = self.x.saturating_add(self.width).min(width);
+        let y1 = self.y.saturating_add(self.height).min(height);
+        (x1 > x0 && y1 > y0).then(|| Self { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+    }
+
+    /// Smallest rect covering both.
+    pub fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
+        let y1 = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
+        Self { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+    }
+}
+
+/// A finished frame handed to an [`ExternalFrameSink`]. `bytes` holds `height` rows of
+/// `stride` bytes; each pixel is BGRA8 in memory (`0xAARRGGBB` as a little-endian `u32`), which
+/// is exactly `cairo::Format::Rgb24` on little-endian hosts, so no channel swap is needed.
+#[cfg(target_os = "linux")]
+pub struct ExternalFrame<'a> {
+    pub bytes: &'a [u8],
+    pub stride: usize,
+    pub width: u32,
+    pub height: u32,
+    /// Changed area; `None` means the whole frame changed.
+    pub dirty: Option<FrameDirtyRect>,
+}
+
+/// Host side of [`SurfaceTarget::ExternalFrame`].
+#[cfg(target_os = "linux")]
+pub trait ExternalFrameSink: Send + Sync {
+    /// Runs on the render thread. Copy what is needed and return quickly: `frame.bytes` is only
+    /// borrowed for the call.
+    fn present(&self, frame: &ExternalFrame<'_>);
 }
 
 impl SurfaceTarget {
@@ -1025,6 +1113,8 @@ impl SurfaceTarget {
         match self {
             Self::CompositionVisual { .. } => true,
             Self::Headless { .. } => false,
+            #[cfg(target_os = "linux")]
+            Self::RawWindow { .. } | Self::ExternalFrame { .. } => true,
         }
     }
 

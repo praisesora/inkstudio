@@ -40,8 +40,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev libxdo-dev \
-            patchelf pkg-config \
-            libvulkan1 mesa-vulkan-drivers
+            patchelf pkg-config libwayland-dev \
+            libvulkan1 mesa-vulkan-drivers \
+            weston xvfb
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -88,10 +89,42 @@ jobs:
           fi
           cargo test --workspace --no-fail-fast -- "${skip_args[@]}" 2>&1 | tee cargo-test.log
 
+      # The tests that need a real display server: the Wayland canvas subsurface and the
+      # wl_shm presenter under headless Weston, the GTK overlay under Xvfb. They are
+      # `#[ignore]`d in the normal run above.
+      - name: Linux display tests (headless Weston + Xvfb)
+        id: display-tests
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build-frontend.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless-backend.so --use-pixman --socket=wayland-ink --idle-time=0 > weston.log 2>&1 &
+          weston_pid=$!
+          for _ in $(seq 1 100); do
+            [ -S "$XDG_RUNTIME_DIR/wayland-ink" ] && break
+            sleep 0.1
+          done
+          if [ ! -S "$XDG_RUNTIME_DIR/wayland-ink" ]; then
+            echo "::error title=weston::headless Weston did not start"
+            cat weston.log
+            exit 1
+          fi
+          status=0
+          WAYLAND_DISPLAY=wayland-ink cargo test -p ink-engine --lib -- --ignored \
+            cpu::present::wayland_shm::tests 2>&1 | tee -a cargo-test.log || status=1
+          WAYLAND_DISPLAY=wayland-ink cargo test -p ink-studio --lib -- --ignored \
+            linux_host::wayland::tests 2>&1 | tee -a cargo-test.log || status=1
+          kill "$weston_pid" || true
+          xvfb-run -a cargo test -p ink-studio --lib -- --ignored \
+            linux_host::overlay::tests 2>&1 | tee -a cargo-test.log || status=1
+          exit $status
+
       # Job logs need repository admin rights; annotations are visible to anyone, so failing
       # tests, panics and build errors are repeated there.
       - name: Report Rust test failures
-        if: ${{ failure() && steps.rust-tests.outcome == 'failure' }}
+        if: ${{ failure() && (steps.rust-tests.outcome == 'failure' || steps.display-tests.outcome == 'failure') }}
         shell: bash
         run: |
           grep -E -B2 -A6 "panicked at|^error(\[[A-Z0-9]+\])?:|^test .* FAILED$|STATUS_|didn't exit successfully|^failures:$" \

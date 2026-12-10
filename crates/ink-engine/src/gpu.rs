@@ -57,6 +57,13 @@ const SOFTWARE_ADAPTER_LABEL: &str = "WARP";
 #[cfg(not(target_os = "windows"))]
 const SOFTWARE_ADAPTER_LABEL: &str = "llvmpipe";
 
+/// Swapchain frame latency. DX12 keeps 1 (DXGI waitable object, lowest input lag). On Linux
+/// Vulkan 2 avoids stalling the FIFO frame-callback chain on Mesa/Mutter/NVIDIA Wayland.
+#[cfg(not(target_os = "linux"))]
+const SURFACE_MAX_FRAME_LATENCY: u32 = 1;
+#[cfg(target_os = "linux")]
+const SURFACE_MAX_FRAME_LATENCY: u32 = 2;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ViewportUniforms {
@@ -268,6 +275,9 @@ enum OutputTarget {
         visual_ptr: usize,
         on_configured: Arc<dyn Fn() -> crate::types::CompositionCommitStatus + Send + Sync>,
         on_recover_visual: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
+        /// Wayland canvas surface this swapchain lives on (`SurfaceTarget::RawWindow`).
+        #[cfg(target_os = "linux")]
+        wayland: Option<WaylandSurfaceBinding>,
     },
     Headless {
         texture: wgpu::Texture,
@@ -276,6 +286,67 @@ enum OutputTarget {
         height: u32,
         format: wgpu::TextureFormat,
     },
+    /// Offscreen frame handed to the host after every present (`SurfaceTarget::ExternalFrame`).
+    #[cfg(target_os = "linux")]
+    External(ExternalOutput),
+}
+
+/// The `SurfaceTarget::RawWindow` data a Wayland swapchain keeps for resizes and recovery.
+#[cfg(target_os = "linux")]
+struct WaylandSurfaceBinding {
+    handles: crate::types::LinuxRawSurfaceHandles,
+    on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
+}
+
+/// Offscreen `Bgra8Unorm` target plus the persistent readback buffer of an external-frame output.
+#[cfg(target_os = "linux")]
+struct ExternalOutput {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    sink: Arc<dyn crate::types::ExternalFrameSink>,
+    /// `MAP_READ` staging buffer reused across frames; rebuilt only when the size changes.
+    staging: Option<ExternalStaging>,
+    /// Number of staging buffers created so far (tests check it is reused across frames).
+    staging_allocations: u64,
+}
+
+#[cfg(target_os = "linux")]
+struct ExternalStaging {
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+}
+
+#[cfg(target_os = "linux")]
+const EXTERNAL_FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+/// Row pitch of a `width`-pixel BGRA8 copy, aligned as `copy_texture_to_buffer` requires.
+#[cfg(target_os = "linux")]
+fn external_bytes_per_row(width: u32) -> u32 {
+    (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+}
+
+#[cfg(target_os = "linux")]
+fn create_external_texture(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ink-engine-external-frame"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: EXTERNAL_FRAME_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
 /// Lazily-allocated Phase 1 PoC single-texture canvas fallback (zero VRAM when a real `Document` exists).
@@ -751,6 +822,20 @@ impl GpuRenderer {
                         }
                     },
                     SurfaceTarget::Headless { .. } => None,
+                    #[cfg(target_os = "linux")]
+                    SurfaceTarget::RawWindow { handles, .. } => unsafe {
+                        match Self::create_wayland_surface(&instance, *handles) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                attempt_errors.push(format!(
+                                    "{compiler_label}: Wayland create_surface_unsafe failed: {e}"
+                                ));
+                                continue;
+                            }
+                        }
+                    },
+                    #[cfg(target_os = "linux")]
+                    SurfaceTarget::ExternalFrame { .. } => None,
                 };
 
                 // Fast path: probe the single OS/user-preferred DX12 adapter first via `request_adapter`
@@ -819,6 +904,12 @@ impl GpuRenderer {
                             Self::create_visual_surface(&instance, *visual_ptr).ok()
                         },
                         SurfaceTarget::Headless { .. } => None,
+                        #[cfg(target_os = "linux")]
+                        SurfaceTarget::RawWindow { handles, .. } => unsafe {
+                            Self::create_wayland_surface(&instance, *handles).ok()
+                        },
+                        #[cfg(target_os = "linux")]
+                        SurfaceTarget::ExternalFrame { .. } => None,
                     };
                     let mut adapters =
                         pollster::block_on(instance.enumerate_adapters(Self::active_backends()));
@@ -1020,6 +1111,10 @@ impl GpuRenderer {
         gpu_preferences: GpuInitPreferences,
         conservative_limits: bool,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let mut wayland_binding: Option<WaylandSurfaceBinding> = None;
+        #[cfg(target_os = "linux")]
+        let mut external_sink: Option<Arc<dyn crate::types::ExternalFrameSink>> = None;
         let (raw_surface, visual_ptr_opt, on_configured_opt, on_recover_opt, headless_dims) =
             match target {
                 SurfaceTarget::CompositionVisual {
@@ -1041,6 +1136,18 @@ impl GpuRenderer {
                     )
                 }
                 SurfaceTarget::Headless { width, height } => {
+                    (None, None, None, None, Some((width.max(1), height.max(1))))
+                }
+                #[cfg(target_os = "linux")]
+                SurfaceTarget::RawWindow { handles, on_resize } => {
+                    let surface = unsafe { Self::create_wayland_surface(&instance, handles) }
+                        .map_err(|e| format!("Failed to create wgpu Vulkan Wayland surface: {e}"))?;
+                    wayland_binding = Some(WaylandSurfaceBinding { handles, on_resize });
+                    (Some(surface), None, None, None, None)
+                }
+                #[cfg(target_os = "linux")]
+                SurfaceTarget::ExternalFrame { sink, width, height } => {
+                    external_sink = Some(sink);
                     (None, None, None, None, Some((width.max(1), height.max(1))))
                 }
             };
@@ -1172,16 +1279,23 @@ impl GpuRenderer {
                     width: 1,
                     height: 1,
                     present_mode,
-                    desired_maximum_frame_latency: 1,
+                    desired_maximum_frame_latency: SURFACE_MAX_FRAME_LATENCY,
                     alpha_mode,
                     view_formats: vec![],
                 };
 
                 let pm_label = format!("{present_mode:?}");
+                #[cfg(not(target_os = "linux"))]
                 let comp_label = if is_software_adapter {
                     "DirectComposition (DX12 WARP Software)".to_string()
                 } else {
                     "DirectComposition (DX12 Flip-Discard)".to_string()
+                };
+                #[cfg(target_os = "linux")]
+                let comp_label = if is_software_adapter {
+                    format!("Wayland Subsurface (Vulkan {SOFTWARE_ADAPTER_LABEL} Software)")
+                } else {
+                    "Wayland Subsurface (Vulkan)".to_string()
                 };
                 (
                     OutputTarget::Surface {
@@ -1196,11 +1310,43 @@ impl GpuRenderer {
                             Arc::new(|| crate::types::CompositionCommitStatus::Committed)
                         }),
                         on_recover_visual: on_recover_opt,
+                        #[cfg(target_os = "linux")]
+                        wayland: wayland_binding.take(),
                     },
                     format,
                     pm_label,
                     comp_label,
                 )
+            } else if let Some(external) = {
+                #[cfg(target_os = "linux")]
+                let external = external_sink.take().map(|sink| {
+                    let (w, h) = headless_dims.unwrap_or((64, 64));
+                    let (texture, view) = create_external_texture(&device, w, h);
+                    let comp_label = if is_software_adapter {
+                        format!("GTK Overlay (Vulkan {SOFTWARE_ADAPTER_LABEL} readback)")
+                    } else {
+                        "GTK Overlay (Vulkan readback)".to_string()
+                    };
+                    (
+                        OutputTarget::External(ExternalOutput {
+                            texture,
+                            view,
+                            width: w,
+                            height: h,
+                            sink,
+                            staging: None,
+                            staging_allocations: 0,
+                        }),
+                        EXTERNAL_FRAME_FORMAT,
+                        "External frame".to_string(),
+                        comp_label,
+                    )
+                });
+                #[cfg(not(target_os = "linux"))]
+                let external: Option<(OutputTarget, wgpu::TextureFormat, String, String)> = None;
+                external
+            } {
+                external
             } else {
                 let (w, h) = headless_dims.unwrap_or((64, 64));
                 let format = wgpu::TextureFormat::Bgra8Unorm;
@@ -1245,6 +1391,8 @@ impl GpuRenderer {
         let (init_w, init_h) = match &output {
             OutputTarget::Headless { width, height, .. } => (*width, *height),
             OutputTarget::Surface { .. } => (1, 1),
+            #[cfg(target_os = "linux")]
+            OutputTarget::External(ext) => (ext.width, ext.height),
         };
 
         // Compile ONLY the essential first-frame presentation subsystems strictly sequentially
@@ -1260,7 +1408,7 @@ impl GpuRenderer {
             crate::compositor::target_policy::choose_viewport_target_format(
                 adapter_info.device_type,
                 u64::from(init_w) * u64::from(init_h),
-                crate::compositor::target_policy::largest_display_pixels(),
+                crate::compositor::target_policy::effective_largest_display_pixels(),
             );
         if profile_init {
             eprintln!("[gpu-init] compositor targets: {viewport_target_reason}");
@@ -1728,6 +1876,29 @@ impl GpuRenderer {
         .map_err(|e| e.to_string())
     }
 
+    /// Creates the Vulkan swapchain surface on the host's Wayland canvas `wl_surface`.
+    ///
+    /// # Safety
+    /// Both pointers must be live (see `SurfaceTarget::RawWindow`).
+    #[cfg(target_os = "linux")]
+    unsafe fn create_wayland_surface(
+        instance: &wgpu::Instance,
+        handles: crate::types::LinuxRawSurfaceHandles,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        use wgpu::rwh::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
+        let display = std::ptr::NonNull::new(handles.wl_display as *mut std::ffi::c_void)
+            .ok_or_else(|| "null wl_display".to_string())?;
+        let surface = std::ptr::NonNull::new(handles.wl_surface as *mut std::ffi::c_void)
+            .ok_or_else(|| "null wl_surface".to_string())?;
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display))),
+                raw_window_handle: RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)),
+            })
+        }
+        .map_err(|e| e.to_string())
+    }
+
     /// DirectComposition exists only on Windows; Linux hosts never build this target.
     #[cfg(not(target_os = "windows"))]
     unsafe fn create_visual_surface(
@@ -1910,6 +2081,8 @@ impl GpuRenderer {
                 }
             }
             OutputTarget::Headless { width, height, .. } => (*width, *height),
+            #[cfg(target_os = "linux")]
+            OutputTarget::External(ext) => (ext.width, ext.height),
         }
     }
 
@@ -3657,6 +3830,125 @@ impl GpuRenderer {
         )
     }
 
+    /// Completes a frame that has no swapchain to present to: external-frame targets hand the
+    /// frame to the host, headless targets just wait for the GPU.
+    fn finish_offscreen_frame(&mut self) {
+        #[cfg(target_os = "linux")]
+        if matches!(self.output, OutputTarget::External(_)) {
+            self.deliver_external_frame();
+            return;
+        }
+        let _ = crate::gpu_sync::wait_idle(&self.device);
+    }
+
+    /// Copies the finished external frame into the persistent staging buffer, maps it (bounded
+    /// wait; the map is cancelled on failure) and hands the bytes to the host sink.
+    #[cfg(target_os = "linux")]
+    fn deliver_external_frame(&mut self) {
+        let failure = {
+            let OutputTarget::External(ext) = &mut self.output else {
+                return;
+            };
+            let (w, h) = (ext.width, ext.height);
+            if ext
+                .staging
+                .as_ref()
+                .is_none_or(|s| s.width != w || s.height != h)
+            {
+                let bytes_per_row = external_bytes_per_row(w);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-external-frame-staging"),
+                    size: u64::from(bytes_per_row) * u64::from(h),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                ext.staging = Some(ExternalStaging {
+                    buffer,
+                    width: w,
+                    height: h,
+                    bytes_per_row,
+                });
+                ext.staging_allocations += 1;
+            }
+            let Some(staging) = ext.staging.as_ref() else {
+                return;
+            };
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ink-external-frame-readback"),
+                });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &ext.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(staging.bytes_per_row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let submission = self.queue.submit(Some(encoder.finish()));
+            let slice = staging.buffer.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            match crate::gpu_sync::wait_for_buffer_map(
+                &self.device,
+                &staging.buffer,
+                Some(submission),
+                &rx,
+                "External frame readback",
+            ) {
+                Err(err) => Some(err),
+                Ok(()) => {
+                    match slice.get_mapped_range() {
+                        Ok(mapped) => {
+                            ext.sink.present(&crate::types::ExternalFrame {
+                                bytes: &mapped[..],
+                                stride: staging.bytes_per_row as usize,
+                                width: w,
+                                height: h,
+                                dirty: None,
+                            });
+                        }
+                        Err(e) => eprintln!("[ink-engine] external frame get_mapped_range failed: {e}"),
+                    }
+                    staging.buffer.unmap();
+                    None
+                }
+            }
+        };
+        if let Some(err) = failure {
+            if crate::gpu_sync::is_gpu_wait_failure(&err) {
+                self.mark_device_error(&err);
+            } else {
+                eprintln!("[ink-engine] {err}");
+            }
+        }
+    }
+
+    /// Staging buffers an external-frame output has created (`None` for other outputs).
+    #[cfg(target_os = "linux")]
+    pub fn external_staging_allocations(&self) -> Option<u64> {
+        match &self.output {
+            OutputTarget::External(ext) => Some(ext.staging_allocations),
+            _ => None,
+        }
+    }
+
     /// Reads back the headless render target (`Bgra8Unorm`) converted to straight `RGBA8`.
     pub fn readback_headless_rgba8(&self) -> Result<(u32, u32, Vec<u8>), String> {
         let OutputTarget::Headless {
@@ -3861,7 +4153,20 @@ impl GpuRenderer {
     }
 
     pub fn surface_target_for_recovery(&self) -> SurfaceTarget {
+        #[cfg(target_os = "linux")]
+        if let OutputTarget::Surface { wayland: Some(binding), .. } = &self.output {
+            return SurfaceTarget::RawWindow {
+                handles: binding.handles,
+                on_resize: Arc::clone(&binding.on_resize),
+            };
+        }
         match &self.output {
+            #[cfg(target_os = "linux")]
+            OutputTarget::External(ext) => SurfaceTarget::ExternalFrame {
+                sink: Arc::clone(&ext.sink),
+                width: ext.width,
+                height: ext.height,
+            },
             OutputTarget::Surface {
                 visual_ptr,
                 on_configured,
@@ -3966,6 +4271,32 @@ impl GpuRenderer {
                     view_formats: &[],
                 });
                 *view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            }
+            #[cfg(target_os = "linux")]
+            OutputTarget::External(ext) => {
+                if ext.width == w && ext.height == h {
+                    return;
+                }
+                let (texture, view) = create_external_texture(&self.device, w, h);
+                ext.texture = texture;
+                ext.view = view;
+                ext.width = w;
+                ext.height = h;
+                // The staging buffer is rebuilt for the new size on the next readback.
+            }
+        }
+        // A Wayland swapchain just took a new size: let the host stage the matching
+        // `wp_viewport` destination before the first present at that size commits it.
+        #[cfg(target_os = "linux")]
+        if let OutputTarget::Surface {
+            configured: true,
+            wayland: Some(binding),
+            config,
+            ..
+        } = &self.output
+        {
+            if config.width == w && config.height == h {
+                (binding.on_resize)(w, h);
             }
         }
     }
@@ -4757,6 +5088,8 @@ impl GpuRenderer {
                 }
             }
             OutputTarget::Headless { .. } => Ok(AcquiredFrame::Headless),
+            #[cfg(target_os = "linux")]
+            OutputTarget::External(_) => Ok(AcquiredFrame::Headless),
         }
     }
 
@@ -4844,6 +5177,8 @@ impl GpuRenderer {
                 &surface_view_owned
             }
             (None, OutputTarget::Headless { view, .. }) => view,
+            #[cfg(target_os = "linux")]
+            (None, OutputTarget::External(ext)) => &ext.view,
             _ => return RenderOutcome::Skipped,
         };
 
@@ -5010,7 +5345,7 @@ impl GpuRenderer {
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {
-            let _ = crate::gpu_sync::wait_idle(&self.device);
+            self.finish_offscreen_frame();
         }
         crate::gpu_timing::collect(&self.device);
 
@@ -5141,6 +5476,8 @@ impl GpuRenderer {
                 &surface_view_owned
             }
             (None, OutputTarget::Headless { view, .. }) => view,
+            #[cfg(target_os = "linux")]
+            (None, OutputTarget::External(ext)) => &ext.view,
             _ => return RenderOutcome::Skipped,
         };
 
@@ -5222,7 +5559,7 @@ impl GpuRenderer {
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {
-            let _ = crate::gpu_sync::wait_idle(&self.device);
+            self.finish_offscreen_frame();
         }
 
         // Keep references alive through instance/adapter fields

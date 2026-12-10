@@ -46,3 +46,9 @@ windows-sys = { version = "0.59", features = [
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 # Same ash as wgpu-hal's Vulkan backend (Cargo.lock 0.38.0): reads adapter memory heaps.
 ash = "0.38"
+libc = "0.2"
+# CPU presenter on the host's Wayland canvas surface (`cpu::present::WaylandShmPresenter`).
+# Same versions as rfd/Tauri already lock; `dlopen` loads libwayland-client at run time, so
+# no link-time or pkg-config dependency is added.
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"

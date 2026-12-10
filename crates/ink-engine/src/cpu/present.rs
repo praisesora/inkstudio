@@ -8,8 +8,13 @@
 
 use super::viewport::PxRect;
 use crate::types::SurfaceTarget;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+mod wayland_shm;
+#[cfg(target_os = "linux")]
+pub use wayland_shm::WaylandShmPresenter;
 
 /// What happened to a frame handed to [`CpuPresenter::present`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +32,12 @@ pub enum PresentResult {
 pub enum CpuPresenter {
     #[cfg(windows)]
     Composition(DcompPresenter),
+    /// Linux Wayland canvas subsurface (`wl_shm` buffers).
+    #[cfg(target_os = "linux")]
+    Wayland(WaylandShmPresenter),
+    /// Linux X11 / fallback: frames go to the host sink (`GtkOverlay`).
+    #[cfg(target_os = "linux")]
+    External(ExternalCallbackPresenter),
     /// No window (tests / headless engine): frames are rendered but not shown.
     Headless { frames: u64 },
 }
@@ -47,6 +58,14 @@ impl CpuPresenter {
             #[cfg(not(windows))]
             SurfaceTarget::CompositionVisual { .. } => Self::Headless { frames: 0 },
             SurfaceTarget::Headless { .. } => Self::Headless { frames: 0 },
+            #[cfg(target_os = "linux")]
+            SurfaceTarget::RawWindow { handles, on_resize } => {
+                Self::Wayland(WaylandShmPresenter::new(*handles, Arc::clone(on_resize)))
+            }
+            #[cfg(target_os = "linux")]
+            SurfaceTarget::ExternalFrame { sink, .. } => {
+                Self::External(ExternalCallbackPresenter::new(Arc::clone(sink)))
+            }
         }
     }
 
@@ -57,12 +76,16 @@ impl CpuPresenter {
     /// Uploads `dirty` (or the whole frame when the presenter needs it) and presents.
     /// `pixels` is `width × height` opaque `0xAARRGGBB` (= BGRA8 bytes in memory).
     pub fn present(&mut self, pixels: &[u32], width: u32, height: u32, dirty: Option<PxRect>) -> PresentResult {
-        // Only the Windows presenter reads the pixels for now.
-        #[cfg(not(windows))]
+        // Only the Windows and Linux presenters read the pixels.
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (pixels, dirty);
         match self {
             #[cfg(windows)]
             Self::Composition(p) => p.present(pixels, width, height, dirty),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(p) => p.present(pixels, width, height, dirty),
+            #[cfg(target_os = "linux")]
+            Self::External(p) => p.present(pixels, width, height, dirty),
             Self::Headless { frames } => {
                 if width == 0 || height == 0 {
                     return PresentResult::Skipped;
@@ -79,6 +102,10 @@ impl CpuPresenter {
         match self {
             #[cfg(windows)]
             Self::Composition(p) => p.needs_full_frame(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(p) => p.needs_full_frame(),
+            #[cfg(target_os = "linux")]
+            Self::External(p) => p.needs_full_frame(),
             Self::Headless { .. } => false,
         }
     }
@@ -89,6 +116,8 @@ impl CpuPresenter {
         match self {
             #[cfg(windows)]
             Self::Composition(p) => p.retry_pending_commit(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(_) | Self::External(_) => true,
             Self::Headless { .. } => true,
         }
     }
@@ -108,6 +137,8 @@ impl CpuPresenter {
         match self {
             #[cfg(windows)]
             Self::Composition(p) => p.commit_now(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(_) | Self::External(_) => true,
             Self::Headless { .. } => true,
         }
     }
@@ -126,8 +157,68 @@ impl CpuPresenter {
         match self {
             #[cfg(windows)]
             Self::Composition(p) => p.driver_label(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(_) => "wl_shm",
+            #[cfg(target_os = "linux")]
+            Self::External(_) => "GTK overlay",
             Self::Headless { .. } => "headless",
         }
+    }
+}
+
+/// CPU presenter for `SurfaceTarget::ExternalFrame`: hands the frame and its changed rectangle
+/// to the host sink, which keeps its own copy (so a resize or the first frame sends it whole).
+#[cfg(target_os = "linux")]
+pub struct ExternalCallbackPresenter {
+    sink: Arc<dyn crate::types::ExternalFrameSink>,
+    /// Size of the last frame the sink received (`(0, 0)` before the first one).
+    size: (u32, u32),
+}
+
+#[cfg(target_os = "linux")]
+impl ExternalCallbackPresenter {
+    pub fn new(sink: Arc<dyn crate::types::ExternalFrameSink>) -> Self {
+        Self { sink, size: (0, 0) }
+    }
+
+    pub fn needs_full_frame(&self) -> bool {
+        self.size == (0, 0)
+    }
+
+    pub fn present(&mut self, pixels: &[u32], width: u32, height: u32, dirty: Option<PxRect>) -> PresentResult {
+        if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) {
+            return PresentResult::Skipped;
+        }
+        let whole = self.size != (width, height);
+        let dirty = if whole {
+            None
+        } else {
+            match dirty {
+                Some(r) => {
+                    let r = PxRect::new(r.x0.min(width), r.y0.min(height), r.x1.min(width), r.y1.min(height));
+                    if r.is_empty() {
+                        return PresentResult::Skipped;
+                    }
+                    Some(crate::types::FrameDirtyRect {
+                        x: r.x0,
+                        y: r.y0,
+                        width: r.width(),
+                        height: r.height(),
+                    })
+                }
+                None => return PresentResult::Skipped,
+            }
+        };
+        let frame_len = (width as usize) * (height as usize);
+        self.sink.present(&crate::types::ExternalFrame {
+            bytes: bytemuck::cast_slice(&pixels[..frame_len]),
+            stride: width as usize * 4,
+            width,
+            height,
+            dirty,
+        });
+        self.size = (width, height);
+        PresentResult::Presented
     }
 }
 
@@ -555,6 +646,87 @@ mod tests {
         assert_eq!(p.present(&px, 64, 32, Some(PxRect::full(64, 32))), PresentResult::Presented);
         assert_eq!(p.present(&px, 0, 0, None), PresentResult::Skipped);
         assert_eq!(p.describe(), "headless");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct RecordingSink {
+        frames: std::sync::Mutex<Vec<(u32, u32, usize, Option<crate::types::FrameDirtyRect>, Vec<u8>)>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl crate::types::ExternalFrameSink for RecordingSink {
+        fn present(&self, frame: &crate::types::ExternalFrame<'_>) {
+            self.frames.lock().unwrap().push((
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.dirty,
+                frame.bytes[..8].to_vec(),
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_presenter_sends_whole_first_and_resized_frames_then_dirty_rects() {
+        let sink = Arc::new(RecordingSink::default());
+        let mut p = CpuPresenter::new(&SurfaceTarget::ExternalFrame {
+            sink: sink.clone(),
+            width: 4,
+            height: 2,
+        });
+        assert!(p.is_visual());
+        assert!(p.needs_full_frame());
+        assert_eq!(p.describe(), "GTK overlay");
+        let px: Vec<u32> = vec![0xFF10_2030, 0xFF40_5060, 0, 0, 0, 0, 0, 0];
+        assert_eq!(p.present(&px, 4, 2, Some(PxRect::new(1, 0, 2, 1))), PresentResult::Presented);
+        assert!(!p.needs_full_frame());
+        // Unchanged frame: nothing to send.
+        assert_eq!(p.present(&px, 4, 2, None), PresentResult::Skipped);
+        assert_eq!(p.present(&px, 4, 2, Some(PxRect::new(9, 9, 12, 12))), PresentResult::Skipped);
+        assert_eq!(p.present(&px, 4, 2, Some(PxRect::new(1, 1, 3, 9))), PresentResult::Presented);
+        // A resize sends the whole frame even when only a small rect changed.
+        assert_eq!(p.present(&px[..4], 2, 2, Some(PxRect::new(0, 0, 1, 1))), PresentResult::Presented);
+        assert_eq!(p.present(&px, 0, 2, None), PresentResult::Skipped);
+
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        // First frame: whole, BGRA bytes in memory (0xAARRGGBB little-endian), stride = w * 4.
+        assert_eq!(frames[0].0, 4);
+        assert_eq!(frames[0].2, 16);
+        assert_eq!(frames[0].3, None);
+        assert_eq!(frames[0].4, vec![0x30, 0x20, 0x10, 0xFF, 0x60, 0x50, 0x40, 0xFF]);
+        assert_eq!(
+            frames[1].3,
+            Some(crate::types::FrameDirtyRect { x: 1, y: 1, width: 2, height: 1 })
+        );
+        assert_eq!((frames[2].0, frames[2].1, frames[2].2, frames[2].3), (2, 2, 8, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_window_target_gets_the_wayland_shm_presenter() {
+        let p = CpuPresenter::new(&SurfaceTarget::RawWindow {
+            handles: crate::types::LinuxRawSurfaceHandles { wl_display: 0, wl_surface: 0 },
+            on_resize: Arc::new(|_, _| {}),
+        });
+        assert!(p.is_visual());
+        assert_eq!(p.describe(), "wl_shm");
+        assert!(p.needs_full_frame());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn frame_dirty_rect_clip_and_union() {
+        use crate::types::FrameDirtyRect as R;
+        let r = R { x: 2, y: 3, width: 10, height: 10 };
+        assert_eq!(r.clipped(8, 8), Some(R { x: 2, y: 3, width: 6, height: 5 }));
+        assert_eq!(r.clipped(2, 8), None);
+        assert_eq!(
+            r.union(R { x: 0, y: 0, width: 1, height: 1 }),
+            R { x: 0, y: 0, width: 12, height: 13 }
+        );
     }
 
     /// Creates a real D3D11 device + composition swapchain (no visual attach): proves the
