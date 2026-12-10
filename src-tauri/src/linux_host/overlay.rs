@@ -289,6 +289,18 @@ fn draw_frame(cr: &cairo::Context, store: &Mutex<FrameStore>, state: &Mutex<Over
 mod tests {
     use super::*;
 
+    /// Runs the GTK main context until `done` holds. Never "until empty": a shown window on
+    /// X keeps the frame clock and the X connection busy, so the queue may never drain.
+    fn pump_until(ctx: &glib::MainContext, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "main loop never got to: {what}");
+            if !ctx.iteration(false) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
     fn frame_bytes(w: u32, h: u32, stride: usize, fill: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
         let mut v = vec![0xEEu8; stride * h as usize];
         for y in 0..h {
@@ -368,28 +380,31 @@ mod tests {
         // pending area and clear the flag.
         sink.present(&ExternalFrame { bytes: &bytes, stride: 64, width: 16, height: 8, dirty: None });
         let ctx = glib::MainContext::default();
-        while ctx.iteration(false) {}
-        assert!(!queued.load(Ordering::Acquire), "the main loop flushed the repaint");
+        pump_until(&ctx, "the first repaint", || !queued.load(Ordering::Acquire));
         assert_eq!(store.lock().unwrap().pending, None, "the changed area went to queue_draw_area");
         assert_eq!((store.lock().unwrap().width, store.lock().unwrap().height), (16, 8));
 
-        // From another thread the request waits for the main loop.
-        let bytes2 = frame_bytes(16, 8, 64, |_, _| [0, 0, 255, 255]);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                sink.present(&ExternalFrame {
-                    bytes: &bytes2,
-                    stride: 64,
-                    width: 16,
-                    height: 8,
-                    dirty: Some(FrameDirtyRect { x: 2, y: 2, width: 4, height: 4 }),
-                })
+        // From another thread (the render thread) the request waits for the main loop.
+        let render_sink = OverlaySink::new(Arc::clone(&store), Arc::clone(&queued));
+        let (sent, presented) = std::sync::mpsc::channel();
+        let render = std::thread::spawn(move || {
+            let bytes2 = frame_bytes(16, 8, 64, |_, _| [0, 0, 255, 255]);
+            render_sink.present(&ExternalFrame {
+                bytes: &bytes2,
+                stride: 64,
+                width: 16,
+                height: 8,
+                dirty: Some(FrameDirtyRect { x: 2, y: 2, width: 4, height: 4 }),
             });
+            let _ = sent.send(());
         });
+        presented
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("present from the render thread never blocks on the main loop");
+        render.join().unwrap();
         assert!(queued.load(Ordering::Acquire), "queued until the main loop runs");
         assert_eq!(store.lock().unwrap().pending, Some(FrameDirtyRect { x: 2, y: 2, width: 4, height: 4 }));
-        while ctx.iteration(false) {}
-        assert!(!queued.load(Ordering::Acquire));
+        pump_until(&ctx, "the render-thread repaint", || !queued.load(Ordering::Acquire));
         assert_eq!(store.lock().unwrap().pending, None);
 
         // Paint the drawing area into an image and check the frame landed at the viewport.

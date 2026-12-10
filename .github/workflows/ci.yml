@@ -112,12 +112,13 @@ jobs:
             exit 1
           fi
           status=0
-          WAYLAND_DISPLAY=wayland-ink cargo test -p ink-engine --lib -- --ignored \
+          # A hung display test must fail this step, not run into the job timeout.
+          WAYLAND_DISPLAY=wayland-ink timeout -k 10 1200 cargo test -p ink-engine --lib -- --ignored \
             cpu::present::wayland_shm::tests 2>&1 | tee -a cargo-test.log || status=1
-          WAYLAND_DISPLAY=wayland-ink cargo test -p ink-studio --lib -- --ignored \
+          WAYLAND_DISPLAY=wayland-ink timeout -k 10 600 cargo test -p ink-studio --lib -- --ignored \
             linux_host::wayland::tests 2>&1 | tee -a cargo-test.log || status=1
           kill "$weston_pid" || true
-          xvfb-run -a cargo test -p ink-studio --lib -- --ignored \
+          timeout -k 10 600 xvfb-run -a cargo test -p ink-studio --lib -- --ignored \
             linux_host::overlay::tests 2>&1 | tee -a cargo-test.log || status=1
           exit $status
 
