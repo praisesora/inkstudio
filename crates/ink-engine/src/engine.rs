@@ -45,6 +45,15 @@ use std::time::Duration;
 
 mod cpu_mode;
 
+#[cfg(not(target_os = "linux"))]
+const CPU_INITIAL_PRESENT_LABEL: &str = "CPU raster → D3D11";
+#[cfg(not(target_os = "linux"))]
+const CPU_INITIAL_COMPOSITION_LABEL: &str = "DirectComposition (CPU compatibility renderer)";
+#[cfg(target_os = "linux")]
+const CPU_INITIAL_PRESENT_LABEL: &str = "CPU raster";
+#[cfg(target_os = "linux")]
+const CPU_INITIAL_COMPOSITION_LABEL: &str = "Linux (CPU compatibility renderer)";
+
 /// Initial configuration when spawning an `ink-engine` instance.
 pub struct EngineConfig {
     pub doc_width: u32,
@@ -57,6 +66,10 @@ pub struct EngineConfig {
     /// Also run the background shader prewarm for headless targets (always on for the
     /// visual target). Lets profilers measure the first stroke as a user would get it.
     pub prewarm_headless: bool,
+    /// Largest attached display in physical pixels as the host sees it (0 = unknown: the
+    /// engine's own probe is used, DXGI outputs on Windows). Linux hosts pass the GDK monitor
+    /// size so 4K displays get the 8-bit compositor targets (`compositor::target_policy`).
+    pub largest_display_pixels: u64,
 }
 
 impl Default for EngineConfig {
@@ -70,6 +83,7 @@ impl Default for EngineConfig {
             scratch_backend: None,
             gpu_preferences: GpuInitPreferences::default(),
             prewarm_headless: false,
+            largest_display_pixels: 0,
         }
     }
 }
@@ -236,6 +250,9 @@ impl EngineHandle {
 
                 let is_visual_target = target.is_visual();
                 let spawn_prewarm = is_visual_target || config.prewarm_headless;
+                crate::compositor::target_policy::set_host_display_pixels(
+                    config.largest_display_pixels,
+                );
                 let mut gpu_prefs = config.gpu_preferences;
                 // `INK_ENGINE_BACKEND=cpu|warp|gpu` overrides the saved preference (diagnostics).
                 gpu_prefs = gpu_prefs.with_env_backend_override();
@@ -314,11 +331,11 @@ impl EngineHandle {
                         ready: true,
                         adapter_name: crate::cpu::CPU_ADAPTER_NAME.to_string(),
                         backend: crate::cpu::CPU_BACKEND_LABEL.to_string(),
-                        present_mode: "CPU raster → D3D11".to_string(),
+                        present_mode: CPU_INITIAL_PRESENT_LABEL.to_string(),
                         doc_width: config.doc_width,
                         doc_height: config.doc_height,
                         max_frame_latency: 1,
-                        composition_mode: "DirectComposition (CPU compatibility renderer)".to_string(),
+                        composition_mode: CPU_INITIAL_COMPOSITION_LABEL.to_string(),
                         ..Default::default()
                     }
                 };

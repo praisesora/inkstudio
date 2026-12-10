@@ -3103,7 +3103,7 @@ mod win_host {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod win_host {
     use super::*;
     pub fn init_for_main_window<F>(
@@ -3263,6 +3263,7 @@ mod win_host {
     pub fn remote_notify_tile_delta(_layer_id: String) {}
 }
 
+#[cfg(not(target_os = "linux"))]
 #[allow(unused_imports)]
 pub use win_host::{
     barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
@@ -3281,6 +3282,91 @@ pub use win_host::{
     transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
     upload_brush_texture,
 };
+
+#[cfg(target_os = "linux")]
+#[path = "linux_host/mod.rs"]
+mod linux_host;
+
+#[cfg(target_os = "linux")]
+pub use linux_host::webkit::prepare_environment as prepare_linux_webkit_environment;
+
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)]
+pub use linux_host::{
+    barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
+    flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
+    invalidate_compositor_cache, invalidate_document, is_active, is_stroke_active, liquify_begin, liquify_cancel,
+    liquify_commit, liquify_step, notify_window_activated, notify_window_shown,
+    remote_notify_tile_delta,
+    remote_peer_dispose,
+    remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish, remote_stroke_start,
+    render_brush_preview, render_document_flattened, render_layer_thumbnail_gpu,
+    render_scratchpad_preview, retouch_session, set_appearance, set_brush, set_camera,
+    set_collab_points_enabled, set_cursor, set_cursor_pro_options, set_cursor_shape,
+    set_display_config, set_document, set_full_brush, set_mask_mode, set_occluded_rects,
+    set_policy, set_pressure_curve, set_rulers, set_stabilizer_mode, set_symmetry_ruler,
+    set_tool_preview_rgba8, set_viewport, set_vram_budget, shutdown, sync_active_document,
+    transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
+    upload_brush_texture,
+};
+
+/// `tauri.linux.conf.json` is merged over `tauri.conf.json` as an RFC 7396 merge patch, which
+/// replaces arrays whole: it must carry full copies of both windows. Runs on every OS.
+#[cfg(test)]
+mod linux_config_tests {
+    use serde_json::Value;
+
+    fn merge_patch(target: &mut Value, patch: &Value) {
+        match (target, patch) {
+            (Value::Object(t), Value::Object(p)) => {
+                for (k, v) in p {
+                    if v.is_null() {
+                        t.remove(k);
+                    } else {
+                        merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+                    }
+                }
+            }
+            (t, p) => *t = p.clone(),
+        }
+    }
+
+    fn windows(cfg: &Value) -> Vec<Value> {
+        cfg["app"]["windows"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn linux_config_keeps_both_windows_and_makes_only_main_transparent() {
+        let base: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let linux: Value = serde_json::from_str(include_str!("../tauri.linux.conf.json")).unwrap();
+        let mut merged = base.clone();
+        merge_patch(&mut merged, &linux);
+
+        // The shared config never turns transparency on (Windows composes through DComp).
+        assert!(windows(&base).iter().all(|w| w["transparent"] == Value::Bool(false)));
+
+        let merged_windows = windows(&merged);
+        let labels: Vec<&str> = merged_windows.iter().filter_map(|w| w["label"].as_str()).collect();
+        assert_eq!(labels, ["splash", "main"]);
+        for (b, m) in windows(&base).iter().zip(&merged_windows) {
+            let (b, m) = (b.as_object().unwrap(), m.as_object().unwrap());
+            assert!(!m.contains_key("additionalBrowserArgs"), "WebView2-only flags leak to Linux");
+            // Every other setting is a faithful copy, so edits to the shared config are noticed.
+            for (k, v) in b {
+                if k == "additionalBrowserArgs" || k == "transparent" {
+                    continue;
+                }
+                assert_eq!(m.get(k), Some(v), "window {:?} key {k}", b["label"]);
+            }
+            assert_eq!(m.len(), b.len() - usize::from(b.contains_key("additionalBrowserArgs")));
+        }
+        assert_eq!(merged_windows[0]["transparent"], Value::Bool(false), "splash stays opaque");
+        assert_eq!(merged_windows[1]["transparent"], Value::Bool(true), "main shows the canvas below");
+        // Everything outside the windows is untouched.
+        assert_eq!(merged["app"]["security"], base["app"]["security"]);
+        assert_eq!(merged["bundle"], base["bundle"]);
+    }
+}
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {

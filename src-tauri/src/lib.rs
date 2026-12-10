@@ -2814,11 +2814,16 @@ fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
     }
 
     if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        // Linux: `alwaysOnTop` does not hold on Wayland, so the splash goes first and the
+        // main window never appears under (or flashes over) it.
+        #[cfg(target_os = "linux")]
+        close_splash_window(app);
         let _ = main_window.unminimize();
         let _ = main_window.show();
         if !already_revealed && !main_window.is_maximized().unwrap_or(false) {
             let _ = main_window.maximize();
         }
+        #[cfg(not(target_os = "linux"))]
         if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
             let _ = splash_window.hide();
             let _ = splash_window.destroy();
@@ -2847,6 +2852,14 @@ fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn close_splash_window(app: &tauri::AppHandle) {
+    if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
+        let _ = splash_window.hide();
+        let _ = splash_window.destroy();
+    }
+}
+
 async fn finish_splash_handoff(app: tauri::AppHandle, with_fade: bool) {
     use std::sync::atomic::Ordering;
     if SPLASH_HANDOFF_STARTED.swap(true, Ordering::AcqRel) {
@@ -2856,6 +2869,8 @@ async fn finish_splash_handoff(app: tauri::AppHandle, with_fade: bool) {
         native_engine::log_engine_line("Splash handoff: showing main window behind splash fade");
         // Show & maximize the main window underneath the `alwaysOnTop` splash first so
         // WebView2 unthrottles and DX12 presents its first maximized frame during the fade!
+        // (Not on Linux: there the splash fades alone and closes before `main` is shown.)
+        #[cfg(not(target_os = "linux"))]
         if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
             let _ = main_window.unminimize();
             let _ = main_window.show();
@@ -3005,6 +3020,10 @@ pub fn run() {
     }
 
     let startup_crash_fallback = gpu_guard::check_startup_crash_fallback();
+    // WebKitGTK reads its environment when the first web view is created: decide the
+    // DMA-BUF renderer now, before the builder exists.
+    #[cfg(target_os = "linux")]
+    native_engine::prepare_linux_webkit_environment(startup_crash_fallback);
     let startup_gpu_prefs =
         native_engine::gpu_prefs_from_startup_config(&startup_perf, startup_crash_fallback);
     let startup_vram_budget_bytes = system_perf::resolve_initial_vram_budget_bytes(&startup_perf);
@@ -3152,7 +3171,39 @@ pub fn run() {
                             });
                         }
                     }
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(target_os = "linux")]
+                    {
+                        let on_engine_done_app = app.handle().clone();
+                        if let Err(err) = native_engine::init_for_main_window(
+                            app.handle().clone(),
+                            &main_window,
+                            startup_gpu_prefs,
+                            startup_vram_budget_bytes,
+                            move |engine_ok| {
+                                emit_splash_progress(
+                                    &on_engine_done_app,
+                                    55,
+                                    Some("Loading studio..."),
+                                    false,
+                                );
+                                if engine_ok
+                                    && MAIN_WINDOW_REVEALED
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    native_engine::notify_window_shown();
+                                    let _ = on_engine_done_app.emit_to(
+                                        MAIN_WINDOW_LABEL,
+                                        native_engine::EVENT_VIEWPORT_INVALIDATED,
+                                        (),
+                                    );
+                                }
+                            },
+                        ) {
+                            eprintln!("[native_engine] initialization failed (falling back): {err}");
+                            emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
+                        }
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                     {
                         native_engine::mark_init_finished();
                         emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);

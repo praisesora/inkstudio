@@ -66,6 +66,8 @@ mod sut_field_parity_tests;
 mod wave2b_tests;
 #[cfg(test)]
 mod cpu_engine_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_frame_tests;
 
 pub use camera::{
     clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css, viewport_css_to_doc,
@@ -120,6 +122,10 @@ pub use types::{
     InteractionPolicy, ModifierAction, ModifierKeyBindings, NativeInputSample, NativeNavEvent,
     NativeNavGesture, NativeToolKind, ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget,
     ThumbnailUpdate, UiRect, ViewportRect, WheelNavMode,
+};
+#[cfg(target_os = "linux")]
+pub use types::{
+    ExternalFrame, ExternalFrameSink, FrameDirtyRect, LinuxRawSurfaceHandles,
 };
 
 /// Serializes DX12 GPU test device allocations across all test modules so default parallel

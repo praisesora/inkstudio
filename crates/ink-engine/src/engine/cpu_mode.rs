@@ -14,7 +14,10 @@ use crate::cpu::viewport::{visible_doc_rect, CpuViewParams, SampleQuality};
 use crate::cpu::{CPU_ADAPTER_NAME, CPU_BACKEND_LABEL};
 use crate::tiles::allocate_tile_version;
 
+#[cfg(not(target_os = "linux"))]
 const CPU_COMPOSITION_LABEL: &str = "DirectComposition (CPU compatibility renderer)";
+#[cfg(target_os = "linux")]
+const CPU_COMPOSITION_LABEL: &str = "Linux (CPU compatibility renderer)";
 /// Reply for Liquify in CPU mode; the UI matches "CPU compatibility mode" to show a notice.
 pub(crate) const LIQUIFY_NOT_IN_CPU_MODE: &str =
     "Liquify needs the GPU renderer; it is not available in CPU compatibility mode";

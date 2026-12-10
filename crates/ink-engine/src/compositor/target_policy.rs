@@ -83,9 +83,37 @@ pub fn largest_display_pixels() -> u64 {
     best
 }
 
+/// No portable probe: Linux hosts report the size through `EngineConfig::largest_display_pixels`
+/// (GDK monitors), which keeps GTK out of the engine.
 #[cfg(not(target_os = "windows"))]
 pub fn largest_display_pixels() -> u64 {
     0
+}
+
+/// Largest display size reported by the host (`EngineConfig::largest_display_pixels`, 0 = not
+/// reported). Process-wide because there is one window engine per process.
+static HOST_DISPLAY_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records the host-reported largest display size (0 keeps the built-in probe).
+pub fn set_host_display_pixels(pixels: u64) {
+    HOST_DISPLAY_PIXELS.store(pixels, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The display size the target policy uses: the host-reported size when there is one, else the
+/// built-in probe (DXGI outputs on Windows, nothing on Linux).
+pub fn effective_largest_display_pixels() -> u64 {
+    resolve_display_pixels(
+        HOST_DISPLAY_PIXELS.load(std::sync::atomic::Ordering::Relaxed),
+        largest_display_pixels,
+    )
+}
+
+fn resolve_display_pixels(host_reported: u64, probe: impl FnOnce() -> u64) -> u64 {
+    if host_reported > 0 {
+        host_reported
+    } else {
+        probe()
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +142,27 @@ mod tests {
         assert_eq!(f, wgpu::TextureFormat::Rgba8Unorm);
         let (f, _) = choose_with_override(Some("16"), wgpu::DeviceType::IntegratedGpu, small, small);
         assert_eq!(f, wgpu::TextureFormat::Rgba16Float);
+    }
+
+    #[test]
+    fn host_reported_display_size_wins_and_zero_keeps_the_probe() {
+        assert_eq!(resolve_display_pixels(UHD_PIXELS, || 1), UHD_PIXELS);
+        assert_eq!(resolve_display_pixels(0, || 1920 * 1080), 1920 * 1080);
+        let mut probed = false;
+        let _ = resolve_display_pixels(5, || {
+            probed = true;
+            0
+        });
+        assert!(!probed, "a host-reported size must not run the probe");
+    }
+
+    #[test]
+    fn host_reported_4k_monitor_picks_8bit_targets_on_a_discrete_gpu() {
+        // A maximized window on a 4K Linux monitor starts as a 1×1 surface: only the
+        // host-reported display size can select the 8-bit targets up front.
+        let display = resolve_display_pixels(3840 * 2160, largest_display_pixels);
+        let (f, reason) = choose_with_override(None, wgpu::DeviceType::DiscreteGpu, 1, display);
+        assert_eq!(f, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(reason.contains("4K"));
     }
 }
