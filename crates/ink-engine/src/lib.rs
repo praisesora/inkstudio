@@ -247,7 +247,7 @@ mod tests {
 
         let diag = handle.diagnostics();
         assert!(diag.ready);
-        assert_eq!(diag.backend, "DX12");
+        assert_eq!(diag.backend, crate::gpu::GPU_BACKEND_LABEL);
         assert!(saw_camera_zoom, "native wheel zoom should emit CameraChanged");
         handle.shutdown();
         assert!(!handle.is_running());

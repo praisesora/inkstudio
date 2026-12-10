@@ -18,9 +18,12 @@ rayon = "1.10"
 rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# GPU backend per OS: DX12 on Windows, Vulkan on Linux. Never enable `gles`: the brush shaders
+# need 32 sampled textures per stage (`brush::stroke_pages`), more than GLES 3.1 guarantees.
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 # CPU compatibility backend: shows the CPU-rendered viewport through a D3D11 composition
 # swapchain on the same DirectComposition visual (D3D11 runs on every Windows 10/11 PC, VM, RDP).
 windows = { version = "0.62", features = [
@@ -38,3 +41,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }

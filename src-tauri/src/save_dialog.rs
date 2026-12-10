@@ -860,32 +860,34 @@ mod tests {
     fn test_normalize_chosen_save_path_prevents_chained_extensions() {
         let ink = vec!["ink".to_string()];
         let png = vec!["png".to_string()];
+        // A folder in the host OS's path syntax (`\` is not a path separator on Linux).
+        let art = Path::new(if cfg!(windows) { "C:\\Art" } else { "/home/user/Art" });
 
         assert_eq!(
-            normalize_chosen_save_path(Path::new("C:\\Art\\Hero.ink.ink.ink.png.ink"), &ink),
-            PathBuf::from("C:\\Art\\Hero.ink")
+            normalize_chosen_save_path(&art.join("Hero.ink.ink.ink.png.ink"), &ink),
+            art.join("Hero.ink")
         );
         assert_eq!(
-            normalize_chosen_save_path(Path::new("C:\\Art\\Hero.ink.png"), &png),
-            PathBuf::from("C:\\Art\\Hero.png")
+            normalize_chosen_save_path(&art.join("Hero.ink.png"), &png),
+            art.join("Hero.png")
         );
         assert_eq!(
-            normalize_chosen_save_path(Path::new("C:\\Art\\Hero.png.ink"), &ink),
-            PathBuf::from("C:\\Art\\Hero.ink")
+            normalize_chosen_save_path(&art.join("Hero.png.ink"), &ink),
+            art.join("Hero.ink")
         );
         assert_eq!(
-            normalize_chosen_save_path(Path::new("C:\\Art\\Chapter 1.2"), &ink),
-            PathBuf::from("C:\\Art\\Chapter 1.2.ink")
+            normalize_chosen_save_path(&art.join("Chapter 1.2"), &ink),
+            art.join("Chapter 1.2.ink")
         );
         assert_eq!(
-            normalize_chosen_save_path(Path::new("C:\\Art\\Chapter 1.2.ink"), &ink),
-            PathBuf::from("C:\\Art\\Chapter 1.2.ink")
+            normalize_chosen_save_path(&art.join("Chapter 1.2.ink"), &ink),
+            art.join("Chapter 1.2.ink")
         );
         // Compound color-set JSON extension stays clean when expected is json
         let json = vec!["json".to_string()];
         assert_eq!(
-            normalize_chosen_save_path(Path::new("C:\\Art\\palette.inkcolorset.json"), &json),
-            PathBuf::from("C:\\Art\\palette.inkcolorset.json")
+            normalize_chosen_save_path(&art.join("palette.inkcolorset.json"), &json),
+            art.join("palette.inkcolorset.json")
         );
     }
 

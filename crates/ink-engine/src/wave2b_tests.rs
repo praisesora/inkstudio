@@ -697,10 +697,12 @@ fn test_wave2b_lock_free_hit_test_zero_false_drops_under_concurrent_writes() {
     }]);
 
     let done = Arc::new(AtomicBool::new(false));
+    let live_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut readers = Vec::new();
     for _ in 0..4 {
         let ht_r = ht.clone();
         let done_r = Arc::clone(&done);
+        let live_reads_r = Arc::clone(&live_reads);
         readers.push(std::thread::spawn(move || {
             let mut reads = 0usize;
             while !done_r.load(Ordering::Relaxed) {
@@ -712,13 +714,22 @@ fn test_wave2b_lock_free_hit_test_zero_false_drops_under_concurrent_writes() {
                 // Point (120, 120) is always covered by the occluder
                 assert!(!ht_r.try_should_capture_native_stroke(120.0, 120.0));
                 reads += 1;
+                live_reads_r.fetch_add(1, Ordering::Relaxed);
             }
             reads
         }));
     }
 
-    // Mutate occluded_rects & policy thousands of times concurrently
-    for i in 0..4_000 {
+    // Mutate occluded_rects & policy thousands of times concurrently. On a busy machine (CI runs
+    // test binaries side by side on few cores) the 4 000 writes can finish before the readers are
+    // even scheduled, so keep writing until the readers have overlapped them (10 s cap).
+    let write_start = std::time::Instant::now();
+    let mut i = 0u32;
+    while i < 4_000
+        || (live_reads.load(Ordering::Relaxed) <= 1000
+            && write_start.elapsed() < Duration::from_secs(10))
+    {
+        i += 1;
         ht.set_occluded_rects(vec![UiRect {
             x: 105.0,
             y: 60.0,

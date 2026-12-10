@@ -37,12 +37,25 @@ use crate::types::{
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Tile-pool budget on WARP. Its "VRAM" is system RAM the CPU rasterizer walks every frame.
 pub(crate) const SOFTWARE_ADAPTER_VRAM_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// GPU API name shown in diagnostics (`EngineDiagnostics::backend`, composition labels).
+#[cfg(target_os = "windows")]
+pub(crate) const GPU_BACKEND_LABEL: &str = "DX12";
+#[cfg(not(target_os = "windows"))]
+pub(crate) const GPU_BACKEND_LABEL: &str = "Vulkan";
+
+/// Name of the OS software rasterizer the GPU path can fall back to (headless targets only).
+#[cfg(target_os = "windows")]
+const SOFTWARE_ADAPTER_LABEL: &str = "WARP";
+#[cfg(not(target_os = "windows"))]
+const SOFTWARE_ADAPTER_LABEL: &str = "llvmpipe";
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -625,7 +638,8 @@ impl GpuRenderer {
         let remote_drafts =
             RemotePeerDraftManager::new(&device, compositor.target_format());
 
-        let is_intel_uma_adapter = {
+        // The Intel UMA driver-cache flush works around Intel's D3D12 driver; never on Mesa.
+        let is_intel_uma_adapter = cfg!(target_os = "windows") && {
             let info = env.adapter.get_info();
             info.device_type == wgpu::DeviceType::IntegratedGpu
                 && info.name.to_ascii_lowercase().contains("intel")
@@ -648,7 +662,7 @@ impl GpuRenderer {
             is_software_adapter: env.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             uma_freed_bytes_since_flush: 0,
             present_mode_label: "Headless".to_string(),
-            composition_mode_label: "Headless DX12".to_string(),
+            composition_mode_label: format!("Headless {GPU_BACKEND_LABEL}"),
             gpu_preferences: GpuInitPreferences::default(),
             doc_width: doc_w,
             doc_height: doc_h,
@@ -688,35 +702,7 @@ impl GpuRenderer {
             return Err("Null DirectComposition visual pointer".to_string());
         }
 
-        // Prefer the DXC build shipped next to the executable (loaded by absolute path, never from
-        // PATH, so a stale/unsigned `dxcompiler.dll` from Chrome/EdgeWebView/games can't be picked
-        // up). DXC compiles our shaders 3-7x faster than FXC (e.g. Natural Paint 10.7 s -> 1.6 s on
-        // Iris Xe), which removes multi-second first-stroke and document-open stalls. wgpu only
-        // exposes Shader Model 6 adapters under DXC, so older GPUs find no adapter here and fall
-        // through to FXC (`D3DCompiler_47.dll`, in every Windows 10/11 install, SM 5.1 + WARP).
-        // `Auto` stays as the last resort. `INK_ENGINE_DX12_COMPILER=fxc|auto` overrides the order.
-        let compiler_override = std::env::var("INK_ENGINE_DX12_COMPILER")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase());
-        let bundled_dxc = Self::bundled_dxc_path();
-        let mut compiler_order: Vec<(&'static str, wgpu::Dx12Compiler)> = Vec::with_capacity(3);
-        match compiler_override.as_deref() {
-            Some("auto") => {
-                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
-                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
-            }
-            Some("fxc") => {
-                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
-                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
-            }
-            _ => {
-                if let Some(dxc_path) = bundled_dxc {
-                    compiler_order.push(("DXC", wgpu::Dx12Compiler::DynamicDxc { dxc_path }));
-                }
-                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
-                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
-            }
-        }
+        let compiler_order = Self::shader_compiler_passes();
 
         let mut attempt_errors: Vec<String> = Vec::new();
 
@@ -729,7 +715,7 @@ impl GpuRenderer {
         // (`crate::cpu`) instead of WARP: WARP is far slower and kept losing the device on the
         // PCs that ended up there (issue #8). WARP stays available as an explicit debug choice
         // (`INK_ENGINE_BACKEND=warp`) and as the last resort for headless tests / exports.
-        let allow_warp_fallback = !matches!(target, SurfaceTarget::CompositionVisual { .. });
+        let allow_warp_fallback = !target.is_visual();
         let software_passes: &[bool] = if preferences.force_software_adapter {
             &[true]
         } else if allow_warp_fallback {
@@ -748,15 +734,13 @@ impl GpuRenderer {
                 |a: &wgpu::Adapter| (a.get_info().device_type == wgpu::DeviceType::Cpu) == software_pass;
             for (compiler_label, compiler) in compiler_order.iter().cloned() {
                 let t_inst = std::time::Instant::now();
-                let instance = Self::create_dx12_instance_with_compiler(compiler);
+                let instance = Self::create_platform_instance(compiler);
                 if profile_init {
                     eprintln!("[gpu-init] create_instance({compiler_label}): {:.1} ms", t_inst.elapsed().as_secs_f64() * 1000.0);
                 }
                 let probe_surface = match &target {
                     SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
-                        match instance.create_surface_unsafe(
-                            wgpu::SurfaceTargetUnsafe::CompositionVisual(*visual_ptr as *mut c_void),
-                        ) {
+                        match Self::create_visual_surface(&instance, *visual_ptr) {
                             Ok(s) => Some(s),
                             Err(e) => {
                                 attempt_errors.push(format!(
@@ -832,16 +816,12 @@ impl GpuRenderer {
                     // Re-create probe_surface for multi-adapter fallback enumeration
                     let probe_surface_fb = match &target {
                         SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
-                            instance
-                                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                                    *visual_ptr as *mut c_void,
-                                ))
-                                .ok()
+                            Self::create_visual_surface(&instance, *visual_ptr).ok()
                         },
                         SurfaceTarget::Headless { .. } => None,
                     };
                     let mut adapters =
-                        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+                        pollster::block_on(instance.enumerate_adapters(Self::active_backends()));
                     adapters.retain(|a| adapter_matches_pass(a));
                     if let Some(ref surface) = probe_surface_fb {
                         adapters.retain(|a| a.is_surface_supported(surface));
@@ -886,7 +866,7 @@ impl GpuRenderer {
                     continue;
                 }
 
-                let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+                let mut adapters = pollster::block_on(instance.enumerate_adapters(Self::active_backends()));
                 if profile_init {
                     eprintln!("[gpu-init] enumerate_adapters({}): {:.1} ms", adapters.len(), t_enum.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -988,7 +968,7 @@ impl GpuRenderer {
         }
 
         Err(format!(
-            "Failed to initialize DX12 renderer after {} attempt(s): {}",
+            "Failed to initialize {GPU_BACKEND_LABEL} renderer after {} attempt(s): {}",
             attempt_errors.len(),
             attempt_errors.join(" | ")
         ))
@@ -1050,12 +1030,8 @@ impl GpuRenderer {
                     if visual_ptr == 0 {
                         return Err("Null DirectComposition visual pointer".to_string());
                     }
-                    let surface = unsafe {
-                        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                            visual_ptr as *mut c_void,
-                        ))
-                    }
-                    .map_err(|e| format!("Failed to create wgpu DX12 composition surface: {e}"))?;
+                    let surface = unsafe { Self::create_visual_surface(&instance, visual_ptr) }
+                        .map_err(|e| format!("Failed to create wgpu DX12 composition surface: {e}"))?;
                     (
                         Some(surface),
                         Some(visual_ptr),
@@ -1071,15 +1047,31 @@ impl GpuRenderer {
 
         let adapter_info = adapter.get_info();
         let is_software_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
-        let is_intel_uma_adapter = adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
+        // The Intel UMA driver-cache flush works around Intel's D3D12 driver; never on Mesa.
+        let is_intel_uma_adapter = cfg!(target_os = "windows")
+            && adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
             && adapter_info.name.to_ascii_lowercase().contains("intel");
         let adapter_name = if adapter_info.name.is_empty() {
-            "DX12 GPU".to_string()
+            format!("{GPU_BACKEND_LABEL} GPU")
         } else {
             adapter_info.name.clone()
         };
 
         let adapter_limits = adapter.limits();
+        // Every D3D12 device has at least 128 per stage; old Vulkan drivers may have fewer. Such an
+        // adapter can't run the brush shaders, so it is skipped (window targets then get the CPU
+        // renderer) instead of failing at the first stroke.
+        #[cfg(not(target_os = "windows"))]
+        if adapter_limits.max_sampled_textures_per_shader_stage
+            < crate::brush::stroke_pages::STROKE_POOL_MIN_SAMPLED_TEXTURES
+        {
+            return Err(format!(
+                "'{}' allows only {} sampled textures per shader stage ({} needed)",
+                adapter_name,
+                adapter_limits.max_sampled_textures_per_shader_stage,
+                crate::brush::stroke_pages::STROKE_POOL_MIN_SAMPLED_TEXTURES
+            ));
+        }
         let mut required_limits = if conservative_limits {
             wgpu::Limits::default()
         } else {
@@ -1228,9 +1220,9 @@ impl GpuRenderer {
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let comp_label = if is_software_adapter {
-                    "Headless DX12 (WARP Software)".to_string()
+                    format!("Headless {GPU_BACKEND_LABEL} ({SOFTWARE_ADAPTER_LABEL} Software)")
                 } else {
-                    "Headless DX12".to_string()
+                    format!("Headless {GPU_BACKEND_LABEL}")
                 };
                 (
                     OutputTarget::Headless {
@@ -1634,6 +1626,7 @@ impl GpuRenderer {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn device_removed_reason(&self) -> Option<i32> {
         // SAFETY: read-only query on the raw ID3D12Device; the hal guard keeps it alive.
         let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }?;
@@ -1643,9 +1636,111 @@ impl GpuRenderer {
         }
     }
 
+    /// D3D12's device-removed reason has no Vulkan counterpart.
+    #[cfg(not(target_os = "windows"))]
+    fn device_removed_reason(&self) -> Option<i32> {
+        None
+    }
+
+    /// Shader-compiler passes tried in order, each with its own `wgpu::Instance`.
+    #[cfg(target_os = "windows")]
+    fn shader_compiler_passes() -> Vec<(&'static str, wgpu::Dx12Compiler)> {
+        // Prefer the DXC build shipped next to the executable (loaded by absolute path, never from
+        // PATH, so a stale/unsigned `dxcompiler.dll` from Chrome/EdgeWebView/games can't be picked
+        // up). DXC compiles our shaders 3-7x faster than FXC (e.g. Natural Paint 10.7 s -> 1.6 s on
+        // Iris Xe), which removes multi-second first-stroke and document-open stalls. wgpu only
+        // exposes Shader Model 6 adapters under DXC, so older GPUs find no adapter here and fall
+        // through to FXC (`D3DCompiler_47.dll`, in every Windows 10/11 install, SM 5.1 + WARP).
+        // `Auto` stays as the last resort. `INK_ENGINE_DX12_COMPILER=fxc|auto` overrides the order.
+        let compiler_override = std::env::var("INK_ENGINE_DX12_COMPILER")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        let bundled_dxc = Self::bundled_dxc_path();
+        let mut compiler_order: Vec<(&'static str, wgpu::Dx12Compiler)> = Vec::with_capacity(3);
+        match compiler_override.as_deref() {
+            Some("auto") => {
+                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
+                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
+            }
+            Some("fxc") => {
+                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
+                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
+            }
+            _ => {
+                if let Some(dxc_path) = bundled_dxc {
+                    compiler_order.push(("DXC", wgpu::Dx12Compiler::DynamicDxc { dxc_path }));
+                }
+                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
+                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
+            }
+        }
+        compiler_order
+    }
+
+    /// Vulkan compiles WGSL through Naga to SPIR-V: one pass, and the DX12 compiler value is unused.
+    #[cfg(not(target_os = "windows"))]
+    fn shader_compiler_passes() -> Vec<(&'static str, wgpu::Dx12Compiler)> {
+        vec![("Vulkan", wgpu::Dx12Compiler::Auto)]
+    }
+
+    /// GPU APIs the engine enumerates adapters on.
+    #[cfg(target_os = "windows")]
+    fn active_backends() -> wgpu::Backends {
+        wgpu::Backends::DX12
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn active_backends() -> wgpu::Backends {
+        wgpu::Backends::VULKAN
+    }
+
+    #[cfg(target_os = "windows")]
+    fn create_platform_instance(shader_compiler: wgpu::Dx12Compiler) -> wgpu::Instance {
+        Self::create_dx12_instance_with_compiler(shader_compiler)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn create_platform_instance(_shader_compiler: wgpu::Dx12Compiler) -> wgpu::Instance {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = Self::active_backends();
+        desc.flags = if std::env::var_os("INK_ENGINE_GPU_VALIDATION").is_some() {
+            wgpu::InstanceFlags::VALIDATION
+        } else {
+            wgpu::InstanceFlags::empty()
+        };
+        wgpu::Instance::new(desc)
+    }
+
+    /// Creates the swapchain surface on a DirectComposition visual.
+    ///
+    /// # Safety
+    /// `visual_ptr` must be a live `IDCompositionVisual` (see `SurfaceTarget::CompositionVisual`).
+    #[cfg(target_os = "windows")]
+    unsafe fn create_visual_surface(
+        instance: &wgpu::Instance,
+        visual_ptr: usize,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                visual_ptr as *mut c_void,
+            ))
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// DirectComposition exists only on Windows; Linux hosts never build this target.
+    #[cfg(not(target_os = "windows"))]
+    unsafe fn create_visual_surface(
+        _instance: &wgpu::Instance,
+        _visual_ptr: usize,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        Err("DirectComposition visual targets are only supported on Windows".to_string())
+    }
+
     /// Absolute path of the `dxcompiler.dll` bundled with the app, if both it and its `dxil.dll`
     /// validator sit next to the running executable. `INK_ENGINE_DXC_PATH` (path to a
     /// `dxcompiler.dll`) overrides the location, e.g. for tests and profiling.
+    #[cfg(target_os = "windows")]
     fn bundled_dxc_path() -> Option<String> {
         let dxc = match std::env::var_os("INK_ENGINE_DXC_PATH") {
             Some(p) => std::path::PathBuf::from(p),
@@ -1659,6 +1754,7 @@ impl GpuRenderer {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn create_dx12_instance_with_compiler(shader_compiler: wgpu::Dx12Compiler) -> wgpu::Instance {
         let flags = if std::env::var_os("INK_ENGINE_GPU_VALIDATION").is_some() {
             wgpu::InstanceFlags::VALIDATION
@@ -5195,6 +5291,7 @@ mod startup_resilience_tests {
             renderer.composition_mode_label(),
             elapsed_ms
         );
+        #[cfg(target_os = "windows")]
         assert!(
             renderer
                 .adapter_name()
@@ -5202,6 +5299,14 @@ mod startup_resilience_tests {
                 .contains("basic render")
                 || renderer.composition_mode_label().contains("WARP"),
             "Expected Microsoft Basic Render Driver (WARP), got '{}' ({})",
+            renderer.adapter_name(),
+            renderer.composition_mode_label()
+        );
+        // Linux: Mesa lavapipe, the software Vulkan driver (adapter name "llvmpipe ...").
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            renderer.is_software_adapter(),
+            "Expected a software Vulkan adapter (lavapipe), got '{}' ({})",
             renderer.adapter_name(),
             renderer.composition_mode_label()
         );

@@ -234,7 +234,7 @@ impl EngineHandle {
             .spawn(move || {
                 elevate_render_thread_priority();
 
-                let is_visual_target = matches!(target, SurfaceTarget::CompositionVisual { .. });
+                let is_visual_target = target.is_visual();
                 let spawn_prewarm = is_visual_target || config.prewarm_headless;
                 let mut gpu_prefs = config.gpu_preferences;
                 // `INK_ENGINE_BACKEND=cpu|warp|gpu` overrides the saved preference (diagnostics).
@@ -293,7 +293,7 @@ impl EngineHandle {
                     EngineDiagnostics {
                         ready: true,
                         adapter_name: renderer.adapter_name().to_string(),
-                        backend: "DX12".to_string(),
+                        backend: crate::gpu::GPU_BACKEND_LABEL.to_string(),
                         present_mode: renderer.present_mode_label().to_string(),
                         doc_width: config.doc_width,
                         doc_height: config.doc_height,
@@ -5934,7 +5934,7 @@ impl EngineThreadState {
             let diag = EngineDiagnostics {
                 ready: true,
                 adapter_name: self.renderer.adapter_name().to_string(),
-                backend: "DX12".to_string(),
+                backend: crate::gpu::GPU_BACKEND_LABEL.to_string(),
                 present_mode: self.renderer.present_mode_label().to_string(),
                 fps,
                 frame_time_ms: self.ema_frame_time_ms,
