@@ -1,4 +1,11 @@
-import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import React, {
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useCallback,
+} from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
@@ -428,7 +435,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   );
   const [isFilterStripOpen, setIsFilterStripOpen] = useState(false);
   const [isColorLabelPickerOpen, setIsColorLabelPickerOpen] = useState(false);
+  const [colorLabelPopoverPos, setColorLabelPopoverPos] = useState<{ top: number; left: number }>({
+    top: 80,
+    left: 80,
+  });
   const colorLabelPickerRef = useRef<HTMLDivElement>(null);
+  const colorLabelPopoverRef = useRef<HTMLDivElement>(null);
 
   const [contextMenu, setContextMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
@@ -574,7 +586,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   useEffect(() => {
     notifyOccludersDirty();
     return () => notifyOccludersDirty();
-  }, [Boolean(contextMenu), isColorLabelPickerOpen, blendMenuOpen, Boolean(bgColorPicker)]);
+  }, [
+    Boolean(contextMenu),
+    isColorLabelPickerOpen,
+    colorLabelPopoverPos.left,
+    colorLabelPopoverPos.top,
+    blendMenuOpen,
+    Boolean(bgColorPicker),
+  ]);
 
   useEffect(() => {
     if (!blendMenuOpen) return;
@@ -611,6 +630,46 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
       }
     };
   }, [endEyeSwipe]);
+
+  const computeColorLabelPopoverPos = useCallback(() => {
+    if (typeof window === 'undefined') return { top: 80, left: 80 };
+    const trigger = colorLabelPickerRef.current;
+    if (!trigger) return { top: 80, left: 80 };
+    const rect = trigger.getBoundingClientRect();
+    const popRect = colorLabelPopoverRef.current?.getBoundingClientRect();
+    const estWidth = LAYER_COLOR_LABEL_PRESETS.length * 20 + 16;
+    const width = popRect && popRect.width > 0 ? Math.ceil(popRect.width) : estWidth;
+    const height = popRect && popRect.height > 0 ? Math.ceil(popRect.height) : 30;
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(
+      margin,
+      Math.min(Math.round(rect.left), Math.max(margin, vw - width - margin))
+    );
+    let top = Math.round(rect.bottom + 4);
+    if (top + height > vh - margin) {
+      top = Math.max(margin, Math.round(rect.top - height - 4));
+    }
+    return { top, left };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isColorLabelPickerOpen) return;
+    const syncPos = () => {
+      const next = computeColorLabelPopoverPos();
+      setColorLabelPopoverPos((prev) =>
+        prev.top === next.top && prev.left === next.left ? prev : next
+      );
+    };
+    syncPos();
+    window.addEventListener('resize', syncPos);
+    window.addEventListener('scroll', syncPos, true);
+    return () => {
+      window.removeEventListener('resize', syncPos);
+      window.removeEventListener('scroll', syncPos, true);
+    };
+  }, [isColorLabelPickerOpen, computeColorLabelPopoverPos]);
 
   useEffect(() => {
     if (!isColorLabelPickerOpen) return;
@@ -1480,7 +1539,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                               size="xs"
                               data-testid="active-layer-color-label-btn"
                               active={Boolean(activeLayerColorPreset) || isColorLabelPickerOpen}
-                              onClick={() => setIsColorLabelPickerOpen((p) => !p)}
+                              onClick={() => {
+                                if (!isColorLabelPickerOpen) {
+                                  setColorLabelPopoverPos(computeColorLabelPopoverPos());
+                                  setIsColorLabelPickerOpen(true);
+                                } else {
+                                  setIsColorLabelPickerOpen(false);
+                                }
+                              }}
                               title={
                                 activeLayerColorPreset
                                   ? t('Layer Color Label: {name}', {
@@ -1501,10 +1567,16 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                             />
                             {isColorLabelPickerOpen && (
                               <div
+                                ref={colorLabelPopoverRef}
                                 data-testid="active-layer-color-label-popover"
                                 data-native-occluder="true"
                                 onPointerDown={(e) => e.stopPropagation()}
-                                className="absolute left-0 top-6 z-40 p-1.5 rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover flex items-center gap-1"
+                                onWheel={(e) => e.stopPropagation()}
+                                style={{
+                                  top: colorLabelPopoverPos.top,
+                                  left: colorLabelPopoverPos.left,
+                                }}
+                                className="fixed z-50 p-1.5 rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover flex items-center gap-1"
                               >
                                 {LAYER_COLOR_LABEL_PRESETS.map((preset) => {
                                   const currentLabel: LayerColorLabel =

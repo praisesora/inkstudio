@@ -250,7 +250,7 @@ export const QuickPaletteEditor: React.FC<QuickPaletteEditorProps> = ({
           </span>
         </div>
 
-        <div className="space-y-0.5 max-h-28 overflow-y-auto pr-0.5">
+        <div className="space-y-0.5 max-h-28 overflow-y-auto overscroll-contain pr-0.5">
           {config.actionIds.map((actionId, idx) => {
             const entry = catalogById.get(actionId);
             if (!entry) return null;
@@ -309,7 +309,7 @@ export const QuickPaletteEditor: React.FC<QuickPaletteEditorProps> = ({
         {availableToAdd.length > 0 && config.actionIds.length < MAX_QUICK_PALETTE_ACTIONS && (
           <div className="space-y-1">
             <div className="text-[10px] text-ui-muted">{t('Add Action')}</div>
-            <div className="grid grid-cols-2 gap-1 max-h-24 overflow-y-auto pr-0.5">
+            <div className="grid grid-cols-2 gap-1 max-h-24 overflow-y-auto overscroll-contain pr-0.5">
               {availableToAdd.map((entry) => (
                 <button
                   key={entry.id}
@@ -415,9 +415,10 @@ export const QuickPalettePopover: React.FC<QuickPalettePopoverProps> = ({
       data-testid="quick-palette-popover"
       data-native-occluder="true"
       onPointerDown={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
-      className={`absolute z-50 bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-popover p-2.5 space-y-2 text-[11px] text-ui-primary select-none ${
-        isEditing ? 'w-64' : 'w-52'
+      className={`absolute z-50 bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-popover p-2.5 space-y-2 text-[11px] text-ui-primary select-none overscroll-contain ${
+        isEditing ? 'w-64 max-h-[calc(100vh-24px)] overflow-y-auto' : 'w-52'
       }`}
       style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
     >

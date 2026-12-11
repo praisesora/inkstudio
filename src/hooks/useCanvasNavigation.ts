@@ -2413,6 +2413,17 @@ export function useCanvasNavigation({
     };
 
     const handleWheel = (e: WheelEvent) => {
+      // Let floating HUD popovers / native occluders (e.g. Quick Palette in edit mode)
+      // handle mouse-wheel scrolling natively instead of zooming/panning the document.
+      const rawTarget = e.target as Node | null;
+      const targetEl =
+        rawTarget && typeof (rawTarget as Element).closest === 'function'
+          ? (rawTarget as Element)
+          : (rawTarget?.parentElement ?? null);
+      if (targetEl && targetEl.closest('[data-native-occluder="true"]')) {
+        return;
+      }
+
       e.preventDefault();
 
       const viewportRect = cachedWheelRect || viewport.getBoundingClientRect();

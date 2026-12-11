@@ -1024,7 +1024,7 @@ const SelectionOptionsSegment: React.FC<{
           icon={<Scaling className="w-3 h-3" />}
           label={t('Transform')}
           title={t('Transform Selection (Ctrl+T)')}
-          onClick={onTransformSelection}
+          onClick={onTransformSelection ? () => onTransformSelection() : undefined}
         />
         <ActionChip label={t('Invert')} title={t('Invert Selection')} onClick={onInvertSelection} />
         <ActionChip
@@ -1165,7 +1165,7 @@ const TransformOptionsSegment: React.FC<{
           icon={<Scaling className="w-3 h-3 text-ui-accent" />}
           label={t('Free Transform')}
           title={t('Start Free Transform (Ctrl+T)')}
-          onClick={onTransformSelection}
+          onClick={onTransformSelection ? () => onTransformSelection() : undefined}
         />
         <BarDivider />
         <ActionChip

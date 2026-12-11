@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CanvasSelection, CanvasDimensions } from '../types/editor';
 import {
@@ -13,7 +13,9 @@ import {
   Maximize2,
   Minimize2,
   Feather,
+  GripVertical,
 } from 'lucide-react';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { useI18n } from '../i18n';
 
 interface SelectionOverlayProps {
@@ -71,6 +73,57 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 }) => {
   const { t, tc } = useI18n();
   const invZoom = 1 / Math.max(0.05, zoom || 1);
+  const actionBarRef = useRef<HTMLDivElement>(null);
+  const barDragCleanupRef = useRef<(() => void) | null>(null);
+  const [barPos, setBarPos] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (barDragCleanupRef.current) {
+        barDragCleanupRef.current();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selection || selection.isDraftPreview || hideActionBar) return;
+    notifyOccludersDirty();
+    return () => notifyOccludersDirty();
+  }, [Boolean(selection && !selection.isDraftPreview && !hideActionBar), barPos?.x, barPos?.y]);
+
+  const handleBarDragStart = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const bar = actionBarRef.current;
+    if (!bar) return;
+    const rect = bar.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const originX = rect.left;
+    const originY = rect.top;
+    const barW = rect.width;
+    const barH = rect.height;
+    if (barDragCleanupRef.current) barDragCleanupRef.current();
+
+    const handleMove = (ev: PointerEvent) => {
+      const maxX = Math.max(8, window.innerWidth - barW - 8);
+      const maxY = Math.max(8, window.innerHeight - barH - 8);
+      const nextX = Math.max(8, Math.min(maxX, originX + (ev.clientX - startX)));
+      const nextY = Math.max(8, Math.min(maxY, originY + (ev.clientY - startY)));
+      setBarPos({ x: nextX, y: nextY });
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      barDragCleanupRef.current = null;
+    };
+    barDragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  };
 
   const draftPathD = useMemo(() => {
     if (!selection?.isDraftPreview) return '';
@@ -119,10 +172,24 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
         !hideActionBar &&
         createPortal(
           <div
+            ref={actionBarRef}
+            data-testid="selection-action-bar"
             data-native-occluder="true"
-            className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 max-w-[95vw] bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-floating px-2 py-1 flex flex-wrap items-center justify-center gap-1 select-none text-[11px] text-ui-primary"
+            className={`fixed z-50 max-w-[95vw] bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-floating px-2 py-1 flex flex-wrap items-center justify-center gap-1 select-none text-[11px] text-ui-primary ${
+              barPos ? '' : 'bottom-10 left-1/2 -translate-x-1/2'
+            }`}
+            style={barPos ? { left: `${barPos.x}px`, top: `${barPos.y}px` } : undefined}
             onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
           >
+            <div
+              data-testid="selection-bar-drag-handle"
+              onPointerDown={handleBarDragStart}
+              title={t('Drag to move toolbar')}
+              className="flex items-center px-0.5 py-0.5 text-ui-muted hover:text-ui-primary cursor-grab active:cursor-grabbing"
+            >
+              <GripVertical className="w-3.5 h-3.5" />
+            </div>
             <button
               type="button"
               onClick={onDeselect}
@@ -266,7 +333,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
             <button
               type="button"
-              onClick={onTransformSelection}
+              onClick={() => onTransformSelection()}
               title={t('Transform Selection (Ctrl+T)')}
               className="px-2 py-1 text-ui-primary hover:bg-ui-control-hover rounded-ui-xs font-medium transition-colors cursor-pointer"
             >

@@ -214,6 +214,7 @@ export interface UseSelectionToolsParams {
   pushHistoryStep: PushHistoryStepFn;
   showToast: (msg: string) => void;
   onSyncNativeLayers?: (layers: LayerItem[], activeLayerId?: string) => void;
+  onSelectionClipboardUpdated?: (layerId?: string) => void;
   copySelectionToClipboard?: (
     selection: CanvasSelection,
     targetId?: string
@@ -267,6 +268,20 @@ export interface UseSelectionToolsResult {
   ) => boolean;
 }
 
+const VALID_TRANSFORM_MODES: ReadonlySet<TransformMode> = new Set<TransformMode>([
+  'affine',
+  'perspective',
+  'mesh',
+  'puppet',
+  'cage',
+]);
+
+function normalizeTransformMode(mode: unknown): TransformMode {
+  return typeof mode === 'string' && VALID_TRANSFORM_MODES.has(mode as TransformMode)
+    ? (mode as TransformMode)
+    : 'affine';
+}
+
 function getCombineMode(e?: React.PointerEvent<HTMLElement>): NativeSelectionCombineMode {
   if (!e) return 'replace';
   if (e.shiftKey && e.altKey) return 'intersect';
@@ -284,6 +299,7 @@ export function useSelectionTools({
   flushPendingHistoryTasks,
   updateLayerThumbnail,
   onSyncNativeLayers,
+  onSelectionClipboardUpdated,
   showToast,
 }: UseSelectionToolsParams): UseSelectionToolsResult {
   const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
@@ -414,12 +430,16 @@ export function useSelectionTools({
       return;
     }
     const docId = documentStore.getActiveDocumentId();
-    void nativeSelectionCopy(activeLayerId, docId)
+    const lid = activeLayerId;
+    void nativeSelectionCopy(lid, docId)
       .then((ok) => {
+        if (ok) {
+          onSelectionClipboardUpdated?.(lid);
+        }
         showToast(ok ? t('Copied selection to clipboard') : t('Selection is empty'));
       })
       .catch(() => {});
-  }, [activeLayer, activeLayerId, showToast]);
+  }, [activeLayer, activeLayerId, onSelectionClipboardUpdated, showToast]);
 
   const handleCutSelection = useCallback(() => {
     if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {
@@ -432,6 +452,7 @@ export function useSelectionTools({
     void nativeSelectionCut(lid, docId)
       .then((ok) => {
         if (ok) {
+          onSelectionClipboardUpdated?.(lid);
           updateLayerThumbnail(lid, true);
           showToast(t('Cut selection to clipboard'));
         } else {
@@ -439,7 +460,14 @@ export function useSelectionTools({
         }
       })
       .catch(() => {});
-  }, [activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
+  }, [
+    activeLayer,
+    activeLayerId,
+    flushPendingHistoryTasks,
+    onSelectionClipboardUpdated,
+    updateLayerThumbnail,
+    showToast,
+  ]);
 
   const handleMoveSelectionToNewLayer = useCallback(() => {
     if (!selection) return;
@@ -600,6 +628,7 @@ export function useSelectionTools({
         return;
       }
       flushPendingHistoryTasks?.();
+      const mode = normalizeTransformMode(initialMode);
       const targets =
         selectedLayerIds.length > 1
           ? selectedLayerIds
@@ -609,7 +638,7 @@ export function useSelectionTools({
       const hasSel = Boolean(selection);
       const fallbackId = activeLayerId;
 
-      void nativeTransformBegin(initialMode, targets)
+      void nativeTransformBegin(mode, targets)
         .then((snap) => {
           if (!snap || !snap.active) {
             showToast(t('Nothing to transform on selected layer'));

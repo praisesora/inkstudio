@@ -2124,7 +2124,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               </button>
               <button
                 type="button"
-                onClick={onTransformSelection}
+                onClick={() => onTransformSelection?.()}
                 className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-secondary hover:text-ui-primary flex items-center gap-1.5 cursor-pointer"
               >
                 <Scaling className="w-3 h-3" />

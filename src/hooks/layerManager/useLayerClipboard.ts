@@ -289,6 +289,24 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     ]
   );
 
+  // Record that Rust's native selection clipboard was populated by copy/cut selection
+  const markSelectionCopied = useCallback(
+    (targetId?: string) => {
+      const id = targetId || activeLayerIdRef.current;
+      const targetLayer = layersRef.current.find((l) => l.id === id);
+      layerClipboardRef.current = {
+        sourceLayerId: id,
+        name: targetLayer?.name || t('Selection'),
+        type: 'raster',
+        blendMode: targetLayer?.blendMode || 'normal',
+        opacity: targetLayer?.opacity ?? 1,
+        isSelection: true,
+        expressionColor: targetLayer?.expressionColor,
+      };
+    },
+    [activeLayerIdRef, layersRef]
+  );
+
   // Copy ONLY the selected pixels from a single layer inside Rust ink-engine
   const copySelectionToClipboard = useCallback(
     (
@@ -385,33 +403,50 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     const docId = activeSessionIdRef.current;
     const clip = layerClipboardRef.current;
 
+    const tryNativeSelectionPaste = async (fallbackName?: string) => {
+      if (!docId) return null;
+      const newId = `raster-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const snap = await nativeSelectionPaste(newId, docId);
+      if (!snap) return null;
+      const hydrated = snap.layers.map(fromNativeLayerNodeMeta);
+      layersRef.current = hydrated;
+      setLayers(hydrated);
+      const pastedId = snap.activeLayerId || newId;
+      const pastedLayer = hydrated.find((l) => l.id === pastedId);
+      setActiveLayerId(pastedId);
+      void requestNativeThumbnails(docId, [pastedId]);
+      return {
+        success: true,
+        layerId: pastedId,
+        layerName:
+          pastedLayer?.name ||
+          (fallbackName ? t('{name} (Selection)', { name: fallbackName }) : t('Pasted Layer')),
+      };
+    };
+
     if (clip && docId) {
       if (clip.isSelection) {
-        const newId = `raster-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-        const snap = await nativeSelectionPaste(newId, docId);
-        if (snap) {
-          const hydrated = snap.layers.map(fromNativeLayerNodeMeta);
-          layersRef.current = hydrated;
-          setLayers(hydrated);
-          const pastedId = snap.activeLayerId || newId;
-          const pastedLayer = hydrated.find((l) => l.id === pastedId);
-          setActiveLayerId(pastedId);
-          void requestNativeThumbnails(docId, [pastedId]);
-          return {
-            success: true,
-            layerId: pastedId,
-            layerName: pastedLayer?.name || t('{name} (Selection)', { name: clip.name }),
-          };
-        }
+        const pasted = await tryNativeSelectionPaste(clip.name);
+        if (pasted) return pasted;
       } else {
-        const newId = `raster-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-        const newName = t('{name} Copy', { name: clip.name });
-        insertNewLayerItem(newId, newName, clip.blendMode, clip.opacity, '');
-        setActiveLayerId(newId);
-        await duplicateNativeLayer(docId, clip.sourceLayerId, newId, true);
-        void requestNativeThumbnails(docId, [newId]);
-        return { success: true, layerId: newId, layerName: newName };
+        const sourceExistsInDoc = layersRef.current.some((l) => l.id === clip.sourceLayerId);
+        if (sourceExistsInDoc) {
+          const newId = `raster-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+          const newName = t('{name} Copy', { name: clip.name });
+          insertNewLayerItem(newId, newName, clip.blendMode, clip.opacity, '');
+          setActiveLayerId(newId);
+          await duplicateNativeLayer(docId, clip.sourceLayerId, newId, true);
+          void requestNativeThumbnails(docId, [newId]);
+          return { success: true, layerId: newId, layerName: newName };
+        }
+        const pasted = await tryNativeSelectionPaste(clip.name);
+        if (pasted) return pasted;
       }
+    } else if (docId) {
+      // Fall back to Rust's native selection clipboard even if JS metadata was not populated
+      // (e.g. copy/cut performed across documents or outside copyLayer).
+      const pasted = await tryNativeSelectionPaste();
+      if (pasted) return pasted;
     }
 
     // Check system clipboard for an image blob -> pass raw bytes directly to Rust WIC decoder!
@@ -456,6 +491,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     fillScreentoneSelection,
     copyLayer,
     copySelectionToClipboard,
+    markSelectionCopied,
     pasteLayer,
     importImageFileAsLayer,
     pasteLayerFromFile,

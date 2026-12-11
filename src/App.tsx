@@ -712,6 +712,7 @@ export function App() {
     updateLayerThumbnail: layerMgr.updateLayerThumbnail,
     pushHistoryStep: stablePushHistoryStep,
     onSyncNativeLayers: handleSyncNativeLayersFromSelection,
+    onSelectionClipboardUpdated: layerMgr.markSelectionCopied,
     showToast,
   });
 
@@ -2472,7 +2473,7 @@ export function App() {
       activePings: collab.activePings,
       selection: selectionTools.selection,
       onDeselect: selectionTools.handleDeselect,
-      onTransformSelection: selectionTools.handleStartTransform,
+      onTransformSelection: () => selectionTools.handleStartTransform('affine'),
       onFillScreentone: tonalActions.handleFillScreentone,
       onFillColor: selectionTools.handleFillSelectionColor,
       onClearSelection: selectionTools.handleClearSelection,

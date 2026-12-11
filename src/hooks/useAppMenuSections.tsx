@@ -805,7 +805,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: t('Transform Selection'),
             shortcut: sc('edit.transform'),
             disabled: !hasOpenDocument || !selection,
-            onClick: handleStartTransform,
+            onClick: () => handleStartTransform('affine'),
           },
           {
             id: 'select-crop',

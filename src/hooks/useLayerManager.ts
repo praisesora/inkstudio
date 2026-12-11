@@ -406,6 +406,7 @@ export function useLayerManager({
     deleteLayer: crud.deleteLayer,
     copyLayer: clipboard.copyLayer,
     copySelectionToClipboard: clipboard.copySelectionToClipboard,
+    markSelectionCopied: clipboard.markSelectionCopied,
     pasteLayer: clipboard.pasteLayer,
     pasteLayerFromCanvas: clipboard.pasteLayerFromCanvas,
     fillScreentoneSelection: clipboard.fillScreentoneSelection,
