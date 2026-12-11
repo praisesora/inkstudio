@@ -3367,7 +3367,99 @@ mod linux_config_tests {
         assert_eq!(merged_windows[1]["transparent"], Value::Bool(true), "main shows the canvas below");
         // Everything outside the windows is untouched.
         assert_eq!(merged["app"]["security"], base["app"]["security"]);
-        assert_eq!(merged["bundle"], base["bundle"]);
+    }
+
+    /// Linux keys of `bundle`; every other `bundle` key must come through from the base config.
+    const LINUX_BUNDLE_KEYS: [&str; 4] = ["targets", "category", "fileAssociations", "linux"];
+    const PROJECT_MIME: &str = "application/x-inkstudio-project";
+    const BRUSH_MIME: &str = "application/x-inkstudio-brush";
+
+    fn configs() -> (Value, Value) {
+        let base: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let linux: Value = serde_json::from_str(include_str!("../tauri.linux.conf.json")).unwrap();
+        let mut merged = base.clone();
+        merge_patch(&mut merged, &linux);
+        (base, merged)
+    }
+
+    fn src_tauri_file(rel: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    #[test]
+    fn linux_bundle_keeps_shared_settings_and_adds_packages() {
+        let (base, merged) = configs();
+        let (b, m) = (base["bundle"].as_object().unwrap(), merged["bundle"].as_object().unwrap());
+        for (k, v) in b {
+            if !LINUX_BUNDLE_KEYS.contains(&k.as_str()) {
+                assert_eq!(m.get(k), Some(v), "bundle key {k}");
+            }
+        }
+        assert_eq!(m.len(), b.len() + LINUX_BUNDLE_KEYS.iter().filter(|k| !b.contains_key(**k)).count());
+
+        assert_eq!(m["targets"], serde_json::json!(["deb", "rpm", "appimage"]));
+        assert_eq!(m["category"], "Graphics");
+        assert_eq!(m["linux"]["appimage"]["bundleMediaFramework"], Value::Bool(false));
+
+        let deb = &m["linux"]["deb"];
+        let deb_depends: Vec<&str> = deb["depends"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        // WebKitGTK WebRTC (P2P collab) needs libnice + the "bad" plugins; Vulkan for the engine.
+        for dep in ["libwebkit2gtk-4.1-0", "libvulkan1", "xdg-desktop-portal", "gstreamer1.0-plugins-bad", "gstreamer1.0-nice"] {
+            assert!(deb_depends.contains(&dep), "deb depends on {dep}");
+        }
+        assert_eq!(deb["recommends"], serde_json::json!(["ffmpeg"]));
+        let rpm = &m["linux"]["rpm"];
+        let rpm_depends: Vec<&str> = rpm["depends"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for dep in ["webkit2gtk4.1", "vulkan-loader", "xdg-desktop-portal", "gstreamer1-plugins-bad-free", "libnice-gstreamer1"] {
+            assert!(rpm_depends.contains(&dep), "rpm depends on {dep}");
+        }
+        // Both packages share the `.desktop` template and the shared-mime-info file.
+        for pkg in [deb, rpm] {
+            assert_eq!(pkg["desktopTemplate"], "linux/ink-studio.desktop.hbs");
+            assert_eq!(pkg["files"], serde_json::json!({ "/usr/share/mime/packages/ink-studio.xml": "linux/ink-studio-mime.xml" }));
+        }
+    }
+
+    #[test]
+    fn linux_file_associations_copy_the_shared_ones_and_add_mime_types() {
+        let (base, merged) = configs();
+        let base_assoc = base["bundle"]["fileAssociations"].as_array().unwrap();
+        let linux_assoc = merged["bundle"]["fileAssociations"].as_array().unwrap();
+        assert_eq!(linux_assoc.len(), base_assoc.len());
+        for (b, l) in base_assoc.iter().zip(linux_assoc) {
+            let mut without_mime = l.as_object().unwrap().clone();
+            assert!(without_mime.remove("mimeType").is_some(), "{l} has a mimeType");
+            assert_eq!(&Value::Object(without_mime), b, "faithful copy of the shared association");
+        }
+        let mimes: Vec<(&str, &str)> = linux_assoc
+            .iter()
+            .map(|a| (a["ext"][0].as_str().unwrap(), a["mimeType"].as_str().unwrap()))
+            .collect();
+        assert_eq!(mimes, [("ink", PROJECT_MIME), ("inkb", BRUSH_MIME)]);
+
+        // shared-mime-info maps the extensions to the same types (else `MimeType=` matches nothing).
+        let xml = src_tauri_file("linux/ink-studio-mime.xml");
+        for (ext, mime) in mimes {
+            let start = xml.find(&format!("<mime-type type=\"{mime}\">")).unwrap_or_else(|| panic!("{mime} in mime xml"));
+            let end = start + xml[start..].find("</mime-type>").unwrap();
+            assert!(xml[start..end].contains(&format!("<glob pattern=\"*.{ext}\"/>")), "*.{ext} -> {mime}");
+        }
+    }
+
+    #[test]
+    fn linux_desktop_template_passes_urls_and_registers_the_scheme() {
+        let template = src_tauri_file("linux/ink-studio.desktop.hbs");
+        let lines: Vec<&str> = template.lines().map(str::trim_end).collect();
+        assert_eq!(lines.first(), Some(&"[Desktop Entry]"));
+        // `%U`: deep links arrive as URLs and files as paths, all in one process (single instance).
+        assert!(lines.contains(&"Exec={{exec}} %U"));
+        // The bundler joins the file-association types with `;` and no trailing `;`.
+        let scheme = crate::deep_link::LINUX_SCHEME_MIME;
+        assert!(lines.contains(&format!("MimeType={{{{#if mime_type}}}}{{{{mime_type}}}};{{{{/if}}}}{scheme};").as_str()));
+        for key in ["Name={{name}}", "Icon={{icon}}", "Type=Application", "Terminal=false", "Categories={{categories}}"] {
+            assert!(lines.contains(&key), "{key}");
+        }
     }
 }
 

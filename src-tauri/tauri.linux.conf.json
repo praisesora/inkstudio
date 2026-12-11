@@ -31,5 +31,61 @@
         "visible": false
       }
     ]
+  },
+  "bundle": {
+    "targets": ["deb", "rpm", "appimage"],
+    "category": "Graphics",
+    "fileAssociations": [
+      {
+        "ext": ["ink"],
+        "name": "Ink Studio Project",
+        "description": "Ink Studio Project File",
+        "role": "Editor",
+        "mimeType": "application/x-inkstudio-project"
+      },
+      {
+        "ext": ["inkb"],
+        "name": "Ink Studio Brush",
+        "description": "Ink Studio Brush Preset File",
+        "role": "Editor",
+        "mimeType": "application/x-inkstudio-brush"
+      }
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libvulkan1",
+          "xdg-desktop-portal",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-nice"
+        ],
+        "recommends": ["ffmpeg"],
+        "desktopTemplate": "linux/ink-studio.desktop.hbs",
+        "files": {
+          "/usr/share/mime/packages/ink-studio.xml": "linux/ink-studio-mime.xml"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3",
+          "vulkan-loader",
+          "xdg-desktop-portal",
+          "gstreamer1-plugins-good",
+          "gstreamer1-plugins-bad-free",
+          "libnice-gstreamer1"
+        ],
+        "desktopTemplate": "linux/ink-studio.desktop.hbs",
+        "files": {
+          "/usr/share/mime/packages/ink-studio.xml": "linux/ink-studio-mime.xml"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
   }
 }

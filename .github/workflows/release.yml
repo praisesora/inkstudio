@@ -17,15 +17,20 @@ jobs:
         include:
           - platform: windows-latest
             args: ''
-          # Ready to enable when macOS / Linux releases are desired:
+          # 22.04 on purpose: glibc 2.35 keeps the AppImage running on every current distro.
+          - platform: ubuntu-22.04
+            args: ''
+          # Ready to enable when macOS releases are desired:
           # - platform: macos-latest
           #   args: '--target aarch64-apple-darwin'
           # - platform: macos-latest
           #   args: '--target x86_64-apple-darwin'
-          # - platform: ubuntu-22.04
-          #   args: ''
 
     runs-on: ${{ matrix.platform }}
+
+    # Every matrix job publishes to the same draft release, so any one job's id will do.
+    outputs:
+      release_id: ${{ steps.tauri.outputs.releaseId }}
 
     steps:
       - name: Checkout repository
@@ -45,12 +50,16 @@ jobs:
         with:
           workspaces: '. -> target'
 
-      # Uncomment if enabling ubuntu-22.04 above:
-      # - name: Install Linux dependencies
-      #   if: matrix.platform == 'ubuntu-22.04'
-      #   run: |
-      #     sudo apt-get update
-      #     sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      # The packaging of this same build is checked by .github/workflows/linux-bundle.yml.
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf pkg-config libssl-dev \
+            libwayland-dev libxkbcommon-dev libvulkan-dev libxi-dev libxdo-dev libfuse2
+          # linuxdeploy's bundled strip fails on the newer `.relr.dyn` ELF sections (AppImage).
+          echo "NO_STRIP=true" >> "$GITHUB_ENV"
 
       - name: Install frontend dependencies
         run: npm ci
@@ -264,3 +273,30 @@ jobs:
               process.exit(1);
             });
           '
+
+  # Both matrix jobs merge their platform into the same latest.json on the draft release, so a
+  # race can drop one. This fails loudly instead of shipping an updater feed without a platform.
+  verify-updater-json:
+    needs: publish-tauri
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The draft is looked up by id (or by tag through the release list: drafts are not served
+      # by /releases/tags/{tag}).
+      - name: Check latest.json on the draft release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.publish-tauri.outputs.release_id }}
+          REQUIRED_PLATFORMS: windows-x86_64,linux-x86_64
+        run: |
+          version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          EXPECTED_VERSION="$version" TAG_NAME="v$version" node .github/scripts/verify-updater-json.mjs

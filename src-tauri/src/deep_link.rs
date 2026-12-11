@@ -191,11 +191,11 @@ pub fn register_windows_url_protocol() -> Result<(), String> {
 // never touched here.
 // ---------------------------------------------------------------------------------------
 
-/// File name of the per-user handler (the app identifier, like the packaged one).
+/// File name of the per-user handler (the app identifier; the packaged one is `Ink Studio.desktop`).
 #[cfg(any(target_os = "linux", test))]
 const LINUX_DESKTOP_FILE_NAME: &str = "com.inkstudio.app.desktop";
 #[cfg(any(target_os = "linux", test))]
-const LINUX_SCHEME_MIME: &str = "x-scheme-handler/inkstudio";
+pub(crate) const LINUX_SCHEME_MIME: &str = "x-scheme-handler/inkstudio";
 /// Marks a `.desktop` file this code wrote, so only those are ever rewritten.
 #[cfg(any(target_os = "linux", test))]
 const LINUX_GENERATED_MARKER: &str = "X-InkStudio-Generated=true";
