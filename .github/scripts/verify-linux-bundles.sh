@@ -4,7 +4,7 @@
 # the shared-mime-info file and the package dependencies from src-tauri/tauri.linux.conf.json.
 #
 # Usage: verify-linux-bundles.sh <bundle dir> [--expect-updater-sig]
-# Needs: jq, dpkg-deb, rpm, rpm2cpio, cpio, desktop-file-validate.
+# Needs: jq, dpkg-deb, rpm, rpm2cpio, cpio, bsdtar, desktop-file-validate.
 set -euo pipefail
 
 bundle_dir=$(realpath "${1:?usage: verify-linux-bundles.sh <bundle dir> [--expect-updater-sig]}")
@@ -87,8 +87,24 @@ fi
 echo "== .rpm"
 if rpm_file=$(one_file "$bundle_dir/rpm" '*.rpm'); then
   echo "  $(basename "$rpm_file") ($(stat -c %s "$rpm_file") bytes)"
+  rpm -qp --qf '  payload %{PAYLOADFORMAT}/%{PAYLOADCOMPRESSOR}, rpm format of %{RPMVERSION}\n' "$rpm_file" \
+    || fail "rpm: 'rpm -qp' cannot read the package"
+  # Unpacking is only for inspection (the real install test is dnf on Fedora): Ubuntu's rpm2cpio
+  # is older than the rpm crate that wrote the package, so fall back to libarchive.
   mkdir -p "$work/rpm"
-  (cd "$work/rpm" && rpm2cpio "$rpm_file" | cpio -idm --quiet)
+  if (cd "$work/rpm" && rpm2cpio "$rpm_file" > "$work/payload.cpio" 2> "$work/rpm2cpio.err" \
+      && cpio -idm --quiet < "$work/payload.cpio" 2> "$work/cpio.err"); then
+    pass "rpm: payload unpacked with rpm2cpio"
+  else
+    echo "  note: rpm2cpio | cpio failed ($(stat -c %s "$work/payload.cpio" 2>/dev/null || echo 0) cpio bytes):" \
+      "$(cat "$work/rpm2cpio.err" "$work/cpio.err" 2>/dev/null | head -c 600)"
+    rm -rf "$work/rpm" && mkdir -p "$work/rpm"
+    if bsdtar -xf "$rpm_file" -C "$work/rpm"; then
+      pass "rpm: payload unpacked with bsdtar"
+    else
+      fail "rpm: payload cannot be unpacked (rpm2cpio and bsdtar both failed)"
+    fi
+  fi
   check_tree rpm "$work/rpm"
   check_depends rpm .bundle.linux.rpm.depends "$(rpm -qp --requires "$rpm_file" 2>/dev/null | sed 's/ *$//')"
 else

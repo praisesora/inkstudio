@@ -44,7 +44,7 @@ jobs:
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf pkg-config libssl-dev \
             libwayland-dev libxkbcommon-dev libvulkan-dev libxi-dev libxdo-dev libfuse2 \
-            rpm cpio desktop-file-utils jq \
+            rpm cpio libarchive-tools desktop-file-utils jq \
             mesa-vulkan-drivers xvfb x11-utils dbus
 
       - name: Setup Node.js
@@ -74,15 +74,19 @@ jobs:
           echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
 
       - name: Build Linux bundles
+        id: build
         env:
           # linuxdeploy's bundled strip fails on the newer `.relr.dyn` ELF sections.
           NO_STRIP: 'true'
         run: npx tauri build --ci --config src-tauri/tauri.release.conf.json
 
       - name: Check bundle contents
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash .github/scripts/verify-linux-bundles.sh target/release/bundle --expect-updater-sig
 
       - name: Install the .deb (dependencies resolve on Ubuntu 22.04)
+        # Runs even when an earlier check failed, so one run reports everything.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           deb=$(ls target/release/bundle/deb/*.deb)
           sudo apt-get install -y "./$deb"
@@ -97,6 +101,8 @@ jobs:
           grep -F 'x-scheme-handler/inkstudio' /usr/share/applications/mimeinfo.cache
 
       - name: Install the .rpm on Fedora (dependency names exist there)
+        # Runs even when an earlier check failed, so one run reports everything.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           docker run --rm -v "$PWD/target/release/bundle/rpm:/pkgs:ro" fedora:latest \
             bash -euo pipefail -c '
@@ -112,6 +118,8 @@ jobs:
       # Starts the installed app on Xvfb (lavapipe Vulkan) and prints the X11 WM_CLASS that the
       # .desktop StartupWMClass must match. Fails if the app does not stay up.
       - name: Smoke-start the installed app under Xvfb
+        # Runs even when an earlier check failed, so one run reports everything.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           cat > "$RUNNER_TEMP/smoke.sh" <<'EOF'
           set -u
