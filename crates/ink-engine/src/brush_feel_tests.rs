@@ -1843,3 +1843,217 @@ fn brush_feel_normal_speed_lift_never_slides_past_pen_up() {
         "Fast 3.0px/ms flick tail should stay crisp and tightly capped (<=24.5px), got {flick_ext:.2}px"
     );
 }
+
+#[test]
+fn brush_feel_fast_curvy_three_has_no_ink_bumps_across_zooms() {
+    // Regression for Huion Kamvas 13 / Windows 11 bug: drawing a fast curvy '3' with
+    // G-Pen size 12 (stabilization=10, sharp_corners=true) at 50%–83% zoom previously
+    // triggered false sharp-corner snaps on smooth curved arcs and backtracking snaps at
+    // tight cusps, producing visible protruding "ink bumps".
+    let eval_cubic = |p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t: f64| {
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        (
+            u2 * u * p0.0 + 3.0 * u2 * t * p1.0 + 3.0 * u * t2 * p2.0 + t2 * t * p3.0,
+            u2 * u * p0.1 + 3.0 * u2 * t * p1.1 + 3.0 * u * t2 * p2.1 + t2 * t * p3.1,
+        )
+    };
+
+    let build_three = |scale: f64, n_per_seg: usize, dt_ms: f64, narrow: bool| {
+        let (c1, c2) = if narrow {
+            (
+                (
+                    (20.0 * scale, 35.0 * scale),
+                    (110.0 * scale, -15.0 * scale),
+                    (95.0 * scale, 20.0 * scale),
+                    (35.0 * scale, 70.0 * scale),
+                ),
+                (
+                    (35.0 * scale, 70.0 * scale),
+                    (95.0 * scale, 65.0 * scale),
+                    (80.0 * scale, 100.0 * scale),
+                    (15.0 * scale, 155.0 * scale),
+                ),
+            )
+        } else {
+            (
+                (
+                    (20.0 * scale, 25.0 * scale),
+                    (120.0 * scale, -5.0 * scale),
+                    (120.0 * scale, 45.0 * scale),
+                    (40.0 * scale, 75.0 * scale),
+                ),
+                (
+                    (40.0 * scale, 75.0 * scale),
+                    (130.0 * scale, 75.0 * scale),
+                    (115.0 * scale, 130.0 * scale),
+                    (20.0 * scale, 160.0 * scale),
+                ),
+            )
+        };
+        let mut pts = Vec::new();
+        let mut t = 0.0;
+        for i in 0..n_per_seg {
+            let (x, y) = eval_cubic(c1.0, c1.1, c1.2, c1.3, i as f64 / n_per_seg as f64);
+            pts.push((x, y, 0.72f32, t));
+            t += dt_ms;
+        }
+        for i in 0..=n_per_seg {
+            let (x, y) = eval_cubic(c2.0, c2.1, c2.2, c2.3, i as f64 / n_per_seg as f64);
+            pts.push((x, y, 0.72f32, t));
+            t += dt_ms;
+        }
+        pts
+    };
+
+    let zooms = [0.50f64, 0.65, 0.728, 0.83, 1.0, 1.5];
+    let variants = [
+        ("curvy-3 266Hz scale=0.85", build_three(0.85, 16, 3.76, false), 0.85),
+        ("curvy-3 266Hz scale=0.70", build_three(0.70, 16, 3.76, false), 0.70),
+        ("narrow-3 266Hz scale=1.0", build_three(1.0, 14, 3.76, true), 1.0),
+        ("narrow-3 266Hz scale=0.65", build_three(0.65, 12, 3.76, true), 0.65),
+        ("narrow-3 120Hz scale=1.0", build_three(1.0, 10, 8.33, true), 1.0),
+    ];
+
+    for (label, trace, scale) in &variants {
+        for &zoom in &zooms {
+            let pts = run_trace(
+                trace,
+                StrokePipelineConfig {
+                    base_size: 12.0,
+                    stabilization: 10.0,
+                    sharp_corners: true,
+                    enable_flick_taper: false,
+                    zoom,
+                    ..gpen_cfg(10.0)
+                },
+            );
+
+            // Top smooth arc (y < 52*scale) and bottom smooth arc (y > 85*scale) must NEVER
+            // trigger false sharp-corner snaps at any zoom level!
+            for p in &pts {
+                if p.is_corner {
+                    assert!(
+                        p.y >= 52.0 * scale && p.y <= 85.0 * scale,
+                        "{label} @ zoom={:.1}% triggered false sharp corner on smooth arc at ({:.2}, {:.2})",
+                        zoom * 100.0,
+                        p.x,
+                        p.y
+                    );
+                }
+            }
+
+            // Even at the middle cusp, no snap may yank backwards into a protruding left hook:
+            // every emitted corner's incoming step must not reverse past the subsequent outgoing leg.
+            for w in pts.windows(3) {
+                if w[1].is_corner {
+                    let dx_in = w[1].x - w[0].x;
+                    let dy_in = w[1].y - w[0].y;
+                    let dx_out = w[2].x - w[1].x;
+                    let dy_out = w[2].y - w[1].y;
+                    let lin = dx_in.hypot(dy_in);
+                    let lout = dx_out.hypot(dy_out);
+                    if lin > 1.0 && lout > 1.0 {
+                        let cos_turn = (dx_in * dx_out + dy_in * dy_out) / (lin * lout);
+                        assert!(
+                            cos_turn > -0.92,
+                            "{label} @ zoom={:.1}% produced a backtracking hairpin ink bump at ({:.2},{:.2}) cos={cos_turn:.3}",
+                            zoom * 100.0,
+                            w[1].x,
+                            w[1].y
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Tight smooth circles at zoomed-out 50%–83% zoom must never trigger false sharp corners.
+    for &radius in &[12.0f64, 18.0] {
+        let mut circle = Vec::new();
+        for i in 0..=24 {
+            let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * (i as f64 / 24.0);
+            circle.push((100.0 + radius * a.cos(), 100.0 + radius * a.sin(), 0.7f32, i as f64 * 3.76));
+        }
+        for &zoom in &zooms {
+            let pts = run_trace(
+                &circle,
+                StrokePipelineConfig {
+                    base_size: 12.0,
+                    stabilization: 10.0,
+                    sharp_corners: true,
+                    enable_flick_taper: false,
+                    zoom,
+                    ..gpen_cfg(10.0)
+                },
+            );
+            let corners = pts.iter().filter(|p| p.is_corner).count();
+            assert_eq!(
+                corners, 0,
+                "Smooth circle r={radius} @ zoom={:.1}% must produce 0 sharp corners, got {corners}",
+                zoom * 100.0
+            );
+        }
+    }
+}
+
+#[test]
+fn brush_feel_sharp_corner_snaps_without_backtrack_hook_across_zooms() {
+    // Genuine intentional 90-degree L-corners must still snap crisply across zoomed-out and
+    // zoomed-in views (50%..150%), AND must never backtrack upward (negative dy) into a hook!
+    for &zoom in &[0.50f32, 0.728, 0.83, 1.0, 1.5] {
+        let mut stab = InputStabilizer::new(StabilizerConfig {
+            stabilization: 12.0,
+            sharp_corners: true,
+            zoom,
+            pressure_smoothing: 0.35,
+        });
+        let mut t = 0.0;
+        let mut emitted = Vec::new();
+        for i in 0..20 {
+            let s = stab.process(100.0 + i as f64 * 3.5, 100.0, 0.7, 0.0, 0.0, 0.0, t);
+            if s.should_emit {
+                emitted.push(s);
+            }
+            t += DT;
+        }
+        let apex_x = 100.0 + 19.0 * 3.5;
+        let mut snapped = None;
+        for j in 1..=12 {
+            let s = stab.process(apex_x, 100.0 + j as f64 * 3.5, 0.7, 0.0, 0.0, 0.0, t);
+            if s.should_emit {
+                if let Some(conv) = s.corner_convergence {
+                    let prev_y = emitted.last().map(|e| e.y).unwrap_or(100.0);
+                    assert!(
+                        conv.mid_y >= prev_y - 1e-6 && conv.apex_y >= conv.mid_y - 1e-6,
+                        "L-corner @ zoom={:.1}% hooked upward: prev_y={prev_y:.2} -> mid_y={:.2} -> apex_y={:.2}",
+                        zoom * 100.0,
+                        conv.mid_y,
+                        conv.apex_y
+                    );
+                }
+                if s.is_corner {
+                    let prev_y = emitted.last().map(|e| e.y).unwrap_or(100.0);
+                    assert!(
+                        s.y >= prev_y - 1e-6,
+                        "L-corner @ zoom={:.1}% backtracked upward: prev_y={prev_y:.2} -> apex_y={:.2}",
+                        zoom * 100.0,
+                        s.y
+                    );
+                    snapped = Some((s.x, s.y));
+                }
+                emitted.push(s);
+            }
+            t += DT;
+        }
+        let (ax, ay) = snapped.unwrap_or_else(|| {
+            panic!("Intentional 240Hz 90-degree L-corner failed to snap at zoom={:.1}%", zoom * 100.0)
+        });
+        assert!(
+            (ax - apex_x).abs() < 1.0 && (ay - 100.0).abs() < 5.0,
+            "L-corner @ zoom={:.1}% drifted too far: ({ax:.2}, {ay:.2}) vs ({apex_x:.2}, 100.0)",
+            zoom * 100.0
+        );
+    }
+}

@@ -1096,14 +1096,19 @@ impl InputStabilizer {
     }
 
     /// Detects a genuine intentional sharp corner (>= ~80 deg directional turn) while strictly
-    /// rejecting 1-sample digitizer twitches, touchdown wobbles, and smooth curves.
+    /// rejecting 1-sample digitizer twitches, touchdown wobbles, and smooth tight curves at any
+    /// zoom level (including zoomed-out 50–83% canvases where screen-space chords span a wider
+    /// arc of document geometry).
     ///
     /// Two confirmation paths:
-    /// - Path A (decisive single excursion): incoming leg >= 10 screen px AND outgoing excursion
-    ///   >= 14 screen px at >= ~80 deg (handles 60 Hz mouse / fast flick corners).
-    /// - Path B (multi-sample confirmed corner for 240–500 Hz tablets): candidate apex 1–3 samples
-    ///   back with incoming leg >= 10 screen px and >= 2 consecutive coherent outgoing samples
-    ///   spanning >= 8 screen px at >= ~80 deg.
+    /// - Path A (decisive single excursion): straight incoming leg >= 10 screen px AND outgoing
+    ///   excursion >= 14 screen px at >= ~80 deg (handles 60 Hz mouse / fast flick corners).
+    /// - Path B (multi-sample confirmed corner for 240–500 Hz tablets): candidate apex 1–7 samples
+    ///   back with straight incoming & outgoing legs, sharp local vertex angle (>= ~75 deg right
+    ///   at the apex), and no same-sense pre/post curvature indicating a smooth arc.
+    ///
+    /// Returns a bump-free snap apex (projected forward onto the outgoing ray if `last_out` has
+    /// already progressed past `apex`, so snapping never backtracks into an "ink bump" / hook).
     fn detect_sharp_corner(&self, cur_x: f64, cur_y: f64, zoom: f64) -> Option<(f64, f64)> {
         let n = self.recent_raw.len();
         if n < 3 {
@@ -1112,79 +1117,213 @@ impl InputStabilizer {
         let in_min_doc = (10.0 / zoom).max(3.0);
         let single_out_min_doc = (14.0 / zoom).max(5.0);
         let multi_out_min_doc = (8.0 / zoom).max(2.5);
-        // Corner threshold: turning angle >= ~80 degrees (cos < 0.17) so smooth loops never kink
+        // Tiny local neighborhood to skip sub-pixel resting micro-jitter without spanning across
+        // smooth curve samples when zoomed out (capped at 1.5 doc px).
+        let local_min_doc = (0.75 / zoom).clamp(0.5, 1.5);
+        // Global leg turning angle >= ~80 degrees (cos < 0.17)
         const MAX_CORNER_COS: f64 = 0.17;
+        // Immediate local vertex turning angle right at apex >= ~75 degrees (cos < 0.26)
+        const MAX_LOCAL_CORNER_COS: f64 = 0.26;
+        // Incoming & outgoing legs must stay low-curvature (<= ~28 deg chord-to-tangent bend)
+        const MIN_LEG_ALIGN_COS: f64 = 0.88;
+        // Adjacent segments turning >= ~35 deg in the same winding direction indicate a smooth arc
+        const MAX_ADJACENT_CURVE_COS: f64 = 0.82;
 
-        let find_incoming_vec = |apex_idx: usize| -> Option<(f64, f64, f64)> {
-            let apex = self.recent_raw[apex_idx];
-            for i in (0..apex_idx).rev() {
-                let cand = self.recent_raw[i];
-                let dx = apex.x - cand.x;
-                let dy = apex.y - cand.y;
-                let len = dx.hypot(dy);
-                if len >= in_min_doc {
-                    return Some((dx, dy, len));
-                }
-            }
-            None
-        };
-
-        // Path A: Decisive single excursion from the most recent raw point
-        let last_apex = self.recent_raw[n - 1];
-        let out_dx = cur_x - last_apex.x;
-        let out_dy = cur_y - last_apex.y;
-        let out_len = out_dx.hypot(out_dy);
-        if out_len >= single_out_min_doc {
-            if let Some((in_dx, in_dy, in_len)) = find_incoming_vec(n - 1) {
-                let cos_angle =
-                    ((in_dx * out_dx + in_dy * out_dy) / (in_len * out_len)).clamp(-1.0, 1.0);
-                if cos_angle < MAX_CORNER_COS {
-                    return Some((last_apex.x, last_apex.y));
-                }
-            }
-        }
-
-        // Path B: Multi-sample confirmed corner (apex 1..=3 samples back, >= 2 coherent outgoing steps)
-        let max_back = (n - 1).min(4);
-        for back in 2..=max_back {
-            let apex_idx = n - back;
+        let check_candidate = |apex_idx: usize, min_out_doc: f64| -> Option<(f64, f64)> {
             let apex = self.recent_raw[apex_idx];
             let odx = cur_x - apex.x;
             let ody = cur_y - apex.y;
             let olen = odx.hypot(ody);
-            if olen < multi_out_min_doc {
-                continue;
+            if olen < min_out_doc {
+                return None;
             }
-            let Some((in_dx, in_dy, in_len)) = find_incoming_vec(apex_idx) else {
-                continue;
-            };
-            let cos_angle = ((in_dx * odx + in_dy * ody) / (in_len * olen)).clamp(-1.0, 1.0);
-            if cos_angle >= MAX_CORNER_COS {
-                continue;
+
+            // 1. Locate incoming chord endpoint >= in_min_doc behind apex
+            let mut in_idx = None;
+            for i in (0..apex_idx).rev() {
+                let cand = self.recent_raw[i];
+                if (apex.x - cand.x).hypot(apex.y - cand.y) >= in_min_doc {
+                    in_idx = Some(i);
+                    break;
+                }
             }
-            // Confirm intermediate samples from apex -> cur progress coherently along outgoing ray
+            let in_idx = in_idx?;
+            let cand = self.recent_raw[in_idx];
+            let in_dx = apex.x - cand.x;
+            let in_dy = apex.y - cand.y;
+            let in_len = in_dx.hypot(in_dy);
+            if in_len < 1e-6 {
+                return None;
+            }
+            let uix = in_dx / in_len;
+            let uiy = in_dy / in_len;
+
+            // Global leg turn >= ~80 deg
             let uox = odx / olen;
             let uoy = ody / olen;
-            let mut prev_proj = 0.0f64;
-            let mut coherent = true;
+            let cos_glob = (uix * uox + uiy * uoy).clamp(-1.0, 1.0);
+            if cos_glob >= MAX_CORNER_COS {
+                return None;
+            }
+
+            // 2. Verify incoming leg is coherent & low-curvature (rejects smooth curved approaches)
+            let mut prev_in_proj = 0.0f64;
+            for j in (in_idx + 1)..apex_idx {
+                let pt = self.recent_raw[j];
+                let rx = pt.x - cand.x;
+                let ry = pt.y - cand.y;
+                let proj = rx * uix + ry * uiy;
+                let perp = (rx * (-uiy) + ry * uix).abs();
+                if proj < prev_in_proj - (0.5 / zoom) || perp > in_len * 0.14 + (0.75 / zoom) {
+                    return None;
+                }
+                prev_in_proj = proj;
+            }
+
+            // Immediate local incoming direction entering apex
+            let mut loc_in_idx = in_idx;
+            for i in (in_idx..apex_idx).rev() {
+                let pt = self.recent_raw[i];
+                if (apex.x - pt.x).hypot(apex.y - pt.y) >= local_min_doc {
+                    loc_in_idx = i;
+                    break;
+                }
+            }
+            let loc_in_pt = self.recent_raw[loc_in_idx];
+            let lidx = apex.x - loc_in_pt.x;
+            let lidy = apex.y - loc_in_pt.y;
+            let lilen = lidx.hypot(lidy);
+            if lilen < 1e-6 {
+                return None;
+            }
+            let ulix = lidx / lilen;
+            let uliy = lidy / lilen;
+            if uix * ulix + uiy * uliy < MIN_LEG_ALIGN_COS {
+                return None;
+            }
+
+            // 3. Verify outgoing leg is coherent & low-curvature and extract local outgoing tangent
+            let mut prev_out_proj = 0.0f64;
+            let mut loc_out: Option<(f64, f64, usize)> = None;
             for j in (apex_idx + 1)..n {
                 let pt = self.recent_raw[j];
                 let rx = pt.x - apex.x;
                 let ry = pt.y - apex.y;
                 let proj = rx * uox + ry * uoy;
                 let perp = (rx * (-uoy) + ry * uox).abs();
-                if proj < prev_proj - (0.5 / zoom) || perp > olen * 0.35 + (1.0 / zoom) {
-                    coherent = false;
-                    break;
+                if proj < prev_out_proj - (0.5 / zoom) || perp > olen * 0.14 + (0.75 / zoom) {
+                    return None;
                 }
-                prev_proj = proj;
+                prev_out_proj = proj;
+                if loc_out.is_none() {
+                    let rlen = rx.hypot(ry);
+                    if rlen >= local_min_doc {
+                        loc_out = Some((rx / rlen, ry / rlen, j));
+                    }
+                }
             }
-            if coherent && olen > prev_proj {
-                return Some((apex.x, apex.y));
+            if apex_idx < n - 1 && olen <= prev_out_proj {
+                return None;
+            }
+            let (ulox, uloy, loc_out_idx) = loc_out.unwrap_or((uox, uoy, n));
+            if uox * ulox + uoy * uloy < MIN_LEG_ALIGN_COS {
+                return None;
+            }
+
+            // 4. Local vertex turn right at apex must be genuinely sharp (not distributed over an arc)
+            let cos_loc = (ulix * ulox + uliy * uloy).clamp(-1.0, 1.0);
+            if cos_loc >= MAX_LOCAL_CORNER_COS {
+                return None;
+            }
+
+            // 5. Same-sense adjacent curvature guard: if the step right before `loc_in_idx` or right
+            // after `loc_out_idx` is already turning >= ~35 deg in the SAME winding direction, this is
+            // a fast sparsely-sampled smooth curve (e.g. tight top/bottom loop of a '3'), not a corner.
+            let cur_cross = ulix * uloy - uliy * ulox;
+            if loc_in_idx > 0 {
+                for i in (0..loc_in_idx).rev() {
+                    let prev_pt = self.recent_raw[i];
+                    let pdx = loc_in_pt.x - prev_pt.x;
+                    let pdy = loc_in_pt.y - prev_pt.y;
+                    let plen = pdx.hypot(pdy);
+                    if plen >= local_min_doc {
+                        let upx = pdx / plen;
+                        let upy = pdy / plen;
+                        let prev_cos = upx * ulix + upy * uliy;
+                        let prev_cross = upx * uliy - upy * ulix;
+                        if prev_cos < MAX_ADJACENT_CURVE_COS && prev_cross * cur_cross > 0.0 {
+                            return None;
+                        }
+                        break;
+                    }
+                }
+            }
+            if loc_out_idx < n {
+                let loc_out_pt = self.recent_raw[loc_out_idx];
+                let mut next_vec: Option<(f64, f64, f64)> = None;
+                for j in (loc_out_idx + 1)..n {
+                    let pt = self.recent_raw[j];
+                    let ndx = pt.x - loc_out_pt.x;
+                    let ndy = pt.y - loc_out_pt.y;
+                    let nlen = ndx.hypot(ndy);
+                    if nlen >= local_min_doc {
+                        next_vec = Some((ndx, ndy, nlen));
+                        break;
+                    }
+                }
+                if next_vec.is_none() {
+                    let ndx = cur_x - loc_out_pt.x;
+                    let ndy = cur_y - loc_out_pt.y;
+                    let nlen = ndx.hypot(ndy);
+                    if nlen >= local_min_doc {
+                        next_vec = Some((ndx, ndy, nlen));
+                    }
+                }
+                if let Some((ndx, ndy, nlen)) = next_vec {
+                    let unx = ndx / nlen;
+                    let uny = ndy / nlen;
+                    let next_cos = ulox * unx + uloy * uny;
+                    let next_cross = ulox * uny - uloy * unx;
+                    if next_cos < MAX_ADJACENT_CURVE_COS && next_cross * cur_cross > 0.0 {
+                        return None;
+                    }
+                }
+            }
+
+            // 6. Anti-backtrack / anti-bump projection: if `last_out` has already progressed past
+            // `apex` along the outgoing ray while waiting for confirmation samples, project the snap
+            // vertex forward along `u_out` so snapping never yanks backwards into a protruding hook.
+            let backtrack_out = (self.last_out_x - apex.x) * uox + (self.last_out_y - apex.y) * uoy;
+            let shift = backtrack_out.max(0.0);
+            if shift > olen * 0.55 {
+                return None;
+            }
+            let snap_x = apex.x + uox * shift;
+            let snap_y = apex.y + uoy * shift;
+            let to_sx = snap_x - self.last_out_x;
+            let to_sy = snap_y - self.last_out_y;
+            let d_snap = to_sx.hypot(to_sy);
+            if d_snap > (1.0 / zoom).max(0.5) && (to_sx * uix + to_sy * uiy) / d_snap < 0.15 {
+                return None;
+            }
+
+            Some((snap_x, snap_y))
+        };
+
+        // Path A: Decisive single excursion from the most recent raw point
+        if let Some(snap) = check_candidate(n - 1, single_out_min_doc) {
+            return Some(snap);
+        }
+
+        // Path B: Multi-sample confirmed corner (apex 1..=7 samples back, >= 2 coherent outgoing steps)
+        let max_back = (n - 1).min(8);
+        for back in 2..=max_back {
+            if let Some(snap) = check_candidate(n - back, multi_out_min_doc) {
+                return Some(snap);
             }
         }
 
-    None
+        None
     }
 }
 
