@@ -1,3 +1,10 @@
+//! Developer tool: inspect Clip Studio Paint `.sut` brush files.
+//!
+//! Kept as a Cargo example (not in `src/bin`) so the Tauri bundler never ships it
+//! inside the app packages. Run it from the repository root:
+//!
+//!     cargo run -p ink-studio --example sut_inspect -- <PATH> [PATH...]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +15,7 @@ use tauri_app_lib::clip_parser::{
 
 fn print_usage() {
     eprintln!(
-        "Usage: sut_inspect [OPTIONS] <PATH> [PATH...]\n\
+        "Usage: cargo run -p ink-studio --example sut_inspect -- [OPTIONS] <PATH> [PATH...]\n\
          \n\
          Inspect Clip Studio Paint .sut brush files or directories of .sut files.\n\
          \n\
