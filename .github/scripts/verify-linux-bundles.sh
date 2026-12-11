@@ -49,6 +49,7 @@ check_desktop() { # <label> <desktop file>
   sed 's/^/  | /' "$file"
   grep -qxF "$want_exec" "$file" && pass "$label: $want_exec" || fail "$label: missing line '$want_exec'"
   grep -qxF "$want_mime" "$file" && pass "$label: $want_mime" || fail "$label: missing line '$want_mime'"
+  grep -qxF "Categories=Graphics;" "$file" && pass "$label: Categories=Graphics;" || fail "$label: missing Categories=Graphics;"
   grep -qxF "StartupWMClass=$bin" "$file" && pass "$label: StartupWMClass=$bin" || fail "$label: missing StartupWMClass=$bin"
   if desktop-file-validate "$file"; then pass "$label: desktop-file-validate"; else fail "$label: desktop-file-validate reported errors"; fi
 }

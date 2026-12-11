@@ -3399,7 +3399,8 @@ mod linux_config_tests {
         assert_eq!(m.len(), b.len() + LINUX_BUNDLE_KEYS.iter().filter(|k| !b.contains_key(**k)).count());
 
         assert_eq!(m["targets"], serde_json::json!(["deb", "rpm", "appimage"]));
-        assert_eq!(m["category"], "Graphics");
+        // Bundler name of the freedesktop `Categories=Graphics;` (plain "Graphics" is rejected).
+        assert_eq!(m["category"], "GraphicsAndDesign");
         assert_eq!(m["linux"]["appimage"]["bundleMediaFramework"], Value::Bool(false));
 
         let deb = &m["linux"]["deb"];

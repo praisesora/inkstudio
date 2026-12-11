@@ -34,7 +34,7 @@
   },
   "bundle": {
     "targets": ["deb", "rpm", "appimage"],
-    "category": "Graphics",
+    "category": "GraphicsAndDesign",
     "fileAssociations": [
       {
         "ext": ["ink"],
