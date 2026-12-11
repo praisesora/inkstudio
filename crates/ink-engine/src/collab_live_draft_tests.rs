@@ -363,6 +363,7 @@ fn near(a: [u8; 3], b: [u8; 3]) -> bool {
 
 #[test]
 fn gpu_draft_pool_grows_past_128_tiles_and_releases_vram() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut r) = headless(64, 64, 4096, 4096) else {
         return;
     };
@@ -392,6 +393,7 @@ fn gpu_draft_pool_grows_past_128_tiles_and_releases_vram() {
 
 #[test]
 fn gpu_compositing_respects_z_order_eraser_alpha_lock_and_visibility() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut r) = headless(W, H, W, H) else {
         return;
     };

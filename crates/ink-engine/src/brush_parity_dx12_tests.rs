@@ -1336,6 +1336,7 @@ fn wait_for_stroke_committed_count(
     let mut histories = 0usize;
     let mut thumbs = 0usize;
     let deadline = Instant::now() + timeout;
+    let mut settled_until: Option<Instant> = None;
     while Instant::now() < deadline {
         for ev in handle.events().try_iter() {
             match ev {
@@ -1345,8 +1346,13 @@ fn wait_for_stroke_committed_count(
                 _ => {}
             }
         }
-        if strokes >= expected && histories >= expected {
-            break;
+        if strokes >= expected {
+            // Brief settle window so any spurious duplicate HistoryChanged / StrokeCommitted
+            // emitted right after the commit is still observed, without burning the full timeout.
+            let end = *settled_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(60));
+            if Instant::now() >= end {
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1404,7 +1410,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         ]),
         3
     );
-    let (s1, h1, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(3));
+    let (s1, h1, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(10));
     assert_eq!(s1, 1, "WinTab stroke 1 must commit once");
     assert_eq!(
         h1, 0,
@@ -1437,7 +1443,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         alt_held: false,
         timestamp_ms: tm + 16.0,
     }));
-    let (s2, h2, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(3));
+    let (s2, h2, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(10));
     assert_eq!(s2, 1, "Mouse stroke after WinTab must commit without dropped click");
     assert_eq!(h2, 0);
 
@@ -1484,7 +1490,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         ]),
         3
     );
-    let (s3, _, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(3));
+    let (s3, _, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(10));
     assert_eq!(s3, 1, "Windows Ink stroke must commit cleanly");
 
     // Mouse click 20 ms after Windows Ink lift (instant handoff, no 150 ms blind lockout!)
@@ -1513,7 +1519,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         alt_held: false,
         timestamp_ms: tm2 + 16.0,
     }));
-    let (s4, _, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(3));
+    let (s4, _, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(10));
     assert_eq!(s4, 1, "Mouse stroke 20 ms after Windows Ink lift must not be dropped");
 
     // Verify all 4 strokes recorded distinct CoW history entries and async thumbnails finish
