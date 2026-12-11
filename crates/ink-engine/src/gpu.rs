@@ -5337,6 +5337,7 @@ impl GpuRenderer {
             OutputTarget::Surface {
                 surface,
                 configured,
+                #[cfg(not(target_os = "linux"))]
                 pending_reconfigure,
                 ..
             } => {
@@ -5346,8 +5347,18 @@ impl GpuRenderer {
                 match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex) => Ok(AcquiredFrame::Surface(tex)),
                     wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
-                        // Present `tex` cleanly this frame AND schedule a reconfigure for the next frame.
-                        *pending_reconfigure = true;
+                        // Present `tex` cleanly this frame.
+                        // On Windows DX12, schedule a swapchain reconfigure for the next frame.
+                        // On Linux Wayland (notably KDE KWin with fractional scaling / wp_viewport
+                        // on NVIDIA), Vulkan can report `VK_SUBOPTIMAL_KHR` on every frame even
+                        // when dimensions match; rebuilding the swapchain on every frame stalls
+                        // the GPU pipeline and causes visible frame-drop hitches. Genuine size
+                        // changes are already handled by `resize_surface`, and invalid swapchains
+                        // return `Outdated`.
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            *pending_reconfigure = true;
+                        }
                         Ok(AcquiredFrame::Surface(tex))
                     }
                     wgpu::CurrentSurfaceTexture::Timeout

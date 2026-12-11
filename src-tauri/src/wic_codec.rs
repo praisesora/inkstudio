@@ -227,7 +227,11 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
     }
 
     let w_usize = width as usize;
-    let mut rgb = vec![0u8; w_usize * height as usize * 3];
+    let rgb_len = w_usize
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "JPEG RGB buffer size overflow".to_string())?;
+    let mut rgb = vec![0u8; rgb_len];
     let convert_row = |(y, dst_row): (usize, &mut [u8])| {
         let src_row = &rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
         for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
@@ -253,8 +257,13 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
         rgb.chunks_mut(w_usize * 3).enumerate().for_each(convert_row);
     }
 
-    let q = (quality.clamp(0.1, 1.0) * 100.0).round() as u8;
-    let mut out = Vec::new();
+    let safe_quality = if quality.is_finite() {
+        quality.clamp(0.1, 1.0)
+    } else {
+        0.92
+    };
+    let q = ((safe_quality * 100.0).round() as u8).clamp(1, 100);
+    let mut out = Vec::with_capacity((rgb_len / 6).max(4096));
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q)
         .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;

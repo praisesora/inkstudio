@@ -87,6 +87,9 @@ static VIEW_W_PX: AtomicU32 = AtomicU32::new(0);
 static VIEW_H_PX: AtomicU32 = AtomicU32::new(0);
 static WINDOW_MAPPED: AtomicBool = AtomicBool::new(false);
 static WINDOW_ICONIFIED: AtomicBool = AtomicBool::new(false);
+/// Coalesces `window.queue_draw()` notifications triggered when the render thread updates
+/// the Wayland subsurface's `wp_viewport` destination size.
+static TOPLEVEL_DRAW_QUEUED: AtomicBool = AtomicBool::new(false);
 /// GDK scale of `main`, shared with the Wayland canvas's `set_destination` callback. Written
 /// on the GTK main thread as soon as GTK reports a new scale, which is before WebKit (and so
 /// the frontend) sees it: a `SetViewport` measured at the new scale never meets a stale one.
@@ -102,8 +105,12 @@ struct GtkHost {
     canvas: Option<wayland::WaylandCanvas>,
     handlers: Vec<(glib::Object, glib::SignalHandlerId)>,
     dispatch_timer: Option<glib::SourceId>,
+    /// Whether `paint_toplevel` has been connected (deferred past tao's `WireUpEvents`).
+    draw_handler_connected: bool,
     /// Canvas cutout in toplevel coordinates (Wayland tier); `None` = canvas hidden.
     cutout: Option<LogicalRect>,
+    /// Active theme matte RGB used to paint the toplevel outside the canvas cutout.
+    matte_rgb: (f64, f64, f64),
 }
 
 thread_local! {
@@ -199,14 +206,26 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
     }
 
     let (target, sink, tier_label) = match (tier, canvas.as_ref()) {
-        (CompositionTier::WaylandSubsurface, Some(c)) => (
-            SurfaceTarget::RawWindow {
-                handles: LinuxRawSurfaceHandles { wl_display, wl_surface: c.surface_ptr() },
-                on_resize: c.resize_callback(),
-            },
-            None,
-            "Wayland subsurface",
-        ),
+        (CompositionTier::WaylandSubsurface, Some(c)) => {
+            let on_dest_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+                if !TOPLEVEL_DRAW_QUEUED.swap(true, Ordering::AcqRel) {
+                    on_main_thread(|| {
+                        TOPLEVEL_DRAW_QUEUED.store(false, Ordering::Release);
+                        with_host(|h| {
+                            h.window.queue_draw();
+                        });
+                    });
+                }
+            });
+            (
+                SurfaceTarget::RawWindow {
+                    handles: LinuxRawSurfaceHandles { wl_display, wl_surface: c.surface_ptr() },
+                    on_resize: c.resize_callback(on_dest_changed),
+                },
+                None,
+                "Wayland subsurface",
+            )
+        }
         _ => {
             let (store, queued) = overlay::OverlayUi::install(&container, &widget)?;
             let sink = Arc::new(overlay::OverlaySink::new(store, queued));
@@ -243,6 +262,8 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
         // GdkWindow is shown and its wl_surface exists.
         window.connect_local("map", true, |_| {
             WINDOW_MAPPED.store(true, Ordering::Release);
+            WINDOW_ICONIFIED.store(false, Ordering::Release);
+            ensure_toplevel_draw_handler();
             rebind_canvas_parent();
             reapply_last_viewport();
             None
@@ -275,17 +296,27 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
             glib::Propagation::Proceed
         }),
     ));
+    handlers.push((
+        win_obj.clone(),
+        window.connect_focus_in_event(|w, _| {
+            if w.is_mapped() {
+                WINDOW_MAPPED.store(true, Ordering::Release);
+                let was_iconified = WINDOW_ICONIFIED.swap(false, Ordering::AcqRel);
+                rebind_canvas_parent();
+                if was_iconified {
+                    reapply_last_viewport();
+                }
+            }
+            glib::Propagation::Proceed
+        }),
+    ));
     let mut dispatch_timer = None;
     if tier == CompositionTier::WaylandSubsurface {
-        // Paint the toplevel opaque except the canvas cutout. tao's own handler (connected
-        // earlier) clears to transparent; this one runs after it and before the children.
-        handlers.push((
-            win_obj.clone(),
-            window.connect_draw(|w, cr| {
-                paint_toplevel(w, cr);
-                glib::Propagation::Proceed
-            }),
-        ));
+        // Defer connecting `paint_toplevel` until idle so it registers strictly AFTER
+        // tao's `WindowRequest::WireUpEvents` `connect_draw` handler (which runs on the
+        // GLib main loop at `Priority::DEFAULT` and clears the toplevel to transparent)
+        // while still running BEFORE `GtkWindow::draw` paints child widgets.
+        glib::idle_add_local_once(ensure_toplevel_draw_handler);
         dispatch_timer = Some(glib::timeout_add_local(std::time::Duration::from_millis(500), || {
             with_host(|h| {
                 if let Some(c) = h.canvas.as_mut() {
@@ -305,13 +336,32 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
             canvas,
             handlers,
             dispatch_timer,
+            draw_handler_connected: false,
             cutout: None,
+            matte_rgb: overlay::MATTE_RGB,
         });
     });
     if window.is_mapped() {
         rebind_canvas_parent();
     }
     Ok(HostSetup { target, sink, largest_display_pixels, tier_label })
+}
+
+/// Connects `paint_toplevel` once on the Wayland subsurface tier, strictly after tao's
+/// `WireUpEvents` transparent clear handler. Main thread only.
+fn ensure_toplevel_draw_handler() {
+    with_host(|h| {
+        if h.tier != CompositionTier::WaylandSubsurface || h.draw_handler_connected {
+            return;
+        }
+        let id = h.window.connect_draw(|w, cr| {
+            paint_toplevel(w, cr);
+            glib::Propagation::Proceed
+        });
+        h.handlers.push((h.window.clone().upcast(), id));
+        h.draw_handler_connected = true;
+        h.window.queue_draw();
+    });
 }
 
 fn with_host<R>(f: impl FnOnce(&mut GtkHost) -> R) -> Option<R> {
@@ -321,35 +371,52 @@ fn with_host<R>(f: impl FnOnce(&mut GtkHost) -> R) -> Option<R> {
 /// Gives the canvas its subsurface role on the current toplevel `wl_surface` (new after
 /// every hide/show) and repaints the toplevel so the role state is committed.
 fn rebind_canvas_parent() {
-    with_host(|h| {
+    let rebound = with_host(|h| {
         let parent = toplevel_wl_surface(&h.window);
         let scale = h.window.scale_factor();
         if let Some(c) = h.canvas.as_mut() {
             c.set_scale(scale);
             if parent == 0 {
-                return;
+                return false;
             }
             match c.bind_parent(parent) {
                 Ok(true) => {
+                    c.invalidate_destination();
                     log_engine_line("Wayland canvas subsurface bound to the toplevel surface");
                     h.window.queue_draw();
+                    h.webview.queue_draw();
+                    return true;
                 }
                 Ok(false) => {}
                 Err(e) => log_engine_line(&format!("Wayland subsurface bind failed: {e}")),
             }
         }
-    });
+        false
+    })
+    .unwrap_or(false);
+    if rebound {
+        if let Some(engine) = engine() {
+            engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+        }
+    }
 }
 
 fn paint_toplevel(window: &gtk::Window, cr: &gtk::cairo::Context) {
     use gtk::cairo;
-    let alloc = window.child().map(|c| c.allocation()).unwrap_or_else(|| window.allocation());
-    let cutout = with_host(|h| h.cutout).flatten();
-    let (r, g, b) = overlay::MATTE_RGB;
+    let win_alloc = window.allocation();
+    let child_alloc = window.child().map(|c| c.allocation()).unwrap_or(win_alloc);
+    let fill_w = win_alloc.width().max(child_alloc.x() + child_alloc.width()).max(0);
+    let fill_h = win_alloc.height().max(child_alloc.y() + child_alloc.height()).max(0);
+    let (cutout, matte) = with_host(|h| {
+        let presented = h.canvas.as_ref().and_then(|c| c.last_destination_size());
+        let effective = h.cutout.and_then(|c| geometry::clamp_cutout_to_presented(c, presented));
+        (effective, h.matte_rgb)
+    })
+    .unwrap_or((None, overlay::MATTE_RGB));
     let _ = cr.save();
     cr.set_operator(cairo::Operator::Source);
-    cr.set_source_rgb(r, g, b);
-    cr.rectangle(f64::from(alloc.x()), f64::from(alloc.y()), f64::from(alloc.width()), f64::from(alloc.height()));
+    cr.set_source_rgb(matte.0, matte.1, matte.2);
+    cr.rectangle(0.0, 0.0, f64::from(fill_w), f64::from(fill_h));
     let _ = cr.fill();
     if let Some(c) = cutout {
         cr.set_operator(cairo::Operator::Clear);
@@ -357,11 +424,12 @@ fn paint_toplevel(window: &gtk::Window, cr: &gtk::cairo::Context) {
         let _ = cr.fill();
     }
     let _ = cr.restore();
-    // Opaque everywhere but the cutout, so the compositor can skip blending the UI. GTK
-    // resets the region on size-allocate; every paint sets it again.
+    // Opaque everywhere but the effective cutout, so the compositor never blends desktop
+    // wallpaper through window seams, margins, or unpresented canvas strips. GTK resets
+    // the opaque region on size-allocate, so every paint sets it again.
     if let Some(gdk_window) = window.window() {
         let region = cairo::Region::create();
-        for band in geometry::opaque_bands(alloc.x() + alloc.width(), alloc.y() + alloc.height(), cutout) {
+        for band in geometry::opaque_bands(fill_w, fill_h, cutout) {
             let _ = region.union_rectangle(&cairo::RectangleInt::new(band.x, band.y, band.width, band.height));
         }
         gdk_window.set_opaque_region(Some(&region));
@@ -400,25 +468,46 @@ fn on_scale_factor_changed(scale: i32) {
 
 /// Applies an effective viewport on the GTK side. Main thread only.
 fn apply_view_on_main(vp: ViewportRect, visible: bool) {
+    ensure_toplevel_draw_handler();
+    let mut needs_surface_invalidate = false;
     let tier = with_host(|h| {
         if h.tier == CompositionTier::WaylandSubsurface {
             let scale = h.window.scale_factor();
             let offset = h.webview.translate_coordinates(&h.window, 0, 0).unwrap_or((0, 0));
             let r = geometry::viewport_in_window(&vp, scale, offset);
             let mut changed = false;
+            let parent = toplevel_wl_surface(&h.window);
             if let Some(c) = h.canvas.as_mut() {
                 c.set_scale(scale);
+                if visible && !c.has_role() && parent != 0 {
+                    if let Ok(true) = c.bind_parent(parent) {
+                        c.invalidate_destination();
+                        changed = true;
+                        needs_surface_invalidate = true;
+                    }
+                }
                 changed |= c.set_position(r.x, r.y);
             }
             let cutout = if visible && !r.is_empty() { Some(r) } else { None };
+            let visibility_toggled = cutout.is_some() != h.cutout.is_some();
             changed |= cutout != h.cutout;
             h.cutout = cutout;
             if changed {
                 h.window.queue_draw();
             }
+            if visibility_toggled {
+                // Force WebKitGTK to repaint/clear the entire cutout when transitioning
+                // between Home (opaque) and Workspace (transparent cutout).
+                h.webview.queue_draw();
+            }
         }
         h.tier
     });
+    if needs_surface_invalidate {
+        if let Some(engine) = engine() {
+            engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+        }
+    }
     if tier == Some(CompositionTier::GtkOverlay) {
         overlay::OVERLAY.with(|o| {
             if let Ok(o) = o.try_borrow() {
@@ -1051,6 +1140,19 @@ pub fn notify_window_shown() {
 }
 
 pub fn notify_window_activated() {
+    on_main_thread(|| {
+        let mapped = with_host(|h| h.window.is_mapped()).unwrap_or(false);
+        if mapped {
+            WINDOW_MAPPED.store(true, Ordering::Release);
+            // Wayland compositors (notably KWin) do not always clear GDK's ICONIFIED
+            // bit promptly when restoring a window; clear it on activation so the canvas
+            // never stays stuck hidden.
+            WINDOW_ICONIFIED.store(false, Ordering::Release);
+            ensure_toplevel_draw_handler();
+            rebind_canvas_parent();
+            reapply_last_viewport();
+        }
+    });
     if let Some(engine) = engine() {
         engine.send_command(EngineCommand::RequestRepaint);
     }
@@ -1120,6 +1222,19 @@ pub fn set_document(width: u32, height: u32, show_checkerboard: bool) {
 }
 
 pub fn set_appearance(matte_rgba: [f32; 4], show_checkerboard: bool) {
+    let rgb = (
+        f64::from(matte_rgba[0].clamp(0.0, 1.0)),
+        f64::from(matte_rgba[1].clamp(0.0, 1.0)),
+        f64::from(matte_rgba[2].clamp(0.0, 1.0)),
+    );
+    on_main_thread(move || {
+        with_host(|h| {
+            if h.matte_rgb != rgb {
+                h.matte_rgb = rgb;
+                h.window.queue_draw();
+            }
+        });
+    });
     if let Ok(guard) = RUNTIME.lock() {
         if let Some(rt) = guard.as_ref() {
             rt.engine.send_command(EngineCommand::SetMatteColor(matte_rgba));

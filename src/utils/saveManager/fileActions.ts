@@ -3,6 +3,7 @@ import { recoveryService } from '../../services/recoveryService';
 import { buildInkStudioXmpMetadata, sanitizeWorkTimeMs } from '../artworkTimeTracker';
 import {
   exportNativeDocumentImage,
+  exportNativeDocumentImageToPath,
   saveNativeInkDocument,
   syncNativeDocumentMeta,
 } from '../nativeEngineBridge';
@@ -246,6 +247,55 @@ function getSerializedByteSize(content: Blob | ArrayBuffer): number {
 }
 
 /**
+ * Direct-to-disk native image export (PNG / JPEG / WebP) inside Rust.
+ * Avoids transferring multi-MB image buffers back and forth through WebView IPC.
+ */
+async function exportRasterImageDirectToPath(
+  data: SaveDocumentData,
+  extension: string,
+  targetPath: string
+): Promise<number | null> {
+  const ext = extension.toLowerCase();
+  const format: 'png' | 'jpg' | 'webp' | null =
+    ext === '.jpg' || ext === '.jpeg'
+      ? 'jpg'
+      : ext === '.webp'
+        ? 'webp'
+        : ext === '.png'
+          ? 'png'
+          : null;
+  if (!format) return null;
+
+  const isJpeg = format === 'jpg';
+  const onProgress = data.onProgress;
+  onProgress?.({
+    phase: 'compositing',
+    current: 1,
+    total: 2,
+    percent: 40,
+    message: t('Encoding {format}...', { format: format.toUpperCase() }),
+  });
+
+  const written = await exportNativeDocumentImageToPath({
+    docId: data.tabId ?? null,
+    path: targetPath,
+    format,
+    quality: 0.92,
+    options: { fillWhiteBackground: isJpeg },
+  });
+  if (written === null) return null;
+
+  onProgress?.({
+    phase: 'done',
+    current: 2,
+    total: 2,
+    percent: 100,
+    message: t('Export complete'),
+  });
+  return written;
+}
+
+/**
  * Prompts user to select save location and format via native OS dialog (Tauri Desktop).
  * Always picks the target path & format FIRST before serializing so Cancel does zero work.
  */
@@ -304,18 +354,27 @@ export async function promptSaveAs(
           bytesWritten = nativeSave.bytesWritten;
           previewDataUrl = nativeSave.previewDataUrl ?? undefined;
         } else {
-          const serialized = await serializeDocument(
+          const directBytes = await exportRasterImageDirectToPath(
             { ...data, name: normalized.stem },
-            normalized.extension
+            normalized.extension,
+            chosenPath
           );
-          const rawBytes = await toRawBytes(serialized);
-          bytesWritten = rawBytes.byteLength;
-          previewDataUrl = serialized.previewDataUrl;
-          await invoke<number>('write_allowed_file_binary', rawBytes, {
-            headers: {
-              'x-path': encodeURIComponent(chosenPath),
-            },
-          });
+          if (directBytes !== null) {
+            bytesWritten = directBytes;
+          } else {
+            const serialized = await serializeDocument(
+              { ...data, name: normalized.stem },
+              normalized.extension
+            );
+            const rawBytes = await toRawBytes(serialized);
+            bytesWritten = rawBytes.byteLength;
+            previewDataUrl = serialized.previewDataUrl;
+            await invoke<number>('write_allowed_file_binary', rawBytes, {
+              headers: {
+                'x-path': encodeURIComponent(chosenPath),
+              },
+            });
+          }
         }
 
         const dir = picked.directory || getParentDirectory(chosenPath);
@@ -401,6 +460,18 @@ export async function saveToExistingHandle(
     };
   }
 
+  const directBytes = await exportRasterImageDirectToPath(
+    { ...data, name: cleanStem },
+    targetExt,
+    fileInfo.path!
+  );
+  if (directBytes !== null) {
+    if (data.tabId) {
+      recoveryService.markCleanSaved(data.tabId).catch(console.warn);
+    }
+    return { size: directBytes };
+  }
+
   const serialized = await serializeDocument({ ...data, name: cleanStem }, targetExt);
   const { invoke } = await import('@tauri-apps/api/core');
   const bytes = await toRawBytes(serialized);
@@ -456,13 +527,20 @@ export async function promptExportPngImage(
         normalized.extension === '.webp'
           ? normalized.extension
           : '.png';
-      const serialized = await serializeDocument({ ...data, name: normalized.stem }, exportExt);
-      const rawBytes = await toRawBytes(serialized);
-      await invoke<number>('write_allowed_file_binary', rawBytes, {
-        headers: {
-          'x-path': encodeURIComponent(chosenPath),
-        },
-      });
+      const directBytes = await exportRasterImageDirectToPath(
+        { ...data, name: normalized.stem },
+        exportExt,
+        chosenPath
+      );
+      if (directBytes === null) {
+        const serialized = await serializeDocument({ ...data, name: normalized.stem }, exportExt);
+        const rawBytes = await toRawBytes(serialized);
+        await invoke<number>('write_allowed_file_binary', rawBytes, {
+          headers: {
+            'x-path': encodeURIComponent(chosenPath),
+          },
+        });
+      }
       const dir = picked.directory || getParentDirectory(chosenPath);
       if (dir) {
         rememberSaveDir('project', dir);

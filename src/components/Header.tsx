@@ -205,7 +205,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     >
       {/* Left: Brand Mark + Compact Home | Workspace Switcher + Menu Bar */}
       <div
-        className="flex items-center gap-1.5 shrink-0"
+        className="flex items-center gap-1.5 min-w-0 shrink overflow-x-auto no-scrollbar"
         style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
       >
         <div className="w-5 h-5 flex items-center justify-center shrink-0">
@@ -258,7 +258,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       </div>
 
       {/* Center: Customizable CSP Command Bar + Workspace Preset Selector */}
-      <div className="flex-1 min-w-0 flex items-center justify-center px-1">
+      <div className="flex-1 min-w-0 overflow-hidden flex items-center justify-center px-1">
         {appView === 'workspace' && hasOpenDocument && (
           <CommandBar handlers={resolvedHandlers} themePreset={themePreset} />
         )}

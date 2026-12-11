@@ -925,8 +925,7 @@ mod linux_dialog {
             .await
             .unwrap_or(false);
         if portal {
-            let app = app.clone();
-            tokio::task::spawn_blocking(move || run_portal(&app, req))
+            tokio::task::spawn_blocking(move || run_portal(req))
                 .await
                 .map_err(|e| format!("File dialog worker failed: {e}"))
         } else {
@@ -959,7 +958,7 @@ mod linux_dialog {
         })
     }
 
-    fn run_portal(app: &tauri::AppHandle, req: Request) -> Option<(PathBuf, Option<usize>)> {
+    fn run_portal(req: Request) -> Option<(PathBuf, Option<usize>)> {
         let mut dialog = rfd::FileDialog::new();
         if let Some(title) = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             dialog = dialog.set_title(title.replace('\0', ""));
@@ -970,9 +969,11 @@ mod linux_dialog {
         for f in &req.filters {
             dialog = dialog.add_filter(f.name.clone(), f.extensions.as_slice());
         }
-        if let Some(window) = app.get_webview_window("main") {
-            dialog = dialog.set_parent(&window);
-        }
+        // Intentionally omit `dialog.set_parent(&window)` here: `run_portal` runs on a
+        // blocking worker thread where calling `window.window_handle()` touches GTK/GDK off
+        // the main thread, and `rfd`'s Wayland `WaylandWindowIdentifier` spawns another
+        // thread that runs `wl_display` roundtrips on GDK's live foreign display concurrently
+        // with GTK's event loop (causing Wayland / UI crashes on KDE Plasma).
         let chosen = match req.save_name {
             Some(name) => dialog.set_file_name(name.replace('\0', "")).save_file(),
             None => dialog.pick_file(),

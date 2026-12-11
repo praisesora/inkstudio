@@ -420,6 +420,64 @@ impl InputState {
         Outcome::proceed()
     }
 
+    /// Starts a native GTK/Wayland interactive resize drag directly from the live GDK button
+    /// press event (carrying the real Wayland input serial and pointer device) when the user
+    /// presses on an unmaximized frameless window's outer border.
+    fn try_begin_frameless_resize(&self, ev: &gdk::EventButton) -> bool {
+        if self.window.is_decorated() || !self.window.is_resizable() || self.window.is_maximized() {
+            return false;
+        }
+        let Some(gdk_win) = self.window.window() else {
+            return false;
+        };
+        if gdk_win.state().contains(gdk::WindowState::FULLSCREEN) {
+            return false;
+        }
+        let (wx, wy) = widget_coords(&self.webview, ev, ev.position().0, ev.position().1);
+        let (ox, oy) = self.webview.translate_coordinates(&self.window, 0, 0).unwrap_or((0, 0));
+        let (win_w, win_h) = self.window.size();
+        let Some(edge) = mapping::hit_test_resize_edge(
+            wx + f64::from(ox),
+            wy + f64::from(oy),
+            f64::from(win_w),
+            f64::from(win_h),
+            5.0,
+            10.0,
+        ) else {
+            return false;
+        };
+        let gdk_edge = match edge {
+            mapping::WindowResizeEdge::NorthWest => gdk::WindowEdge::NorthWest,
+            mapping::WindowResizeEdge::North => gdk::WindowEdge::North,
+            mapping::WindowResizeEdge::NorthEast => gdk::WindowEdge::NorthEast,
+            mapping::WindowResizeEdge::West => gdk::WindowEdge::West,
+            mapping::WindowResizeEdge::East => gdk::WindowEdge::East,
+            mapping::WindowResizeEdge::SouthWest => gdk::WindowEdge::SouthWest,
+            mapping::WindowResizeEdge::South => gdk::WindowEdge::South,
+            mapping::WindowResizeEdge::SouthEast => gdk::WindowEdge::SouthEast,
+        };
+        let (rx, ry) = ev.root();
+        if let Some(device) = ev.device() {
+            gdk_win.begin_resize_drag_for_device(
+                gdk_edge,
+                &device,
+                ev.button() as i32,
+                rx as i32,
+                ry as i32,
+                ev.time(),
+            );
+        } else {
+            self.window.begin_resize_drag(
+                gdk_edge,
+                ev.button() as i32,
+                rx as i32,
+                ry as i32,
+                ev.time(),
+            );
+        }
+        true
+    }
+
     fn mouse_press(&mut self, ev: &gdk::EventButton) -> Outcome {
         let phys = phys_of(&self.webview, ev, ev.position());
         self.last_mouse_phys = phys;
@@ -427,6 +485,9 @@ impl InputState {
         let state = ev.state();
         let (shift, alt, ctrl) = mods_of(state);
         let button = ev.button();
+        if button == 1 && self.try_begin_frameless_resize(ev) {
+            return Outcome::stop();
+        }
         if button != 1 && button != 2 {
             return Outcome::proceed();
         }

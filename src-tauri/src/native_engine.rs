@@ -3395,6 +3395,11 @@ pub use win_host::{
 #[path = "linux_host/mod.rs"]
 mod linux_host;
 
+#[cfg(all(test, not(target_os = "linux")))]
+#[allow(dead_code)]
+#[path = "linux_host/geometry.rs"]
+mod linux_host_geometry_tests;
+
 #[cfg(target_os = "linux")]
 pub use linux_host::webkit::prepare_environment as prepare_linux_webkit_environment;
 

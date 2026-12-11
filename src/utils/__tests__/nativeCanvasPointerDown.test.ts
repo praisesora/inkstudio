@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleNativeCanvasPointerDown, isTextEntryElement } from '../nativeCanvasPointerDown';
-import { RESIZE_ZONES } from '../../components/LinuxWindowIntegration';
+import { buildScaledResizeZones, RESIZE_ZONES } from '../../components/LinuxWindowIntegration';
 import { applyInterfaceScale, resetInterfaceScaleState } from '../interfaceScale';
 
 vi.mock('@tauri-apps/api/webview', () => ({
@@ -94,5 +94,14 @@ describe('frameless window resize zones (Linux)', () => {
       if (z.direction.endsWith('West')) expect(z.style.left).toBe(0);
       if (z.direction.endsWith('East')) expect(z.style.right).toBe(0);
     }
+  });
+
+  it('shrinks resize hit borders inversely at 125%–150% UI scale so WindowControls stay clickable', () => {
+    const scaled = buildScaledResizeZones(1.5);
+    const north = scaled.find((z) => z.direction === 'North')!;
+    const ne = scaled.find((z) => z.direction === 'NorthEast')!;
+    expect(Number(north.style.height)).toBeLessThanOrEqual(3);
+    expect(Number(ne.style.width)).toBeLessThanOrEqual(3);
+    expect(Number(ne.style.height)).toBeLessThanOrEqual(3);
   });
 });

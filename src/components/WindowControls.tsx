@@ -20,29 +20,41 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
     if (!tauri) return;
 
     let unlistenResize: (() => void) | undefined;
+    let disposed = false;
+    let activeWin: Awaited<ReturnType<typeof import('@tauri-apps/api/window')['getCurrentWindow']>> | null = null;
 
     const syncWindowState = async (appWindow: Awaited<ReturnType<typeof import('@tauri-apps/api/window')['getCurrentWindow']>>) => {
       const [max, full] = await Promise.all([
         appWindow.isMaximized().catch(() => false),
         appWindow.isFullscreen().catch(() => false),
       ]);
-      setIsMaximized(max);
-      setIsFullscreen(full);
+      if (!disposed) {
+        setIsMaximized(max);
+        setIsFullscreen(full);
+      }
     };
+
+    const handleFocusSync = () => {
+      if (activeWin) void syncWindowState(activeWin);
+    };
+    window.addEventListener('focus', handleFocusSync);
 
     const setupWindow = async () => {
       try {
         const { getCurrentWindow } = await import('@tauri-apps/api/window');
         const appWindow = getCurrentWindow();
+        activeWin = appWindow;
         await syncWindowState(appWindow);
 
-        unlistenResize = await appWindow.onResized(async () => {
+        const off = await appWindow.onResized(async () => {
           try {
             await syncWindowState(appWindow);
           } catch {
             // ignore
           }
         });
+        if (disposed) off();
+        else unlistenResize = off;
       } catch (err) {
         console.warn('Failed to initialize Tauri window controls:', err);
       }
@@ -50,6 +62,8 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
 
     setupWindow();
     return () => {
+      disposed = true;
+      window.removeEventListener('focus', handleFocusSync);
       if (unlistenResize) unlistenResize();
     };
   }, []);
@@ -111,6 +125,14 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
             await appWindow.toggleMaximize();
             const max = await appWindow.isMaximized();
             setIsMaximized(max);
+            // Wayland compositors (e.g. KWin) apply maximize/unmaximize asynchronously;
+            // re-sync after configure settles so the button state stays accurate.
+            window.setTimeout(() => {
+              void appWindow
+                .isMaximized()
+                .then((settled) => setIsMaximized(settled))
+                .catch(() => {});
+            }, 150);
           }
         } else if (!document.fullscreenElement) {
           await document.documentElement.requestFullscreen().catch(() => {});
@@ -133,14 +155,21 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
     requestAppClose();
   }, []);
 
+  const stopPressPropagation = useCallback((e: React.SyntheticEvent) => {
+    e.stopPropagation();
+  }, []);
+
   return (
     <div
+      data-window-controls="true"
       className="flex items-center gap-0.5 ml-1 shrink-0 select-none"
       data-tauri-drag-region="false"
       style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
     >
       <button
         type="button"
+        onMouseDown={stopPressPropagation}
+        onPointerDown={stopPressPropagation}
         onClick={handleMinimize}
         tabIndex={-1}
         title={t('Minimize')}
@@ -151,6 +180,8 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
 
       <button
         type="button"
+        onMouseDown={stopPressPropagation}
+        onPointerDown={stopPressPropagation}
         onClick={handleToggleMaximize}
         tabIndex={-1}
         title={isFullscreen ? t('Exit Fullscreen') : isMaximized ? tc('window', 'Restore') : t('Maximize')}
@@ -161,6 +192,8 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
 
       <button
         type="button"
+        onMouseDown={stopPressPropagation}
+        onPointerDown={stopPressPropagation}
         onClick={handleClose}
         tabIndex={-1}
         title={tc('action', 'Close')}

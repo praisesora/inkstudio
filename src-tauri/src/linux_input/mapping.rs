@@ -236,6 +236,86 @@ pub fn pinch_wheel_delta(prev_scale: f64, next_scale: f64) -> Option<f32> {
     Some(delta.clamp(-WHEEL_DELTA_LIMIT, WHEEL_DELTA_LIMIT) as f32)
 }
 
+/// Window border edge for frameless resize dragging (`decorations: false` on Linux/Wayland).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowResizeEdge {
+    NorthWest,
+    North,
+    NorthEast,
+    West,
+    East,
+    SouthWest,
+    South,
+    SouthEast,
+}
+
+/// Hit-tests a toplevel-local `(x, y)` press against the window's resize border.
+/// Uses a tighter top-edge / top-right corner hit strip (`<= 4px`) so the custom header's
+/// Minimize / Maximize / Close buttons (which sit 6px from the top and 8px from the right)
+/// remain 100% clickable at every UI scale (including 125%–200%).
+pub fn hit_test_resize_edge(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    edge_px: f64,
+    corner_px: f64,
+) -> Option<WindowResizeEdge> {
+    if !x.is_finite() || !y.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    if x < 0.0 || y < 0.0 || x > width || y > height {
+        return None;
+    }
+    let edge = edge_px.max(1.0);
+    let corner = corner_px.max(edge);
+    let top_edge = edge.min(4.0);
+    let ne_corner = edge.min(4.0);
+
+    let on_left = x < edge;
+    let on_right = x >= width - edge;
+    let on_top = y < top_edge;
+    let on_bottom = y >= height - edge;
+
+    if on_top && x < corner {
+        return Some(WindowResizeEdge::NorthWest);
+    }
+    if on_top && x >= width - ne_corner {
+        return Some(WindowResizeEdge::NorthEast);
+    }
+    if on_bottom && x < corner {
+        return Some(WindowResizeEdge::SouthWest);
+    }
+    if on_bottom && x >= width - corner {
+        return Some(WindowResizeEdge::SouthEast);
+    }
+    if on_left && y < corner {
+        return Some(WindowResizeEdge::NorthWest);
+    }
+    if on_left && y >= height - corner {
+        return Some(WindowResizeEdge::SouthWest);
+    }
+    if on_right && y < ne_corner {
+        return Some(WindowResizeEdge::NorthEast);
+    }
+    if on_right && y >= height - corner {
+        return Some(WindowResizeEdge::SouthEast);
+    }
+    if on_top {
+        return Some(WindowResizeEdge::North);
+    }
+    if on_bottom {
+        return Some(WindowResizeEdge::South);
+    }
+    if on_left {
+        return Some(WindowResizeEdge::West);
+    }
+    if on_right {
+        return Some(WindowResizeEdge::East);
+    }
+    None
+}
+
 /// Logical GDK widget coordinates to the physical pixels the frontend measures the canvas in.
 pub fn to_phys(x: f64, y: f64, scale: i32) -> (f32, f32) {
     let s = f64::from(scale.max(1));
@@ -358,5 +438,25 @@ mod tests {
     fn phys_coordinates_use_the_gdk_scale() {
         assert_eq!(to_phys(10.5, 20.0, 2), (21.0, 40.0));
         assert_eq!(to_phys(3.0, 4.0, 0), (3.0, 4.0));
+    }
+
+    #[test]
+    fn frameless_resize_edge_hits_borders_without_blocking_top_right_window_controls() {
+        use WindowResizeEdge::*;
+        let (w, h) = (1280.0, 800.0);
+        // Edges & corners
+        assert_eq!(hit_test_resize_edge(1.0, 1.0, w, h, 5.0, 10.0), Some(NorthWest));
+        assert_eq!(hit_test_resize_edge(500.0, 2.0, w, h, 5.0, 10.0), Some(North));
+        assert_eq!(hit_test_resize_edge(1278.0, 2.0, w, h, 5.0, 10.0), Some(NorthEast));
+        assert_eq!(hit_test_resize_edge(2.0, 400.0, w, h, 5.0, 10.0), Some(West));
+        assert_eq!(hit_test_resize_edge(1278.0, 400.0, w, h, 5.0, 10.0), Some(East));
+        assert_eq!(hit_test_resize_edge(4.0, 798.0, w, h, 5.0, 10.0), Some(SouthWest));
+        assert_eq!(hit_test_resize_edge(500.0, 798.0, w, h, 5.0, 10.0), Some(South));
+        assert_eq!(hit_test_resize_edge(1274.0, 796.0, w, h, 5.0, 10.0), Some(SouthEast));
+        // Close button area (6px from top, 8px from right) must NEVER trigger resize drag
+        assert_eq!(hit_test_resize_edge(1272.0, 6.0, w, h, 5.0, 10.0), None);
+        assert_eq!(hit_test_resize_edge(1265.0, 8.0, w, h, 5.0, 10.0), None);
+        assert_eq!(hit_test_resize_edge(640.0, 400.0, w, h, 5.0, 10.0), None);
+        assert_eq!(hit_test_resize_edge(-1.0, 5.0, w, h, 5.0, 10.0), None);
     }
 }

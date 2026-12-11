@@ -92,6 +92,23 @@ impl DestinationCache {
         let packed = (u64::from(d.0 as u32) << 32) | u64::from(d.1 as u32);
         self.0.swap(packed, Ordering::AcqRel) != packed
     }
+
+    /// Returns the last presented logical `(width, height)`, or `None` if nothing has been
+    /// presented yet (or the cache was invalidated after a parent rebind).
+    pub fn get(&self) -> Option<(i32, i32)> {
+        let packed = self.0.load(Ordering::Acquire);
+        if packed == u64::MAX {
+            return None;
+        }
+        let w = (packed >> 32) as u32 as i32;
+        let h = (packed & 0xFFFF_FFFF) as u32 as i32;
+        if w > 0 && h > 0 { Some((w, h)) } else { None }
+    }
+
+    /// Forces the next present to re-issue `wp_viewport.set_destination`.
+    pub fn clear(&self) {
+        self.0.store(u64::MAX, Ordering::Release);
+    }
 }
 
 fn connection_for(wl_display: usize) -> Connection {
@@ -168,12 +185,23 @@ impl WaylandCanvas {
         self.scale.store(geometry::sanitize_scale(scale), Ordering::Release);
     }
 
+    /// Last logical `(width, height)` presented on this canvas surface, if any.
+    pub fn last_destination_size(&self) -> Option<(i32, i32)> {
+        self.last_destination.get()
+    }
+
+    /// Invalidates the cached destination so the next present re-sends `set_destination`.
+    pub fn invalidate_destination(&self) {
+        self.last_destination.clear();
+    }
+
     /// Render-thread callback, called with the buffer size right before every commit of
     /// the canvas: stages the logical destination size for that very commit, so a new
     /// buffer size or a new monitor scale is right from the first frame. A no-op when the
     /// logical size did not change. Never 0 (fatal `bad_value`), see
-    /// [`geometry::viewport_destination`].
-    pub fn resize_callback(&self) -> Arc<dyn Fn(u32, u32) + Send + Sync> {
+    /// [`geometry::viewport_destination`]. `on_changed` notifies the host when the logical
+    /// destination updates so the toplevel cutout can open to the newly presented size.
+    pub fn resize_callback(&self, on_changed: Arc<dyn Fn() + Send + Sync>) -> Arc<dyn Fn(u32, u32) + Send + Sync> {
         let viewport = self.viewport.clone();
         let scale = Arc::clone(&self.scale);
         let last = Arc::clone(&self.last_destination);
@@ -184,11 +212,11 @@ impl WaylandCanvas {
             if last.update((dw, dh)) {
                 viewport.set_destination(dw, dh);
                 let _ = conn.flush();
+                on_changed();
             }
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_role(&self) -> bool {
         self.subsurface.is_some()
     }
@@ -269,13 +297,19 @@ mod tests {
     #[test]
     fn destination_cache_sends_only_changes() {
         let c = DestinationCache::default();
+        assert_eq!(c.get(), None);
         assert!(c.update((1, 1)), "first value is always sent");
+        assert_eq!(c.get(), Some((1, 1)));
         assert!(!c.update((1, 1)));
         assert!(c.update((961, 541)));
+        assert_eq!(c.get(), Some((961, 541)));
         assert!(!c.update((961, 541)));
         assert!(c.update((1921, 1081)), "1x monitor after 2x: same buffer, new size");
         assert!(c.update((i32::MAX, 1)));
         assert!(!c.update((i32::MAX, 1)));
+        c.clear();
+        assert_eq!(c.get(), None);
+        assert!(c.update((i32::MAX, 1)), "re-sent after clear");
     }
 
     /// Runs under `weston --backend=headless` on CI (`WAYLAND_DISPLAY` set): the canvas
@@ -315,7 +349,7 @@ mod tests {
         assert_eq!(canvas.surface_ptr(), canvas_ptr, "the canvas surface lives on");
 
         // Destination sizes are clamped and never fatal, even for a 0×0 buffer.
-        let resize = canvas.resize_callback();
+        let resize = canvas.resize_callback(Arc::new(|| {}));
         resize(0, 0);
         resize(1921, 1081);
         resize(1921, 1081); // cached: no request

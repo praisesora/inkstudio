@@ -1798,6 +1798,33 @@ async fn native_engine_open_file_bytes(
 }
 
 #[tauri::command]
+async fn native_engine_export_image_to_path(
+    app: tauri::AppHandle,
+    doc_id: Option<String>,
+    path: String,
+    format: String,
+    quality: Option<f32>,
+    options: Option<ink_engine::FlattenOptions>,
+) -> Result<usize, String> {
+    let allowed_dirs = get_allowed_base_dirs(&app);
+    let target = validate_write_path(&path, &allowed_dirs).await?;
+    let q = quality.unwrap_or(0.92);
+    let opts = options.unwrap_or_default();
+    let target_for_write = target.clone();
+    let written = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        native_engine::barrier_flush_active_stroke(true);
+        let (_, _, encoded) = native_docs::export_document_image_bytes(doc_id, &format, q, opts)?;
+        let len = encoded.len();
+        save_dialog::write_file_atomic(&target_for_write, &encoded)?;
+        Ok(len)
+    })
+    .await
+    .map_err(|e| format!("Native image export worker failed: {e}"))??;
+    register_allowed_path(&target);
+    Ok(written)
+}
+
+#[tauri::command]
 async fn native_engine_save_ink(
     app: tauri::AppHandle,
     doc_id: String,
@@ -3455,6 +3482,7 @@ pub fn run() {
             native_tools::native_collab_checksum,
             native_tools::native_collab_state_checksum,
             native_tools::native_engine_export_image,
+            native_engine_export_image_to_path,
             native_tools::native_engine_import_image_layer,
             native_tools::native_engine_read_layer_rgba,
             native_tools::native_engine_read_layer_mask_rgba,

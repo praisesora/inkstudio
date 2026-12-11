@@ -2,7 +2,9 @@
 //! frontend's physical-pixel viewport into GTK/Wayland logical coordinates, the window region
 //! that must stay opaque, and which compositing tier to use.
 
-use ink_engine::{FrameDirtyRect, ViewportRect};
+#[cfg(target_os = "linux")]
+use ink_engine::FrameDirtyRect;
+use ink_engine::ViewportRect;
 
 /// A rectangle in GTK logical (scale-independent) pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,6 +102,32 @@ pub fn clamp_viewport_to_view(vp: ViewportRect, view_w_px: u32, view_h_px: u32) 
     )
 }
 
+/// Clamps a logical canvas cutout to the logical size of the buffer currently presented on
+/// the canvas subsurface. Before the first frame is presented (`None`), returns `None` so
+/// the toplevel stays opaque matte instead of punching a hole to the desktop wallpaper.
+/// During UI drags/resizes before the engine presents a larger buffer, only the portion
+/// already covered by the subsurface is cleared.
+pub fn clamp_cutout_to_presented(
+    cutout: LogicalRect,
+    presented: Option<(i32, i32)>,
+) -> Option<LogicalRect> {
+    if cutout.is_empty() {
+        return None;
+    }
+    let (pw, ph) = presented?;
+    let w = cutout.width.min(pw);
+    let h = cutout.height.min(ph);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(LogicalRect {
+        x: cutout.x,
+        y: cutout.y,
+        width: w,
+        height: h,
+    })
+}
+
 /// Rectangles of a `win_w × win_h` window that stay opaque: everything except the canvas
 /// cutout (the window minus `cutout`, at most four bands). With no cutout the whole window is
 /// opaque, which also hides the canvas subsurface underneath.
@@ -133,6 +161,7 @@ pub fn opaque_bands(win_w: i32, win_h: i32, cutout: Option<LogicalRect>) -> Vec<
 
 /// Logical area of the drawing area to repaint for a frame change (`dirty` in frame pixels,
 /// `None` = whole frame) of a frame drawn at viewport origin `(vp_x_px, vp_y_px)`.
+#[cfg(target_os = "linux")]
 pub fn dirty_to_logical(
     dirty: Option<FrameDirtyRect>,
     frame_w: u32,
@@ -242,6 +271,27 @@ mod tests {
     }
 
     #[test]
+    fn clamp_cutout_never_exposes_area_past_presented_subsurface() {
+        let cut = LogicalRect { x: 100, y: 40, width: 800, height: 600 };
+        assert_eq!(clamp_cutout_to_presented(cut, None), None, "no frame yet -> stay opaque");
+        assert_eq!(clamp_cutout_to_presented(cut, Some((0, 600))), None);
+        // Subsurface smaller than expanded cutout (mid-drag): clamp to subsurface size.
+        assert_eq!(
+            clamp_cutout_to_presented(cut, Some((500, 600))),
+            Some(LogicalRect { x: 100, y: 40, width: 500, height: 600 })
+        );
+        // Subsurface larger than shrunk cutout: keep cutout size.
+        assert_eq!(
+            clamp_cutout_to_presented(cut, Some((1000, 700))),
+            Some(cut)
+        );
+        assert_eq!(
+            clamp_cutout_to_presented(LogicalRect { x: 0, y: 0, width: 0, height: 100 }, Some((800, 600))),
+            None
+        );
+    }
+
+    #[test]
     fn opaque_bands_cover_the_window_minus_the_cutout() {
         let cut = LogicalRect { x: 10, y: 20, width: 30, height: 40 };
         let bands = opaque_bands(100, 80, Some(cut));
@@ -261,6 +311,7 @@ mod tests {
         assert!(opaque_bands(100, 80, Some(LogicalRect { x: 0, y: 0, width: 100, height: 80 })).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn dirty_rects_map_to_logical_repaint_areas() {
         let d = Some(FrameDirtyRect { x: 3, y: 4, width: 10, height: 6 });

@@ -4547,6 +4547,28 @@ export async function exportNativeDocumentImage(params: {
   return new Uint8Array(raw);
 }
 
+/**
+ * Flattens, encodes (PNG / JPEG / WebP), and atomically writes the document directly to an
+ * authorized disk path inside Rust without transferring multi-MB image buffers through WebView IPC.
+ */
+export async function exportNativeDocumentImageToPath(params: {
+  docId?: string | null;
+  path: string;
+  format: 'png' | 'jpg' | 'jpeg' | 'webp';
+  quality?: number;
+  options?: NativeFlattenOptions;
+}): Promise<number | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const invoke = await getTauriInvoke();
+  return invoke<number>('native_engine_export_image_to_path', {
+    docId: params.docId ?? null,
+    path: params.path,
+    format: params.format,
+    quality: params.quality ?? 0.92,
+    options: params.options ?? null,
+  });
+}
+
 export async function importNativeImageLayer(params: {
   docId?: string | null;
   layerId: string;

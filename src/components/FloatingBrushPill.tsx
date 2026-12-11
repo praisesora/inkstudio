@@ -95,7 +95,23 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
   }, []);
 
   useEffect(() => {
+    const clearTransientHud = () => {
+      setHoveredTrack(null);
+      if (dragRef.current.kind !== null) {
+        dragRef.current.kind = null;
+        dragRef.current.pointerId = null;
+        setActiveDrag(null);
+      }
+      releaseInteractionLock();
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) clearTransientHud();
+    };
+    window.addEventListener('blur', clearTransientHud);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
+      window.removeEventListener('blur', clearTransientHud);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       releaseInteractionLock();
     };
   }, [releaseInteractionLock]);
