@@ -78,6 +78,13 @@ pub struct NativeStrokeCommittedEventPayload {
     pub dirty_rect: RectI32,
     pub history: HistoryStateSnapshot,
     pub points: Vec<CommittedStrokePoint>,
+    /// Real history stroke id (`stroke-<seed>`), same as the Rust history entry's.
+    pub stroke_id: String,
+    pub is_mask: bool,
+    /// Exact raster tile coords changed by the stroke (incl. tiles that became empty).
+    pub touched_coords: Vec<ink_engine::tiles::TileCoord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collab_capture_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1994,6 +2001,10 @@ mod win_host {
                                             dirty_rect,
                                             history,
                                             points,
+                                            stroke_id,
+                                            is_mask,
+                                            touched_coords,
+                                            collab_capture_id,
                                         } => {
                                             crate::raster_journal::notify_history_changed();
                                             let _ = app_handle.emit(
@@ -2005,6 +2016,10 @@ mod win_host {
                                                     dirty_rect,
                                                     history,
                                                     points,
+                                                    stroke_id,
+                                                    is_mask,
+                                                    touched_coords,
+                                                    collab_capture_id,
                                                 },
                                             );
                                         }
@@ -2782,6 +2797,7 @@ mod win_host {
     }
 
     pub fn set_collab_points_enabled(enabled: bool) {
+        ink_engine::collab::set_tile_capture_enabled(enabled);
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
@@ -3193,7 +3209,9 @@ mod win_host {
     ) {
     }
     pub fn set_policy(_policy: InteractionPolicy) {}
-    pub fn set_collab_points_enabled(_enabled: bool) {}
+    pub fn set_collab_points_enabled(enabled: bool) {
+        ink_engine::collab::set_tile_capture_enabled(enabled);
+    }
     pub fn clear_canvas() {}
     pub fn sync_active_document() {
         crate::raster_journal::notify_history_changed();

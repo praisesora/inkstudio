@@ -1625,26 +1625,44 @@ pub async fn native_collab_encode_tiles(
     doc_id: Option<String>,
     layer_id: String,
     coords: Option<Vec<TileCoordDto>>,
+    capture_id: Option<u64>,
 ) -> Result<tauri::ipc::Response, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let packed = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let (doc_snap, scratch) = {
-            let docs = documents_handle();
-            let mgr = docs.read();
-            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-            let doc = mgr
-                .get_document(&did)
-                .ok_or_else(|| format!("Document not found: {did}"))?;
-            (doc.clone_cow_snapshot(), scratch)
-        };
         let coord_vec: Option<Vec<TileCoord>> =
             coords.map(|v| v.into_iter().map(|c| TileCoord::new(c.tx, c.ty)).collect());
-        let packets = encode_layer_tile_packets(
-            &doc_snap,
-            &layer_id,
-            coord_vec.as_deref(),
-            Some(scratch.as_ref()),
-        )?;
+        // Prefer the CoW capture taken inside the stroke commit / history step: it holds exactly
+        // the tiles that operation produced, even if the document has moved on since.
+        let captured =
+            capture_id.and_then(|id| ink_engine::collab::take_captured_layer(id, &layer_id));
+        let packets = if let Some(capture) = captured {
+            let scratch = {
+                let docs = documents_handle();
+                let mgr = docs.read();
+                std::sync::Arc::clone(mgr.scratch_backend())
+            };
+            ink_engine::collab::encode_captured_tile_packets(
+                &capture,
+                coord_vec.as_deref(),
+                Some(scratch.as_ref()),
+            )?
+        } else {
+            let (doc_snap, scratch) = {
+                let docs = documents_handle();
+                let mgr = docs.read();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                (doc.clone_cow_snapshot(), scratch)
+            };
+            encode_layer_tile_packets(
+                &doc_snap,
+                &layer_id,
+                coord_vec.as_deref(),
+                Some(scratch.as_ref()),
+            )?
+        };
         let total: usize = 4 + packets.iter().map(|p| 4 + p.len()).sum::<usize>();
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
@@ -1883,6 +1901,32 @@ pub async fn native_collab_apply_mask(
     })
     .await
     .map_err(|e| format!("Collab apply mask worker failed: {e}"))?
+}
+
+/// Exact per-layer / per-tile state checksum for `STATE_CHECKSUM_AUDIT` (effectively visible
+/// layers only, full-content FNV-1a tile digests cached by tile version).
+#[tauri::command]
+pub async fn native_collab_state_checksum(
+    doc_id: Option<String>,
+) -> Result<ink_engine::collab::DocumentStateChecksum, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (doc_snap, scratch) = {
+            let docs = documents_handle();
+            let mgr = docs.read();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            (doc.clone_cow_snapshot(), scratch)
+        };
+        Ok(ink_engine::collab::compute_document_state_checksum(
+            &doc_snap,
+            Some(scratch.as_ref()),
+        ))
+    })
+    .await
+    .map_err(|e| format!("Collab state checksum worker failed: {e}"))?
 }
 
 #[tauri::command]

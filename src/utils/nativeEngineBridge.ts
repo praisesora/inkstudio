@@ -461,6 +461,19 @@ export interface NativeHistoryMutationResult {
   changedLayerIds: string[];
   documentStateDelta?: unknown;
   selectiveOutcome?: NativeSelectiveUndoOutcome;
+  /**
+   * Exact raster tiles per layer that changed OR became empty in this history step. Streaming
+   * exactly these coords sends the changed tiles plus `TILE_CODEC_EMPTY` tombstones for the
+   * cleared ones, and nothing else of the layer.
+   */
+  changedTiles?: Record<string, { tx: number; ty: number }[]>;
+  /** Layers whose mask changed (peers need a mask packet, not raster tiles). */
+  changedMaskLayerIds?: string[];
+  /** Tiles where a collaborator's pixels were kept by the conflict-aware merge. */
+  contestedTileCount?: number;
+  preservedPeerEdits?: boolean;
+  /** CoW capture of `changedTiles` taken inside the history step (collab sessions only). */
+  collabCaptureId?: number;
 }
 
 export interface NativeMemoryStats {
@@ -526,6 +539,14 @@ export interface NativeStrokeCommittedEvent {
   dirtyRect: { x: number; y: number; width: number; height: number };
   history: NativeHistoryStateSnapshot;
   points: NativeCommittedStrokePoint[];
+  /** Real history stroke id (`stroke-<seed>`), the same id the Rust history entry carries. */
+  strokeId?: string;
+  /** The stroke painted the layer mask: peers need the mask, not raster tiles. */
+  isMask?: boolean;
+  /** Exact raster tile coords the stroke changed (incl. tiles that became empty). */
+  touchedCoords?: { tx: number; ty: number }[];
+  /** CoW capture of `touchedCoords` taken inside the commit (collab sessions only). */
+  collabCaptureId?: number;
 }
 
 export interface NativeAutoCreatedCelEvent {
@@ -4236,7 +4257,8 @@ export function nativeCollabRemotePeerDispose(peerId: string): Promise<void> {
 export async function nativeCollabEncodeTiles(
   layerId: string,
   coords?: { tx: number; ty: number }[] | null,
-  docId?: string | null
+  docId?: string | null,
+  captureId?: number | null
 ): Promise<Uint8Array[]> {
   if (!isTauriDesktopRuntime()) return [];
   const invoke = await getTauriInvoke();
@@ -4244,6 +4266,7 @@ export async function nativeCollabEncodeTiles(
     docId: docId ?? null,
     layerId,
     coords: coords ?? null,
+    captureId: captureId ?? null,
   });
   const bytes = new Uint8Array(raw);
   if (bytes.byteLength < 4) return [];
@@ -4357,6 +4380,63 @@ export async function nativeCollabApplyMask(
 export async function nativeCollabChecksum(docId?: string | null): Promise<string | null> {
   if (!isTauriDesktopRuntime()) return null;
   return invokeNative<string>('native_collab_checksum', { docId: docId ?? null });
+}
+
+export interface NativeLayerStateChecksum {
+  layerId: string;
+  hash: number;
+  tileCount: number;
+  /** `"tx:ty" -> u32` full-content FNV-1a digest (omitted for empty or very large layers). */
+  tileDigests?: Record<string, number>;
+}
+
+export interface NativeDocumentStateChecksum {
+  docHash: number;
+  layers: NativeLayerStateChecksum[];
+}
+
+/**
+ * Exact per-layer / per-tile document checksum computed in Rust (effectively visible layers only,
+ * every tile byte hashed, cached per tile version) for `STATE_CHECKSUM_AUDIT`.
+ */
+export async function nativeCollabStateChecksum(
+  docId?: string | null
+): Promise<NativeDocumentStateChecksum | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeDocumentStateChecksum>('native_collab_state_checksum', {
+    docId: docId ?? null,
+  });
+}
+
+let nativeCollabOpChain: Promise<unknown> = Promise.resolve();
+
+/**
+ * Runs an incoming-collaboration native mutation strictly after every previously queued one.
+ *
+ * Remote document creation, layer add/delete/sync/clear, tile batches and masks all target
+ * Rust state created by earlier messages; issued as independent `void` promises a `BINARY_TILE`
+ * could reach `native_collab_apply_tile_deltas` before the `DOC_SYNC_RESPONSE` document or the
+ * `LAYER_ADD` layer existed, and be dropped as "Layer not found". A failing op never blocks the
+ * ops queued after it.
+ */
+export function runSerializedNativeCollabOp<T>(op: () => Promise<T> | T): Promise<T> {
+  const run = nativeCollabOpChain.then(
+    () => op(),
+    () => op()
+  );
+  nativeCollabOpChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+/** Resolves once every native collab op queued so far has settled (tests / barriers). */
+export function whenNativeCollabOpsIdle(): Promise<void> {
+  return nativeCollabOpChain.then(
+    () => undefined,
+    () => undefined
+  );
 }
 
 // --- 10. Zero-Canvas Native Image Export, Import & Layer Read ---

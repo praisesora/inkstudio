@@ -692,6 +692,7 @@ export const ES_WORKSPACE: TranslationDictionary = {
 
   // Document Lifecycle Manager toasts, progress & dialogs
   'layer': 'capa',
+  'Kept collaborators\' changes on {count} overlapping tile(s)': 'Se conservaron los cambios de otros participantes en {count} mosaico(s) superpuestos',
   'Viewers have read-only access': 'Los espectadores tienen acceso de solo lectura',
   'Cannot delete the only raster layer': 'No se puede eliminar la única capa de mapa de bits',
   'Deleted layer "{name}"': 'Se eliminó la capa «{name}»',

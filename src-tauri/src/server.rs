@@ -710,6 +710,41 @@ impl RoomState {
         self.seq
     }
 
+    /// Unicasts the authoritative state of one tile for `TILE_RESYNC_REQUEST`: the stored packet,
+    /// or an EMPTY tombstone when the server has no such tile.
+    ///
+    /// The frame is stamped with a FRESH `seq`: the guest's tile-order gate drops anything with
+    /// `seq <=` the newest seq it already saw for that tile, and the stored packet still carries
+    /// its original (older) seq, so resending it verbatim would be ignored. The stored packet,
+    /// `op_log` and `tile_latest_seq` are left untouched.
+    fn send_tile_resync_packet(&mut self, client_id: usize, key: &TileKey) {
+        let seq = self.next_seq();
+        let frame = match self.tiles.get(key) {
+            Some(pkt) if pkt.len() >= BINARY_HEADER_BYTES => {
+                let mut copy = pkt.as_ref().clone();
+                copy[3..7].copy_from_slice(&(seq as u32).to_le_bytes());
+                copy
+            }
+            _ => build_empty_tile_tombstone_packet(&key.layer_id, key.tile_x, key.tile_y, 4, seq),
+        };
+        self.send_direct(client_id, OutboundFrame::Binary(Arc::new(frame)));
+    }
+
+    /// `(columns, rows)` of the document's 256-px tile grid, `None` when unknown or huge.
+    fn document_tile_grid(&self) -> Option<(i32, i32)> {
+        let w = self.doc.dimensions.get("width")?.as_u64()?;
+        let h = self.doc.dimensions.get("height")?.as_u64()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let cols = w.div_ceil(256);
+        let rows = h.div_ceil(256);
+        if cols * rows > 4096 || cols > MAX_TILE_COORD as u64 || rows > MAX_TILE_COORD as u64 {
+            return None;
+        }
+        Some((cols as i32, rows as i32))
+    }
+
     #[inline]
     fn is_op_entry_stale(&self, entry: &OpLogEntry) -> bool {
         let Some(ref key) = entry.tile_key else {
@@ -2310,22 +2345,7 @@ impl RoomState {
                             if !sent_keys.insert(tile_key.clone()) {
                                 continue;
                             }
-                            if let Some(pkt) = self.tiles.get(&tile_key) {
-                                self.send_direct(client_id, OutboundFrame::Binary(Arc::clone(pkt)));
-                            } else {
-                                // Tile is absent on authoritative server: send empty tombstone to clear stale tile
-                                let tombstone = build_empty_tile_tombstone_packet(
-                                    &tile_key.layer_id,
-                                    tile_key.tile_x,
-                                    tile_key.tile_y,
-                                    4,
-                                    self.seq,
-                                );
-                                self.send_direct(
-                                    client_id,
-                                    OutboundFrame::Binary(Arc::new(tombstone)),
-                                );
-                            }
+                            self.send_tile_resync_packet(client_id, &tile_key);
                         }
                     }
                     if let Some(layer_ids) = obj.get("layerIds").and_then(|v| v.as_array()) {
@@ -2336,17 +2356,41 @@ impl RoomState {
                             .filter(|s| !s.is_empty() && s.len() <= 256)
                             .collect();
                         if !requested_layers.is_empty() {
-                            let matching: Vec<Arc<Vec<u8>>> = self
+                            // Every stored tile of the layer, PLUS a tombstone for every other
+                            // tile of the document grid: the guest may hold phantom tiles the
+                            // server never had, and only an EMPTY packet clears them.
+                            let requested: Vec<String> =
+                                requested_layers.iter().map(|s| s.to_string()).collect();
+                            let mut keys: Vec<TileKey> = self
                                 .tiles
-                                .iter()
-                                .filter(|(k, _)| {
+                                .keys()
+                                .filter(|k| {
                                     requested_layers.contains(k.layer_id.as_str())
                                         && !sent_keys.contains(*k)
                                 })
-                                .map(|(_, v)| Arc::clone(v))
+                                .cloned()
                                 .collect();
-                            for pkt in matching {
-                                self.send_direct(client_id, OutboundFrame::Binary(pkt));
+                            if let Some((cols, rows)) = self.document_tile_grid() {
+                                for layer_id in &requested {
+                                    for ty in 0..rows {
+                                        for tx in 0..cols {
+                                            let k = TileKey {
+                                                layer_id: layer_id.clone(),
+                                                tile_x: tx,
+                                                tile_y: ty,
+                                            };
+                                            if !self.tiles.contains_key(&k) && !sent_keys.contains(&k)
+                                            {
+                                                keys.push(k);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for k in keys {
+                                if sent_keys.insert(k.clone()) {
+                                    self.send_tile_resync_packet(client_id, &k);
+                                }
                             }
                         }
                     }
@@ -8306,6 +8350,7 @@ mod tests {
             1,
             make_tile_packet_with_format("l1", 0, 0, 5, 4, TILE_CODEC_SOLID, &[1, 2, 3, 255]),
         );
+        let stored_tile_seq = room.seq;
         while rx_host.try_recv().is_ok() {}
         while rx_guest.try_recv().is_ok() {}
         while rx_viewer.try_recv().is_ok() {}
@@ -8378,6 +8423,43 @@ mod tests {
         assert_eq!(k2, TileKey { layer_id: "l1".into(), tile_x: 9, tile_y: 9 });
         assert_eq!(c2, TILE_CODEC_EMPTY);
         assert!(rx_host.try_recv().is_err(), "TILE_RESYNC_REQUEST must reply unicast only");
+
+        // Resync frames carry a FRESH seq: the guest's ordering gate already accepted the tile's
+        // original seq, so re-sending the stored frame verbatim would be dropped as stale.
+        let frame_seq = |f: &[u8]| u64::from(u32::from_le_bytes([f[3], f[4], f[5], f[6]]));
+        assert!(
+            frame_seq(&resync_1) > stored_tile_seq,
+            "stored-tile resync must not reuse the original seq"
+        );
+        assert!(frame_seq(&resync_2) > frame_seq(&resync_1));
+        // The original packet / phantom state is untouched (resync is a read-only unicast).
+        let seq_after_tile_resync = room.seq;
+
+        // Whole-layer resync: the stored tile plus EMPTY tombstones for every other grid tile of
+        // the 512x512 (2x2) document, so a guest's phantom tiles anywhere on the layer are cleared.
+        room.handle_text_object(
+            2,
+            serde_json::json!({ "type": "TILE_RESYNC_REQUEST", "layerIds": ["l1"] })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let mut got: Vec<((i32, i32), u8, u64)> = Vec::new();
+        while let Ok(frame) = rx_guest.try_recv() {
+            let OutboundFrame::Binary(f) = frame else { continue };
+            let (k, _, c) = parse_tile_delta_header(&f[BINARY_HEADER_BYTES..]).unwrap();
+            assert_eq!(k.layer_id, "l1");
+            got.push(((k.tile_x, k.tile_y), c, frame_seq(&f)));
+        }
+        got.sort_by_key(|g| g.0);
+        let coords: Vec<(i32, i32)> = got.iter().map(|g| g.0).collect();
+        assert_eq!(coords, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+        for (coord, codec, seq) in &got {
+            let expected = if *coord == (0, 0) { TILE_CODEC_SOLID } else { TILE_CODEC_EMPTY };
+            assert_eq!(*codec, expected, "tile {coord:?}");
+            assert!(*seq > seq_after_tile_resync, "fresh seq for {coord:?}");
+        }
+        assert!(rx_host.try_recv().is_err(), "layer resync must reply unicast only");
     }
 
     #[tokio::test]

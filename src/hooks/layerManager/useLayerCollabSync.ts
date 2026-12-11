@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { CanvasDimensions, LayerItem } from '../../types/editor';
+import { CanvasColorMode, CanvasDimensions, LayerItem } from '../../types/editor';
 import {
   LayerClearableField,
   LayerMaskDataMessage,
@@ -21,6 +21,7 @@ import {
   ingestNativeDirtyRect,
   nativeRasterizeVectorLayer,
   requestNativeThumbnails,
+  runSerializedNativeCollabOp,
   syncNativeLayers,
 } from '../../utils/nativeEngineBridge';
 import { syncVectorObjectLayerToGrid } from '../../utils/vectorLayerRenderer';
@@ -76,18 +77,22 @@ export function useLayerCollabSync(
       });
 
       if (docId) {
-        void addNativeLayer(docId, hydrated, insertIndex, false).then(() => {
+        // Serialized with every other incoming native op: a BINARY_TILE for this layer that
+        // arrives right behind LAYER_ADD must wait until the layer exists natively.
+        void runSerializedNativeCollabOp(async () => {
+          await addNativeLayer(docId, hydrated, insertIndex, false);
           if (hydrated.type === 'text' && hydrated.textData) {
             syncVectorObjectLayerToGrid(hydrated, dims, docId);
           } else if (hydrated.type === 'vector' && hydrated.vectorStrokes?.length) {
-            void nativeRasterizeVectorLayer(
+            await nativeRasterizeVectorLayer(
               hydrated.id,
               toNativeVectorStrokes(hydrated.vectorStrokes),
               false,
               docId
-            ).then(() => updateLayerThumbnail?.(hydrated.id, true));
+            );
+            updateLayerThumbnail?.(hydrated.id, true);
           }
-        });
+        }).catch(() => {});
       }
     },
     [activeSessionIdRef, dimensionsRef, layersRef, setLayers, updateLayerThumbnail]
@@ -118,7 +123,9 @@ export function useLayerCollabSync(
       }
       onCommitted?.(res.nextLayers);
       if (docId) {
-        void deleteNativeLayer(docId, layerId, false).catch(() => {});
+        void runSerializedNativeCollabOp(() => deleteNativeLayer(docId, layerId, false)).catch(
+          () => {}
+        );
       }
     },
     [
@@ -177,7 +184,8 @@ export function useLayerCollabSync(
       onCommitted?.(next);
 
       if (docId) {
-        void syncNativeLayers(docId, next, activeLayerIdRef.current)
+        const activeId = activeLayerIdRef.current;
+        void runSerializedNativeCollabOp(() => syncNativeLayers(docId, next, activeId))
           .then(() => {
             if (needsTextRender) {
               syncVectorObjectLayerToGrid(needsTextRender, dims, docId);
@@ -244,7 +252,7 @@ export function useLayerCollabSync(
       onCommitted?.(next);
 
       if (docId) {
-        void syncNativeLayers(docId, next, nextActiveId)
+        void runSerializedNativeCollabOp(() => syncNativeLayers(docId, next, nextActiveId))
           .then(() => {
             for (const layer of toRenderText) {
               syncVectorObjectLayerToGrid(layer, dims, docId);
@@ -279,6 +287,8 @@ export function useLayerCollabSync(
   const applyRemoteMaskData = useCallback(
     (msg: LayerMaskDataMessage, onCommitted?: (nextLayers: LayerItem[]) => void) => {
       const docId = activeSessionIdRef.current;
+      // Read BEFORE the state update below flips hasMask on.
+      const hadMask = Boolean(layersRef.current.find((l) => l.id === msg.layerId)?.hasMask);
 
       setLayers((prev) => {
         let changed = false;
@@ -312,23 +322,31 @@ export function useLayerCollabSync(
           : msg.data;
       if (!bytes) return;
 
-      void addNativeLayerMask(docId, msg.layerId, 255, false)
-        .then(() =>
-          ingestNativeDirtyRect({
-            docId,
-            layerId: msg.layerId,
-            x: msg.x,
-            y: msg.y,
-            width: msg.width,
-            height: msg.height,
-            bytes,
-            isMask: true,
-            recordHistory: false,
-            actionType: 'mask',
-            label: 'Remote Mask',
-          })
-        )
-        .then(() => requestNativeThumbnails(docId, [msg.layerId]));
+      // `addNativeLayerMask` re-initialises the mask (all tiles dropped). Doing that for every
+      // packet erased the whole mask whenever a peer sent a partial mask delta, so only start
+      // from a fresh mask for a full replace or when this layer has no mask yet; a full replace
+      // is then a clean overwrite and partial deltas patch the existing mask in place.
+      const needsInit = msg.isFullReplace || !hadMask;
+      void runSerializedNativeCollabOp(async () => {
+        if (needsInit) {
+          await addNativeLayerMask(docId, msg.layerId, 255, false);
+        }
+        await ingestNativeDirtyRect({
+          docId,
+          layerId: msg.layerId,
+          x: msg.x,
+          y: msg.y,
+          width: msg.width,
+          height: msg.height,
+          bytes,
+          isMask: true,
+          recordHistory: false,
+          actionType: 'mask',
+          label: 'Remote Mask',
+        });
+      })
+        .then(() => requestNativeThumbnails(docId, [msg.layerId]))
+        .catch(() => {});
     },
     [activeSessionIdRef, layersRef, setLayers]
   );
@@ -339,7 +357,8 @@ export function useLayerCollabSync(
       assignedLayerId?: string,
       targetDocumentId?: string,
       syncDims?: CanvasDimensions,
-      onCommitted?: (nextLayers: LayerItem[]) => void
+      onCommitted?: (nextLayers: LayerItem[]) => void,
+      syncMode?: CanvasColorMode
     ) => {
       for (const timer of thumbDebounceTimersRef.current.values()) {
         clearTimeout(timer);
@@ -375,13 +394,18 @@ export function useLayerCollabSync(
       }
       setActiveLayerId(resolvedActive);
 
-      void createNativeDocument({
-        docId,
-        name: 'Collab Session',
-        dimensions: dims,
-        colorMode: 'color',
-        backgroundHex: 'transparent',
-      }).then(async () => {
+      // Create + layer sync run as ONE serialized op so the BINARY_TILE frames that follow
+      // DOC_SYNC_RESPONSE immediately are applied only after the document and its layers exist.
+      // The host's colour mode is used: a hard-coded 'color' doc decoded grayscale / mono tiles
+      // in the wrong format.
+      void runSerializedNativeCollabOp(async () => {
+        await createNativeDocument({
+          docId,
+          name: 'Collab Session',
+          dimensions: dims,
+          colorMode: syncMode ?? 'color',
+          backgroundHex: 'transparent',
+        });
         await syncNativeLayers(docId, hydratedLayers, resolvedActive);
         for (const layer of hydratedLayers) {
           if (layer.type === 'text' && layer.textData) {
@@ -395,7 +419,7 @@ export function useLayerCollabSync(
             );
           }
         }
-      });
+      }).catch((err) => console.warn('[Collab] Remote document sync failed:', err));
     },
     [
       activeSessionIdRef,

@@ -879,6 +879,10 @@ impl EngineThreadState {
             dirty_rect: RectI32,
             history: crate::history::HistoryStateSnapshot,
             thumb_job: ThumbnailJob,
+            stroke_id: String,
+            is_mask: bool,
+            touched_coords: Vec<TileCoord>,
+            collab_capture_id: Option<u64>,
         }
 
         let post: Option<Post> = {
@@ -909,26 +913,28 @@ impl EngineThreadState {
                 .map(|(c, px)| (c, px, allocate_tile_version()))
                 .collect();
             let mask_changed = active.is_mask_stroke;
-            let deltas = if mask_changed {
-                let (d, _) = layer.grid.apply_gpu_committed_mask_tiles(
+            let (deltas, cleared) = if mask_changed {
+                let (d, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
                     &active.layer_id,
                     committed,
                     &active.before_mask_tiles,
+                    Some(&active.before_epochs),
                 );
                 layer.meta.mask_version = Some(layer.grid.mask_version);
-                d
+                (d, Vec::new())
             } else {
                 let mono_thresh = layer.meta.mono_threshold.unwrap_or(128);
-                let (d, _) = layer.grid.apply_gpu_committed_tiles(
+                let (d, cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
                     &active.layer_id,
                     committed,
                     &active.before_tiles,
+                    Some(&active.before_epochs),
                     mono_thresh,
                 );
                 for set in layer.grid.dirty_lods.iter_mut() {
                     set.clear();
                 }
-                d
+                (d, cleared)
             };
             if deltas.is_empty() {
                 None
@@ -948,14 +954,22 @@ impl EngineThreadState {
                 } else {
                     ("brush", "Brush Stroke")
                 };
+                let touched_coords = super::stroke_touched_raster_coords(&deltas, &cleared);
+                let stroke_id = format!("stroke-{}", active.stroke_seed);
                 let entry_id = doc.record_stroke_deltas(
                     &active.layer_id,
                     action_type,
                     label,
                     deltas,
                     Some("local".to_string()),
-                    Some(format!("stroke-{}", active.stroke_seed)),
+                    Some(stroke_id.clone()),
                 );
+                let collab_capture_id = if mask_changed {
+                    None
+                } else {
+                    crate::collab::capture_layer_tiles(doc, &active.layer_id, &touched_coords)
+                        .and_then(|cap| crate::collab::store_tile_captures(vec![cap]))
+                };
                 let history = doc.history.snapshot();
                 self.sync_viewport_frustum_locked(&mut mgr);
                 Some(Post {
@@ -965,6 +979,10 @@ impl EngineThreadState {
                     dirty_rect,
                     history,
                     thumb_job,
+                    stroke_id,
+                    is_mask: mask_changed,
+                    touched_coords,
+                    collab_capture_id,
                 })
             }
         };
@@ -1001,6 +1019,10 @@ impl EngineThreadState {
                 dirty_rect: work.dirty_rect,
                 history: work.history,
                 points: committed_pts,
+                stroke_id: work.stroke_id,
+                is_mask: work.is_mask,
+                touched_coords: work.touched_coords,
+                collab_capture_id: work.collab_capture_id,
             });
         } else {
             self.send_reliable_event(EngineEvent::HistoryChanged {

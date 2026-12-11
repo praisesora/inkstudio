@@ -167,6 +167,50 @@ pub struct NativeHistoryMutationResult {
     pub document_state_delta: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selective_outcome: Option<SelectiveUndoOutcome>,
+    /// Exact raster tiles per layer that changed or became empty (peers get the changed tiles
+    /// plus `TILE_CODEC_EMPTY` tombstones for the cleared ones, nothing else).
+    #[serde(default)]
+    pub changed_tiles: HashMap<String, Vec<ink_engine::tiles::TileCoord>>,
+    #[serde(default)]
+    pub changed_mask_layer_ids: Vec<String>,
+    #[serde(default)]
+    pub contested_tile_count: usize,
+    #[serde(default)]
+    pub preserved_peer_edits: bool,
+    /// CoW capture of `changed_tiles` taken under the same write lock as the history step,
+    /// so the wire encoder sends exactly this step's result (collab sessions only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_capture_id: Option<u64>,
+}
+
+impl NativeHistoryMutationResult {
+    fn from_change(
+        doc: &ink_engine::document::Document,
+        change: ink_engine::AppliedHistoryChange,
+        selective_outcome: Option<SelectiveUndoOutcome>,
+    ) -> Self {
+        let collab_capture_id =
+            ink_engine::collab::capture_changed_tiles(doc, &change.changed_tiles);
+        let mut changed_layer_ids: Vec<String> = change.changed_layer_ids.into_iter().collect();
+        changed_layer_ids.sort();
+        let mut changed_mask_layer_ids: Vec<String> =
+            change.changed_mask_layer_ids.into_iter().collect();
+        changed_mask_layer_ids.sort();
+        let contested_tile_count = change.contested_tile_count;
+        NativeHistoryMutationResult {
+            doc: doc.snapshot_meta(),
+            dimensions_changed: change.dimensions_changed,
+            layers_changed: change.layers_changed,
+            changed_layer_ids,
+            document_state_delta: change.document_state_delta,
+            selective_outcome,
+            changed_tiles: change.changed_tiles,
+            changed_mask_layer_ids,
+            contested_tile_count,
+            preserved_peer_edits: contested_tile_count > 0,
+            collab_capture_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1116,18 +1160,12 @@ pub fn undo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        let change = doc.undo();
-        NativeHistoryMutationResult {
-            doc: doc.snapshot_meta(),
-            dimensions_changed: change.dimensions_changed,
-            layers_changed: change.layers_changed,
-            changed_layer_ids: change.changed_layer_ids.into_iter().collect(),
-            document_state_delta: change.document_state_delta,
-            selective_outcome: None,
-        }
+        let change = doc.undo_with_scratch(Some(scratch.as_ref()));
+        NativeHistoryMutationResult::from_change(doc, change, None)
     };
     native_engine::sync_active_document();
     Ok(res)
@@ -1138,18 +1176,12 @@ pub fn redo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        let change = doc.redo();
-        NativeHistoryMutationResult {
-            doc: doc.snapshot_meta(),
-            dimensions_changed: change.dimensions_changed,
-            layers_changed: change.layers_changed,
-            changed_layer_ids: change.changed_layer_ids.into_iter().collect(),
-            document_state_delta: change.document_state_delta,
-            selective_outcome: None,
-        }
+        let change = doc.redo_with_scratch(Some(scratch.as_ref()));
+        NativeHistoryMutationResult::from_change(doc, change, None)
     };
     native_engine::sync_active_document();
     Ok(res)
@@ -1160,18 +1192,12 @@ pub fn jump_history(doc_id: &str, target_index: usize) -> Result<NativeHistoryMu
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        let change = doc.jump_to_history(target_index);
-        NativeHistoryMutationResult {
-            doc: doc.snapshot_meta(),
-            dimensions_changed: change.dimensions_changed,
-            layers_changed: change.layers_changed,
-            changed_layer_ids: change.changed_layer_ids.into_iter().collect(),
-            document_state_delta: change.document_state_delta,
-            selective_outcome: None,
-        }
+        let change = doc.jump_to_history_with_scratch(target_index, Some(scratch.as_ref()));
+        NativeHistoryMutationResult::from_change(doc, change, None)
     };
     native_engine::sync_active_document();
     Ok(res)
@@ -1186,19 +1212,14 @@ pub fn selective_undo(
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        let outcome = doc.selective_undo(peer_id, stroke_id);
-        let changed = outcome.layer_id.clone().into_iter().collect();
-        NativeHistoryMutationResult {
-            doc: doc.snapshot_meta(),
-            dimensions_changed: false,
-            layers_changed: false,
-            changed_layer_ids: changed,
-            document_state_delta: None,
-            selective_outcome: Some(outcome),
-        }
+        let mut outcome =
+            doc.selective_undo_with_scratch(peer_id, stroke_id, Some(scratch.as_ref()));
+        let change = std::mem::take(&mut outcome.change);
+        NativeHistoryMutationResult::from_change(doc, change, Some(outcome))
     };
     native_engine::sync_active_document();
     Ok(res)
@@ -1212,19 +1233,13 @@ pub fn selective_redo(
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        let outcome = doc.selective_redo(peer_id);
-        let changed = outcome.layer_id.clone().into_iter().collect();
-        NativeHistoryMutationResult {
-            doc: doc.snapshot_meta(),
-            dimensions_changed: false,
-            layers_changed: false,
-            changed_layer_ids: changed,
-            document_state_delta: None,
-            selective_outcome: Some(outcome),
-        }
+        let mut outcome = doc.selective_redo_with_scratch(peer_id, Some(scratch.as_ref()));
+        let change = std::mem::take(&mut outcome.change);
+        NativeHistoryMutationResult::from_change(doc, change, Some(outcome))
     };
     native_engine::sync_active_document();
     Ok(res)

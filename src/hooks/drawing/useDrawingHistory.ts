@@ -72,6 +72,64 @@ export interface SelectiveUndoResult {
   conflictNotice?: string;
 }
 
+export interface HistoryPeerSyncOutcome {
+  /** True when the result was mirrored to peers (connected, allowed to mutate). */
+  synced: boolean;
+  /** Set when the conflict-aware merge kept collaborators' pixels. */
+  conflictNotice?: string;
+}
+
+/**
+ * Mirrors one native undo / redo / history-jump result to collaborators.
+ *
+ * Streams EXACTLY `changedTiles` per layer: changed tiles go out with their pixels and tiles the
+ * step emptied go out as `TILE_CODEC_EMPTY` tombstones. Streaming a layer with no coords would
+ * only encode the tiles that still exist, so an undo on a previously empty area sent zero packets
+ * and the stroke stayed on every other screen. Masks travel separately as mask packets.
+ */
+export function syncNativeHistoryResultToPeers(
+  res: NativeHistoryMutationResult | null | undefined,
+  docId?: string | null
+): HistoryPeerSyncOutcome {
+  if (!res) return { synced: false };
+  const contested = res.contestedTileCount ?? res.selectiveOutcome?.contestedTileCount ?? 0;
+  const preserved = Boolean(res.preservedPeerEdits ?? res.selectiveOutcome?.preservedPeerEdits);
+  const conflictNotice = preserved
+    ? t("Kept collaborators' changes on {count} overlapping tile(s)", {
+        count: Math.max(1, contested),
+      })
+    : undefined;
+  if (!multiplayerService.isConnected() || multiplayerService.getLocalRole() === 'viewer') {
+    return { synced: false, conflictNotice };
+  }
+  const captureId = typeof res.collabCaptureId === 'number' ? res.collabCaptureId : undefined;
+  if (res.changedTiles) {
+    for (const [lid, coords] of Object.entries(res.changedTiles)) {
+      if (!lid || !Array.isArray(coords) || coords.length === 0) continue;
+      multiplayerService.streamNativeLayerTiles(lid, {
+        coords,
+        docId: docId ?? null,
+        ...(captureId !== undefined ? { captureId } : {}),
+      });
+    }
+  } else {
+    // Older engine without exact coords: full-layer resend is the only safe fallback.
+    for (const lid of res.changedLayerIds) {
+      multiplayerService.streamNativeLayerTiles(lid, { docId: docId ?? null });
+    }
+  }
+  for (const lid of res.changedMaskLayerIds ?? []) {
+    if (!lid) continue;
+    // A mask removed by this step must not be re-sent: encoding a mask-less layer yields a
+    // full-canvas opaque mask and peers would grow a fake one. Mask removal syncs via the tree.
+    const meta = res.doc?.layers?.find((l) => l.id === lid);
+    // (`hasMask` is omitted from the native snapshot when false.)
+    if (meta && !meta.hasMask) continue;
+    multiplayerService.sendNativeLayerMask(lid, undefined, undefined, docId ?? null);
+  }
+  return { synced: true, conflictNotice };
+}
+
 export interface UseDrawingHistoryResult {
   activeSessionIdRef: React.MutableRefObject<string | null>;
   historyList: HistoryItemMeta[];
@@ -468,6 +526,8 @@ export function useDrawingHistory({
         const res = await nativeJumpHistory(docId, targetIndex);
         if (res && applyNativeMutationResult(res, direction, { opSeq, docGen })) {
           emitHistoryActionToast(direction, prevIndex, candidateLabel, res);
+          const sync = syncNativeHistoryResultToPeers(res, docId);
+          if (sync.conflictNotice) dispatchActionToast(sync.conflictNotice, 'history');
         }
         return res;
       });
@@ -485,6 +545,7 @@ export function useDrawingHistory({
       const res = await nativeUndo(docId);
       if (res && applyNativeMutationResult(res, 'undo', { opSeq, docGen })) {
         emitHistoryActionToast('undo', prevIndex, candidateLabel, res);
+        syncNativeHistoryResultToPeers(res, docId);
       }
       return res;
     });
@@ -502,6 +563,7 @@ export function useDrawingHistory({
       const res = await nativeRedo(docId);
       if (res && applyNativeMutationResult(res, 'redo', { opSeq, docGen })) {
         emitHistoryActionToast('redo', prevIndex, candidateLabel, res);
+        syncNativeHistoryResultToPeers(res, docId);
       }
       return res;
     });
@@ -522,16 +584,21 @@ export function useDrawingHistory({
         if (!res) return null;
         if (!applyNativeMutationResult(res, 'undo', { opSeq, docGen })) return null;
         emitHistoryActionToast('undo', prevIndex, '', res);
-        if (multiplayerService.isConnected() && (!peerIdToUndo || peerIdToUndo === 'local')) {
-          for (const lid of res.changedLayerIds) {
-            multiplayerService.streamNativeLayerTiles(lid);
-          }
-        }
+        const isLocal = !peerIdToUndo || peerIdToUndo === 'local';
+        // Only the peer who undid its own stroke broadcasts the result; a remote-requested
+        // undo arrives here already mirrored by that peer's tiles.
+        const sync: HistoryPeerSyncOutcome = isLocal
+          ? syncNativeHistoryResultToPeers(res, docId)
+          : { synced: false };
+        const preserved = Boolean(res.preservedPeerEdits ?? res.selectiveOutcome?.preservedPeerEdits);
         return {
-          strokeId: strokeIdToUndo,
-          layerId: res.changedLayerIds[0] ?? activeLayerId,
+          strokeId: res.selectiveOutcome?.strokeId ?? strokeIdToUndo,
+          layerId: res.selectiveOutcome?.layerId ?? res.changedLayerIds[0] ?? activeLayerId,
           changedLayerIds: res.changedLayerIds,
           syncedRemotely: true,
+          hadContestedTiles: (res.contestedTileCount ?? 0) > 0,
+          preservedPeerEdits: preserved,
+          ...(sync.conflictNotice ? { conflictNotice: sync.conflictNotice } : {}),
         };
       });
     },
@@ -549,15 +616,19 @@ export function useDrawingHistory({
         if (!res) return null;
         if (!applyNativeMutationResult(res, 'redo', { opSeq, docGen })) return null;
         emitHistoryActionToast('redo', prevIndex, '', res);
-        if (multiplayerService.isConnected() && (!peerIdToRedo || peerIdToRedo === 'local')) {
-          for (const lid of res.changedLayerIds) {
-            multiplayerService.streamNativeLayerTiles(lid);
-          }
-        }
+        const isLocal = !peerIdToRedo || peerIdToRedo === 'local';
+        const sync: HistoryPeerSyncOutcome = isLocal
+          ? syncNativeHistoryResultToPeers(res, docId)
+          : { synced: false };
+        const preserved = Boolean(res.preservedPeerEdits ?? res.selectiveOutcome?.preservedPeerEdits);
         return {
-          layerId: res.changedLayerIds[0] ?? activeLayerId,
+          strokeId: res.selectiveOutcome?.strokeId ?? undefined,
+          layerId: res.selectiveOutcome?.layerId ?? res.changedLayerIds[0] ?? activeLayerId,
           changedLayerIds: res.changedLayerIds,
           syncedRemotely: true,
+          hadContestedTiles: (res.contestedTileCount ?? 0) > 0,
+          preservedPeerEdits: preserved,
+          ...(sync.conflictNotice ? { conflictNotice: sync.conflictNotice } : {}),
         };
       });
     },
@@ -576,6 +647,16 @@ export function useDrawingHistory({
           applyNativeHistorySnapshot(snap.history);
           documentStoreActions.markDocumentDirty(docId, true);
           void requestNativeThumbnails(docId, [activeLayerId]);
+          // The menu's "Clear canvas" lands here directly (not through the collab wrapper), so
+          // peers must hear about it or the layer stays painted on every other screen.
+          // sendLayerClear itself refuses for viewers / disconnected sessions.
+          if (multiplayerService.isConnected() && multiplayerService.getLocalRole() !== 'viewer') {
+            multiplayerService.sendLayerClear(activeLayerId);
+            if (activeLayerId.startsWith('layer-bg')) {
+              // Same as the collab wrapper: a cleared background is re-filled, so send its tiles.
+              multiplayerService.streamNativeLayerTiles(activeLayerId, { docId });
+            }
+          }
         }
       })
       .catch((err) => console.warn('[History] Native clearCanvas failed:', err));

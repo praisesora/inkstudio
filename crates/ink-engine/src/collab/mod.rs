@@ -132,19 +132,46 @@ pub fn encode_tile_delta_packet(
     let layer = doc
         .layer(layer_id)
         .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
-    let fmt_code = format_code_of(layer.grid.format);
+    encode_tile_packet_for(
+        coord,
+        layer.grid.tiles.get(&coord).map(|t| t.as_ref()),
+        layer.grid.format,
+        scratch,
+    )
+}
 
-    let Some(tile) = layer.grid.tiles.get(&coord) else {
+/// Monotonic wire version for an outgoing tile packet.
+///
+/// The packet must NOT carry the tile's own `TileData::version`: undo/redo re-inserts an older
+/// `Arc<TileData>` whose version is lower than the one peers last saw, and unsequenced relays
+/// order tiles per sender by version, so the undo would be dropped. Every encode gets a fresh
+/// process-wide version instead, which is strictly increasing per sender.
+#[inline]
+fn next_wire_tile_version() -> u32 {
+    let v = (crate::tiles::allocate_tile_version() & 0xFFFF_FFFF) as u32;
+    v.max(1)
+}
+
+/// Encodes one tile (`None` = empty) of a layer stored in `layer_format` into a wire packet.
+pub fn encode_tile_packet_for(
+    coord: TileCoord,
+    tile: Option<&TileData>,
+    layer_format: TileFormat,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<Vec<u8>, String> {
+    let fmt_code = format_code_of(layer_format);
+
+    let Some(tile) = tile else {
         let mut pkt = Vec::with_capacity(TILE_PACKET_HEADER_BYTES);
         pkt.extend_from_slice(&coord.tx.to_le_bytes());
         pkt.extend_from_slice(&coord.ty.to_le_bytes());
         pkt.push(fmt_code);
-        pkt.extend_from_slice(&0u32.to_le_bytes());
+        pkt.extend_from_slice(&next_wire_tile_version().to_le_bytes());
         pkt.push(TILE_CODEC_EMPTY);
         return Ok(pkt);
     };
 
-    let ver = (tile.version & 0xFFFF_FFFF) as u32;
+    let ver = next_wire_tile_version();
     let mut pkt = Vec::with_capacity(TILE_PACKET_HEADER_BYTES + 1024);
     pkt.extend_from_slice(&coord.tx.to_le_bytes());
     pkt.extend_from_slice(&coord.ty.to_le_bytes());
@@ -165,15 +192,19 @@ pub fn encode_tile_delta_packet(
             }
             Ok(pkt)
         }
-        TileStorage::CompressedLz4 { compressed, .. } if tile.format == layer.grid.format => {
+        TileStorage::CompressedLz4 { compressed, .. } if tile.format == layer_format => {
             pkt.push(TILE_CODEC_LZ4);
             pkt.extend_from_slice(compressed);
             Ok(pkt)
         }
         _ => {
-            let raw = match layer.grid.format {
+            let raw = match layer_format {
                 TileFormat::Monochrome1Bit | TileFormat::Grayscale8Bit => {
-                    tile.materialize_raw(scratch)?
+                    if tile.format == layer_format {
+                        tile.materialize_raw(scratch)?
+                    } else {
+                        tile.to_format_raw(layer_format, 128, false, scratch)?
+                    }
                 }
                 _ => tile.to_rgba8(scratch, false)?,
             };
@@ -221,6 +252,265 @@ pub fn encode_layer_tile_packets(
         .par_iter()
         .map(|&c| encode_tile_delta_packet(doc, layer_id, c, scratch))
         .collect()
+}
+
+// ============================================================================
+// Ordered CoW tile captures (encode exactly the state an operation produced)
+// ============================================================================
+//
+// Tile encoding for the wire runs asynchronously after a stroke commit or an undo. With
+// `stroke → Ctrl+Z → stroke` in quick succession the encoder could otherwise read the document
+// after the NEXT mutation and ship pixels that belong to a later operation (or tombstones that
+// belong to an earlier one). Instead, the operation itself captures the `Arc<TileData>` of every
+// tile it changed while it still holds the document write lock (O(touched tiles) pointer
+// clones), and the encoder later serializes exactly that capture.
+
+/// `Arc` snapshot of the tiles one operation changed on one layer (`None` = tile is empty).
+#[derive(Debug, Clone)]
+pub struct CollabTileCapture {
+    pub layer_id: LayerId,
+    pub format: TileFormat,
+    pub tiles: Vec<(TileCoord, Option<Arc<TileData>>)>,
+}
+
+struct CaptureStore {
+    next_id: u64,
+    entries: std::collections::VecDeque<(u64, Vec<CollabTileCapture>)>,
+}
+
+static CAPTURE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CAPTURES: std::sync::Mutex<CaptureStore> = std::sync::Mutex::new(CaptureStore {
+    next_id: 1,
+    entries: std::collections::VecDeque::new(),
+});
+/// Captures not consumed by an encode are dropped oldest-first beyond this bound.
+const MAX_PENDING_CAPTURES: usize = 256;
+
+/// Turned on while a collaboration session is connected (no captures are kept otherwise).
+pub fn set_tile_capture_enabled(enabled: bool) {
+    CAPTURE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+    if !enabled {
+        if let Ok(mut store) = CAPTURES.lock() {
+            store.entries.clear();
+        }
+    }
+}
+
+pub fn tile_capture_enabled() -> bool {
+    CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Captures the current tiles of `coords` on `layer_id` (call while holding the doc lock).
+pub fn capture_layer_tiles(
+    doc: &Document,
+    layer_id: &str,
+    coords: &[TileCoord],
+) -> Option<CollabTileCapture> {
+    let layer = doc.layer(layer_id)?;
+    Some(CollabTileCapture {
+        layer_id: layer_id.to_string(),
+        format: layer.grid.format,
+        tiles: coords
+            .iter()
+            .map(|&c| (c, layer.grid.tiles.get(&c).cloned()))
+            .collect(),
+    })
+}
+
+/// Stores captures and returns their id (`None` when capturing is off or nothing was captured).
+pub fn store_tile_captures(captures: Vec<CollabTileCapture>) -> Option<u64> {
+    if !tile_capture_enabled() || captures.iter().all(|c| c.tiles.is_empty()) {
+        return None;
+    }
+    let mut store = CAPTURES.lock().ok()?;
+    let id = store.next_id;
+    store.next_id = store.next_id.wrapping_add(1).max(1);
+    store.entries.push_back((id, captures));
+    while store.entries.len() > MAX_PENDING_CAPTURES {
+        store.entries.pop_front();
+    }
+    Some(id)
+}
+
+/// Captures every raster tile listed in `changed_tiles` (history undo/redo/jump results).
+pub fn capture_changed_tiles(
+    doc: &Document,
+    changed_tiles: &HashMap<LayerId, Vec<TileCoord>>,
+) -> Option<u64> {
+    if !tile_capture_enabled() || changed_tiles.is_empty() {
+        return None;
+    }
+    let captures = changed_tiles
+        .iter()
+        .filter_map(|(lid, coords)| capture_layer_tiles(doc, lid, coords))
+        .collect();
+    store_tile_captures(captures)
+}
+
+/// Removes and returns the capture of `layer_id` from capture `capture_id`.
+pub fn take_captured_layer(capture_id: u64, layer_id: &str) -> Option<CollabTileCapture> {
+    let mut store = CAPTURES.lock().ok()?;
+    let pos = store.entries.iter().position(|(id, _)| *id == capture_id)?;
+    let layers = &mut store.entries[pos].1;
+    let li = layers.iter().position(|c| c.layer_id == layer_id)?;
+    let cap = layers.swap_remove(li);
+    if layers.is_empty() {
+        store.entries.remove(pos);
+    }
+    Some(cap)
+}
+
+/// Encodes a capture (optionally only `coords` of it) into wire tile packets.
+pub fn encode_captured_tile_packets(
+    capture: &CollabTileCapture,
+    coords: Option<&[TileCoord]>,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let wanted: Option<std::collections::HashSet<TileCoord>> =
+        coords.map(|c| c.iter().copied().collect());
+    capture
+        .tiles
+        .par_iter()
+        .filter(|(c, _)| wanted.as_ref().is_none_or(|w| w.contains(c)))
+        .map(|(c, t)| encode_tile_packet_for(*c, t.as_deref(), capture.format, scratch))
+        .collect()
+}
+
+// ============================================================================
+// Exact per-layer / per-tile state checksum (STATE_CHECKSUM_AUDIT)
+// ============================================================================
+
+/// Layers with more populated tiles than this send no per-tile digests (message size bound;
+/// mirrors the receiver-side limit in `multiplayerService.ts`).
+pub const MAX_CHECKSUM_TILE_DIGESTS: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerStateChecksum {
+    pub layer_id: LayerId,
+    pub hash: u32,
+    pub tile_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tile_digests: Option<std::collections::BTreeMap<String, u32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentStateChecksum {
+    pub doc_hash: u32,
+    pub layers: Vec<LayerStateChecksum>,
+}
+
+const FNV32_OFFSET: u32 = 0x811c_9dc5;
+const FNV32_PRIME: u32 = 0x0100_0193;
+
+#[inline]
+fn fnv32(mut h: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(FNV32_PRIME);
+    }
+    h
+}
+
+/// Digest cache keyed by `(Arc pointer, tile version)`: tiles are immutable once shared, so a
+/// tile is hashed once, not on every audit.
+static DIGEST_CACHE: std::sync::Mutex<Option<HashMap<(usize, u64), Option<u32>>>> =
+    std::sync::Mutex::new(None);
+const MAX_DIGEST_CACHE_ENTRIES: usize = 65_536;
+
+/// Full-content FNV-1a digest of a tile in the layer's wire format (`None` = visually empty).
+fn tile_digest(
+    tile: &Arc<TileData>,
+    layer_format: TileFormat,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Option<u32> {
+    let key = (Arc::as_ptr(tile) as usize, tile.version);
+    if let Ok(guard) = DIGEST_CACHE.lock() {
+        if let Some(hit) = guard.as_ref().and_then(|m| m.get(&key)) {
+            return *hit;
+        }
+    }
+    let wire_format = match layer_format {
+        TileFormat::Monochrome1Bit | TileFormat::Grayscale8Bit => layer_format,
+        _ => TileFormat::Color32Bit,
+    };
+    let raw = if wire_format == TileFormat::Color32Bit {
+        tile.to_rgba8(scratch, false)
+    } else {
+        tile.to_format_raw(wire_format, 128, false, scratch)
+    };
+    let digest = match raw {
+        Ok(raw) if !crate::tiles::is_raw_empty(wire_format, &raw) => {
+            Some(fnv32(fnv32(FNV32_OFFSET, &[format_code_of(wire_format)]), &raw))
+        }
+        Ok(_) => None,
+        // Unreadable tile: give it a digest that never matches so the audit resyncs it.
+        Err(_) => Some(0),
+    };
+    if let Ok(mut guard) = DIGEST_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= MAX_DIGEST_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, digest);
+    }
+    digest
+}
+
+/// Exact per-layer checksum of every effectively visible layer: layer hash over metadata and
+/// the sorted full-content digests of its non-empty tiles, plus `"tx:ty" -> digest` maps for
+/// targeted tile-level self-healing (both host and guest compute this, so equal pixels always
+/// give equal digests regardless of tile storage).
+pub fn compute_document_state_checksum(
+    doc: &Document,
+    scratch: Option<&dyn ScratchBackend>,
+) -> DocumentStateChecksum {
+    let mut doc_hash = fnv32(FNV32_OFFSET, &doc.dimensions.width.to_le_bytes());
+    doc_hash = fnv32(doc_hash, &doc.dimensions.height.to_le_bytes());
+    let mut layers = Vec::new();
+    for layer in &doc.layers {
+        if !doc.is_layer_effectively_visible(&layer.meta.id) {
+            continue;
+        }
+        let mut coords: Vec<(TileCoord, Arc<TileData>)> = layer
+            .grid
+            .tiles
+            .iter()
+            .map(|(c, t)| (*c, Arc::clone(t)))
+            .collect();
+        coords.sort_by_key(|(c, _)| (c.ty, c.tx));
+        let digests: Vec<(TileCoord, u32)> = coords
+            .par_iter()
+            .filter_map(|(c, t)| tile_digest(t, layer.grid.format, scratch).map(|d| (*c, d)))
+            .collect();
+
+        let mut h = fnv32(FNV32_OFFSET, layer.meta.id.as_bytes());
+        let opacity_milli = (layer.meta.opacity.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        h = fnv32(h, &opacity_milli.to_le_bytes());
+        for (c, d) in &digests {
+            h = fnv32(h, &c.tx.to_le_bytes());
+            h = fnv32(h, &c.ty.to_le_bytes());
+            h = fnv32(h, &d.to_le_bytes());
+        }
+        let tile_digests = (digests.len() <= MAX_CHECKSUM_TILE_DIGESTS && !digests.is_empty())
+            .then(|| {
+                digests
+                    .iter()
+                    .filter(|(c, _)| c.tx >= 0 && c.ty >= 0)
+                    .map(|(c, d)| (format!("{}:{}", c.tx, c.ty), *d))
+                    .collect()
+            });
+        doc_hash = fnv32(doc_hash, layer.meta.id.as_bytes());
+        doc_hash = fnv32(doc_hash, &h.to_le_bytes());
+        layers.push(LayerStateChecksum {
+            layer_id: layer.meta.id.clone(),
+            hash: h,
+            tile_count: digests.len() as u32,
+            tile_digests,
+        });
+    }
+    DocumentStateChecksum { doc_hash, layers }
 }
 
 /// Decodes a wire-format `tilePacket` (`14-byte header + body`: `EMPTY` / `RAW` / `LZ4` / `SOLID` /
@@ -462,40 +752,19 @@ pub fn apply_layer_mask_packet(
     Ok(())
 }
 
-/// Deterministic FNV-1a 64-bit state checksum across layer metadata + sparse tile pixels
-/// for instant multiplayer drift detection (zero canvas readbacks!).
+/// Deterministic document checksum for drift detection: hex of the exact full-content
+/// [`compute_document_state_checksum`] (effectively visible layers only, every tile byte hashed).
 pub fn compute_document_checksum(doc: &Document, scratch: Option<&dyn ScratchBackend>) -> String {
+    let state = compute_document_state_checksum(doc, scratch);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |acc: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *acc ^= b as u64;
-            *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(&mut h, &doc.dimensions.width.to_le_bytes());
-    mix(&mut h, &doc.dimensions.height.to_le_bytes());
-    for layer in &doc.layers {
-        mix(&mut h, layer.meta.id.as_bytes());
-        mix(&mut h, &[u8::from(layer.meta.visible)]);
-        mix(&mut h, &layer.meta.opacity.to_bits().to_le_bytes());
-        let mut coords: Vec<TileCoord> = layer.grid.tiles.keys().copied().collect();
-        coords.sort_by_key(|c| (c.ty, c.tx));
-        for c in coords {
-            mix(&mut h, &c.tx.to_le_bytes());
-            mix(&mut h, &c.ty.to_le_bytes());
-            if let Some(t) = layer.grid.tiles.get(&c) {
-                match &t.storage {
-                    TileStorage::SolidColor { rgba8, .. } => mix(&mut h, rgba8),
-                    _ => {
-                        if let Ok(rgba) = t.to_rgba8(scratch, false) {
-                            // Sample deterministic stride for O(1) sub-ms hashing of 4K/8K docs
-                            for chunk in rgba.chunks(64) {
-                                mix(&mut h, &chunk[..chunk.len().min(4)]);
-                            }
-                        }
-                    }
-                }
-            }
+    for b in state.doc_hash.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for l in &state.layers {
+        for b in l.hash.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
     format!("{h:016x}")

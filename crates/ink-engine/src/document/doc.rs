@@ -1976,74 +1976,76 @@ impl Document {
 
     /// Performs linear Undo by 1 step.
     pub fn undo(&mut self) -> AppliedHistoryChange {
+        self.undo_with_scratch(None)
+    }
+
+    /// Linear Undo by 1 step; `scratch` lets contested tiles that are paged to disk be merged.
+    pub fn undo_with_scratch(&mut self, scratch: Option<&dyn ScratchBackend>) -> AppliedHistoryChange {
         let cur = self.history.index();
         if cur <= 0 {
-            return AppliedHistoryChange {
-                changed_layer_ids: HashSet::new(),
-                dimensions_changed: false,
-                layers_changed: false,
-                document_state_delta: None,
-            };
+            return AppliedHistoryChange::default();
         }
-        self.jump_to_history((cur - 1) as usize)
+        self.jump_to_history_with_scratch((cur - 1) as usize, scratch)
     }
 
     /// Performs linear Redo by 1 step.
     pub fn redo(&mut self) -> AppliedHistoryChange {
+        self.redo_with_scratch(None)
+    }
+
+    /// Linear Redo by 1 step (see [`Self::undo_with_scratch`]).
+    pub fn redo_with_scratch(&mut self, scratch: Option<&dyn ScratchBackend>) -> AppliedHistoryChange {
         let cur = self.history.index();
         if cur < 0 || ((cur + 1) as usize) >= self.history.len() {
-            return AppliedHistoryChange {
-                changed_layer_ids: HashSet::new(),
-                dimensions_changed: false,
-                layers_changed: false,
-                document_state_delta: None,
-            };
+            return AppliedHistoryChange::default();
         }
-        self.jump_to_history((cur + 1) as usize)
+        self.jump_to_history_with_scratch((cur + 1) as usize, scratch)
     }
 
     /// Jumps to an arbitrary history index applying CoW tile & layer tree deltas in O(touched tiles).
     pub fn jump_to_history(&mut self, target_index: usize) -> AppliedHistoryChange {
+        self.jump_to_history_with_scratch(target_index, None)
+    }
+
+    /// History jump that stays conflict-aware: a tile a collaborator changed after an entry was
+    /// recorded is merged per pixel instead of being swapped back wholesale. Without peers no
+    /// tile ever has a `remote_epoch`, so this is exactly the plain O(1) pointer swap.
+    pub fn jump_to_history_with_scratch(
+        &mut self,
+        target_index: usize,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> AppliedHistoryChange {
         let steps = self.history.plan_jump(target_index);
-        let mut changed_layers = HashSet::new();
-        let mut dimensions_changed = false;
-        let mut layers_changed = false;
-        let mut last_doc_delta = None;
+        let mut change = AppliedHistoryChange::default();
 
         for (entry_idx, is_undo) in steps {
             let entry = self.history.entries()[entry_idx].clone();
-            let sub = self.apply_history_entry(&entry, is_undo, false);
-            changed_layers.extend(sub.0.changed_layer_ids);
-            dimensions_changed |= sub.0.dimensions_changed;
-            layers_changed |= sub.0.layers_changed;
-            if sub.0.document_state_delta.is_some() {
-                last_doc_delta = sub.0.document_state_delta;
-            }
+            let sub = self.apply_history_entry(&entry, is_undo, true, scratch);
+            change.merge(sub);
         }
 
-        if !changed_layers.is_empty()
-            || dimensions_changed
-            || layers_changed
-            || last_doc_delta.is_some()
-        {
+        if !change.is_empty() {
             self.dirty_for_render = true;
         }
-
-        AppliedHistoryChange {
-            changed_layer_ids: changed_layers,
-            dimensions_changed,
-            layers_changed,
-            document_state_delta: last_doc_delta,
-        }
+        change.finalize()
     }
 
     /// Collaborative selective undo: marks matching peer/stroke entry as an `undone` tombstone
-    /// without splicing out other peers' strokes, skipping contested tiles whose `remote_epoch`
-    /// advanced after the stroke was recorded.
+    /// without splicing out other peers' strokes. Tiles whose `remote_epoch` advanced after the
+    /// stroke was recorded are merged per pixel so the peers' pixels survive.
     pub fn selective_undo(
         &mut self,
         peer_id: Option<&str>,
         stroke_id: Option<&str>,
+    ) -> SelectiveUndoOutcome {
+        self.selective_undo_with_scratch(peer_id, stroke_id, None)
+    }
+
+    pub fn selective_undo_with_scratch(
+        &mut self,
+        peer_id: Option<&str>,
+        stroke_id: Option<&str>,
+        scratch: Option<&dyn ScratchBackend>,
     ) -> SelectiveUndoOutcome {
         let Some(idx) = self.history.find_and_mark_selective_undo(peer_id, stroke_id) else {
             return SelectiveUndoOutcome {
@@ -2053,12 +2055,14 @@ impl Document {
                 contested_tile_count: 0,
                 preserved_peer_edits: false,
                 history: self.history.snapshot(),
+                change: AppliedHistoryChange::default(),
             };
         };
 
         let entry = self.history.entries()[idx].clone();
-        let (_, contested) = self.apply_history_entry(&entry, true, true);
+        let change = self.apply_history_entry(&entry, true, true, scratch).finalize();
         self.dirty_for_render = true;
+        let contested = change.contested_tile_count;
 
         SelectiveUndoOutcome {
             applied: true,
@@ -2067,12 +2071,21 @@ impl Document {
             contested_tile_count: contested,
             preserved_peer_edits: contested > 0,
             history: self.history.snapshot(),
+            change,
         }
     }
 
     /// Collaborative selective redo: unmarks the most recent undone tombstone for `peer_id`
-    /// and reapplies its uncontested tile deltas.
+    /// and reapplies it (contested tiles merged per pixel).
     pub fn selective_redo(&mut self, peer_id: Option<&str>) -> SelectiveUndoOutcome {
+        self.selective_redo_with_scratch(peer_id, None)
+    }
+
+    pub fn selective_redo_with_scratch(
+        &mut self,
+        peer_id: Option<&str>,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> SelectiveUndoOutcome {
         let Some(idx) = self.history.find_and_unmark_selective_redo(peer_id) else {
             return SelectiveUndoOutcome {
                 applied: false,
@@ -2081,12 +2094,14 @@ impl Document {
                 contested_tile_count: 0,
                 preserved_peer_edits: false,
                 history: self.history.snapshot(),
+                change: AppliedHistoryChange::default(),
             };
         };
 
         let entry = self.history.entries()[idx].clone();
-        let (_, contested) = self.apply_history_entry(&entry, false, true);
+        let change = self.apply_history_entry(&entry, false, true, scratch).finalize();
         self.dirty_for_render = true;
+        let contested = change.contested_tile_count;
 
         SelectiveUndoOutcome {
             applied: true,
@@ -2095,6 +2110,50 @@ impl Document {
             contested_tile_count: contested,
             preserved_peer_edits: contested > 0,
             history: self.history.snapshot(),
+            change,
+        }
+    }
+
+    /// Raster coords whose tile differs between two grids (pointer inequality or presence).
+    fn diff_raster_coords(a: &SparseLayerGrid, b: &SparseLayerGrid) -> Vec<TileCoord> {
+        let mut out = Vec::new();
+        for (c, ta) in &a.tiles {
+            match b.tiles.get(c) {
+                Some(tb) if Arc::ptr_eq(ta, tb) => {}
+                _ => out.push(*c),
+            }
+        }
+        for c in b.tiles.keys() {
+            if !a.tiles.contains_key(c) {
+                out.push(*c);
+            }
+        }
+        out
+    }
+
+    fn mask_differs(a: &SparseLayerGrid, b: &SparseLayerGrid) -> bool {
+        if a.has_mask != b.has_mask {
+            return true;
+        }
+        if !a.has_mask {
+            return false;
+        }
+        if a.mask_default_value != b.mask_default_value || a.mask_tiles.len() != b.mask_tiles.len() {
+            return true;
+        }
+        a.mask_tiles
+            .iter()
+            .any(|(c, ta)| b.mask_tiles.get(c).is_none_or(|tb| !Arc::ptr_eq(ta, tb)))
+    }
+
+    fn record_delta_change(change: &mut AppliedHistoryChange, delta: &CowTileDelta) {
+        change.changed_layer_ids.insert(delta.layer_id.clone());
+        match delta.kind {
+            TileKind::Raster => change.add_tile(&delta.layer_id, delta.coord),
+            TileKind::Mask => {
+                change.changed_mask_layer_ids.insert(delta.layer_id.clone());
+            }
+            TileKind::ImpastoHeight => {}
         }
     }
 
@@ -2103,11 +2162,12 @@ impl Document {
         entry: &HistoryEntry,
         is_undo: bool,
         conflict_aware: bool,
-    ) -> (AppliedHistoryChange, usize) {
-        let mut changed_layer_ids = HashSet::new();
-        let mut dimensions_changed = false;
-        let mut layers_changed = false;
-        let mut contested_tiles = 0usize;
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> AppliedHistoryChange {
+        let mut change = AppliedHistoryChange {
+            document_state_delta: entry.document_state_delta.clone(),
+            ..AppliedHistoryChange::default()
+        };
 
         // 1. Canvas resize / crop restoration
         if let Some(ref cr) = entry.canvas_resize_delta {
@@ -2123,12 +2183,19 @@ impl Document {
             };
             for (lid, grid_snap) in grids {
                 if let Some(node) = self.layer_mut(lid) {
-                    node.grid = grid_snap.clone_cow();
+                    let restored = grid_snap.clone_cow();
+                    let coords = Self::diff_raster_coords(&node.grid, &restored);
+                    let mask_changed = Self::mask_differs(&node.grid, &restored);
+                    node.grid = restored;
                     node.grid.mark_all_lods_dirty();
-                    changed_layer_ids.insert(lid.clone());
+                    change.changed_layer_ids.insert(lid.clone());
+                    change.add_tiles(lid, coords);
+                    if mask_changed {
+                        change.changed_mask_layer_ids.insert(lid.clone());
+                    }
                 }
             }
-            dimensions_changed = true;
+            change.dimensions_changed = true;
         }
 
         // 2. Layer tree mutation restoration (add, delete, reorder, properties, merge, masks)
@@ -2153,55 +2220,128 @@ impl Document {
                 .map(|l| (l.meta.id, l.grid))
                 .collect();
 
-            self.layers = target_metas
-                .iter()
-                .map(|meta| {
-                    let grid = if let Some(snap) = restored_grids_map.get(meta.id.as_str()) {
-                        let mut g = snap.clone_cow();
-                        g.mark_all_lods_dirty();
-                        g
-                    } else if let Some(existing) = existing_grids.remove(&meta.id) {
-                        existing
-                    } else {
-                        SparseLayerGrid::new(TileFormat::Color32Bit)
-                    };
-                    changed_layer_ids.insert(meta.id.clone());
-                    LayerNode {
-                        meta: meta.clone(),
-                        grid,
+            let mut restored_layers = Vec::with_capacity(target_metas.len());
+            for meta in target_metas {
+                let existing = existing_grids.remove(&meta.id);
+                let grid = if let Some(snap) = restored_grids_map.get(meta.id.as_str()) {
+                    let mut g = snap.clone_cow();
+                    g.mark_all_lods_dirty();
+                    let empty = SparseLayerGrid::new(g.format);
+                    let prev = existing.as_ref().unwrap_or(&empty);
+                    change.add_tiles(&meta.id, Self::diff_raster_coords(prev, &g));
+                    if Self::mask_differs(prev, &g) {
+                        change.changed_mask_layer_ids.insert(meta.id.clone());
                     }
-                })
-                .collect();
+                    g
+                } else if let Some(existing) = existing {
+                    existing
+                } else {
+                    SparseLayerGrid::new(TileFormat::Color32Bit)
+                };
+                change.changed_layer_ids.insert(meta.id.clone());
+                restored_layers.push(LayerNode {
+                    meta: meta.clone(),
+                    grid,
+                });
+            }
+            self.layers = restored_layers;
 
             self.active_layer_id = if is_undo {
                 lt.before_active_layer_id.clone()
             } else {
                 lt.after_active_layer_id.clone()
             };
-            layers_changed = true;
+            change.layers_changed = true;
         }
 
         // 3. CoW raster & mask tile deltas
+        let non_invertible = crate::history::merge::is_non_invertible_action(&entry.meta.action_type);
         for delta in &entry.tile_deltas {
-            if let Some(node) = self.layer_mut(&delta.layer_id) {
-                if conflict_aware {
-                    let live_epoch = node
-                        .grid
-                        .remote_epochs
-                        .get(&delta.coord)
-                        .copied()
-                        .unwrap_or(0);
-                    if live_epoch > delta.remote_epoch {
-                        contested_tiles += 1;
-                        continue;
-                    }
-                }
+            let Some(node) = self.layer_mut(&delta.layer_id) else {
+                continue;
+            };
+            let live_epoch = node
+                .grid
+                .remote_epochs
+                .get(&delta.coord)
+                .copied()
+                .unwrap_or(0);
+            let contested = conflict_aware && live_epoch > delta.remote_epoch;
+            let (source, target) = if is_undo {
+                (&delta.after, &delta.before)
+            } else {
+                (&delta.before, &delta.after)
+            };
+            let current = node.grid.tile_map(delta.kind).get(&delta.coord).cloned();
+            let untouched_since = match (&current, source) {
+                (Some(c), Some(s)) => Arc::ptr_eq(c, s),
+                (None, None) => true,
+                _ => false,
+            };
+
+            if !contested || untouched_since {
                 node.grid.apply_delta(delta, is_undo);
                 if delta.kind == TileKind::Mask {
                     node.meta.mask_version = Some(node.grid.mask_version);
                 }
-                changed_layer_ids.insert(delta.layer_id.clone());
+                Self::record_delta_change(&mut change, delta);
+                continue;
             }
+
+            // A peer edited this tile after the entry was recorded: merge per pixel.
+            let (format, empty_value) = match delta.kind {
+                TileKind::Raster => (node.grid.format, 0u8),
+                TileKind::Mask => (TileFormat::Grayscale8Bit, node.grid.mask_default_value),
+                TileKind::ImpastoHeight => (TileFormat::Height16Float, 0u8),
+            };
+            let merged = crate::history::merge::merge_contested_tile(
+                format,
+                delta.kind,
+                empty_value,
+                source.as_ref(),
+                target.as_ref(),
+                current.as_ref(),
+                non_invertible,
+                scratch,
+            );
+            let result = match merged {
+                Ok(r) => r,
+                Err(err) => {
+                    // Pixels unreadable (e.g. paged out with no scratch backend): fall back
+                    // to the plain tile swap rather than silently ignoring the undo.
+                    eprintln!("[history] contested tile merge failed, swapping tile: {err}");
+                    node.grid.apply_delta(delta, is_undo);
+                    if delta.kind == TileKind::Mask {
+                        node.meta.mask_version = Some(node.grid.mask_version);
+                    }
+                    Self::record_delta_change(&mut change, delta);
+                    continue;
+                }
+            };
+            if result.peer_pixels > 0 {
+                change.contested_tile_count += 1;
+            }
+            let crate::history::merge::MergeOutcome::Replace(new_tile) = result.outcome else {
+                continue;
+            };
+            match (delta.kind, new_tile) {
+                (TileKind::Raster, Some(t)) => node.grid.set_tile(delta.coord, t),
+                (TileKind::Raster, None) => {
+                    node.grid.remove_tile(delta.coord);
+                }
+                (TileKind::Mask, Some(t)) => node.grid.set_mask_tile(delta.coord, t),
+                (TileKind::Mask, None) => {
+                    node.grid.remove_mask_tile(delta.coord);
+                }
+                (TileKind::ImpastoHeight, Some(t)) => node.grid.set_impasto_tile(delta.coord, t),
+                (TileKind::ImpastoHeight, None) => {
+                    node.grid.remove_impasto_tile(delta.coord);
+                }
+            }
+            if delta.kind == TileKind::Mask {
+                node.meta.mask_version = Some(node.grid.mask_version);
+            }
+            Self::record_delta_change(&mut change, delta);
         }
 
         // 4. Document-level canvas texture overlay restoration
@@ -2225,15 +2365,7 @@ impl Document {
             }
         }
 
-        (
-            AppliedHistoryChange {
-                changed_layer_ids,
-                dimensions_changed,
-                layers_changed,
-                document_state_delta: entry.document_state_delta.clone(),
-            },
-            contested_tiles,
-        )
+        change
     }
 
     fn collect_subtree_ids(&self, root_id: &str) -> Vec<LayerId> {

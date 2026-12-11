@@ -692,6 +692,7 @@ export const JA_WORKSPACE: TranslationDictionary = {
 
   // Document Lifecycle Manager toasts, progress & dialogs
   'layer': 'レイヤー',
+  'Kept collaborators\' changes on {count} overlapping tile(s)': '重なった {count} 個のタイルで他の参加者の変更を保持しました',
   'Viewers have read-only access': '閲覧者は読み取り専用です',
   'Cannot delete the only raster layer': '最後のラスターレイヤーは削除できません',
   'Deleted layer "{name}"': 'レイヤー「{name}」を削除しました',

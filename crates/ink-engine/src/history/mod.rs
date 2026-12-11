@@ -4,10 +4,12 @@
 //! untouched tiles cost O(1) memory and undo/redo swaps pointers instantaneously.
 //! Only compact [`HistoryItemMeta`] structs are ever serialized to React.
 
+pub mod merge;
+
 use crate::document::types::{CanvasDimensions, LayerId, LayerNodeMeta};
-use crate::tiles::{CowTileDelta, SparseLayerGrid, TileKind};
+use crate::tiles::{CowTileDelta, SparseLayerGrid, TileCoord, TileKind};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_HISTORY_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -110,15 +112,75 @@ pub struct SelectiveUndoOutcome {
     pub contested_tile_count: usize,
     pub preserved_peer_edits: bool,
     pub history: HistoryStateSnapshot,
+    /// Everything the step changed on the document (layers, exact raster tiles, masks,
+    /// dimensions, document-state delta), so the host can mirror it to peers precisely.
+    #[serde(skip)]
+    pub change: AppliedHistoryChange,
 }
 
 /// Result of applying an undo/redo/jump step on a document.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AppliedHistoryChange {
     pub changed_layer_ids: HashSet<LayerId>,
     pub dimensions_changed: bool,
     pub layers_changed: bool,
     pub document_state_delta: Option<serde_json::Value>,
+    /// Exact raster tile coords per layer that changed OR became empty (removed from the sparse
+    /// grid). Sorted and deduplicated by [`Self::finalize`]. Empty tiles must still be sent to
+    /// peers as `TILE_CODEC_EMPTY` tombstones, which is why they are listed here.
+    pub changed_tiles: HashMap<LayerId, Vec<TileCoord>>,
+    /// Layers whose non-destructive mask changed (mask tiles, `has_mask` or default value).
+    pub changed_mask_layer_ids: HashSet<LayerId>,
+    /// Tiles where a peer's edits were kept (pixel-level 3-way merge or non-invertible skip).
+    pub contested_tile_count: usize,
+}
+
+impl AppliedHistoryChange {
+    pub fn add_tile(&mut self, layer_id: &str, coord: TileCoord) {
+        self.changed_tiles
+            .entry(layer_id.to_string())
+            .or_default()
+            .push(coord);
+    }
+
+    pub fn add_tiles(&mut self, layer_id: &str, coords: impl IntoIterator<Item = TileCoord>) {
+        let list = self.changed_tiles.entry(layer_id.to_string()).or_default();
+        list.extend(coords);
+    }
+
+    /// Folds a later step into this one (history jumps apply several entries in a row).
+    pub fn merge(&mut self, other: AppliedHistoryChange) {
+        self.changed_layer_ids.extend(other.changed_layer_ids);
+        self.dimensions_changed |= other.dimensions_changed;
+        self.layers_changed |= other.layers_changed;
+        if other.document_state_delta.is_some() {
+            self.document_state_delta = other.document_state_delta;
+        }
+        for (lid, coords) in other.changed_tiles {
+            self.changed_tiles.entry(lid).or_default().extend(coords);
+        }
+        self.changed_mask_layer_ids.extend(other.changed_mask_layer_ids);
+        self.contested_tile_count += other.contested_tile_count;
+    }
+
+    /// Sorts + deduplicates tile lists and drops empty ones.
+    pub fn finalize(mut self) -> Self {
+        self.changed_tiles.retain(|_, coords| {
+            coords.sort_unstable_by_key(|c| (c.ty, c.tx));
+            coords.dedup();
+            !coords.is_empty()
+        });
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.changed_layer_ids.is_empty()
+            && !self.dimensions_changed
+            && !self.layers_changed
+            && self.document_state_delta.is_none()
+            && self.changed_tiles.is_empty()
+            && self.changed_mask_layer_ids.is_empty()
+    }
 }
 
 /// Per-document Copy-on-Write Undo/Redo stack supporting linear history, slider coalescing,

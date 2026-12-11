@@ -22,9 +22,59 @@ import {
   resolveEffectiveBrushPressureCurve,
 } from '../../utils/pressureCurve';
 import { enforceColorMode } from '../../utils/colorUtils';
-import { subscribeNativeStrokeCommitted } from '../../utils/nativeEngineBridge';
+import {
+  NativeStrokeCommittedEvent,
+  subscribeNativeStrokeCommitted,
+} from '../../utils/nativeEngineBridge';
 import { commitVectorStrokeOrErase } from './useVectorDrawing';
 import { LastStrokeEndState, PushHistoryStepFn } from './types';
+
+/**
+ * Mirrors one committed native stroke to peers.
+ * - Mask strokes send the layer mask (raster tiles never carry mask pixels).
+ * - Raster strokes send EXACTLY the tiles the stroke changed (`touchedCoords`, including tiles it
+ *   cleared, which go out as `TILE_CODEC_EMPTY`). The dirty-rect AABB is only a fallback for an
+ *   older engine: for diagonal or symmetric strokes it would also ship untouched tiles, and its
+ *   empty ones as tombstones that erase other peers' pixels.
+ * - `collabCaptureId` makes Rust encode the tiles exactly as this commit left them.
+ */
+export function syncCommittedNativeStroke(
+  ev: Pick<
+    NativeStrokeCommittedEvent,
+    'layerId' | 'dirtyRect' | 'isMask' | 'touchedCoords' | 'collabCaptureId'
+  >,
+  strokeId: string,
+  docId: string | null,
+  onQueued?: () => void
+): void {
+  const layerId = ev.layerId;
+  if (ev.isMask === true) {
+    multiplayerService.markStrokeTileCommit(strokeId, 0, layerId);
+    multiplayerService.sendNativeLayerMask(layerId, undefined, undefined, docId);
+    onQueued?.();
+    return;
+  }
+  if (Array.isArray(ev.touchedCoords)) {
+    if (ev.touchedCoords.length === 0) {
+      multiplayerService.markStrokeTileCommit(strokeId, 0, layerId);
+      onQueued?.();
+      return;
+    }
+    multiplayerService.streamNativeLayerTiles(layerId, {
+      coords: ev.touchedCoords,
+      strokeId,
+      docId,
+      ...(typeof ev.collabCaptureId === 'number' ? { captureId: ev.collabCaptureId } : {}),
+      onQueued,
+    });
+    return;
+  }
+  multiplayerService.streamNativeDirtyRectTiles(layerId, ev.dirtyRect, {
+    strokeId,
+    docId,
+    onQueued,
+  });
+}
 
 export interface UseBrushStrokeSessionParams {
   disabled: boolean;
@@ -340,11 +390,20 @@ export function useBrushStrokeSession(
       }
       // Avoid allocating/mapping point arrays when not in a multiplayer session
       if (!multiplayerService.isConnected()) return;
-      if (!rawPts || rawPts.length === 0) return;
 
+      // Real history stroke id (`stroke-<seed>`), so a peer's selective undo can address it.
+      const strokeId = ev.strokeId || ev.entryId || `native-${Date.now()}`;
+      const layerId = ev.layerId;
+      const dirtyRect = ev.dirtyRect;
+      const docId = ev.docId ?? null;
       const onStart = paramsRef.current.onCollabStrokeStartRef.current;
       const onFinish = paramsRef.current.onCollabStrokeFinishRef.current;
-      if (!onStart || !onFinish) return;
+
+      if (!rawPts || rawPts.length === 0 || !onStart || !onFinish) {
+        // No stroke endpoints to announce: the pixels must still reach peers.
+        syncCommittedNativeStroke(ev, strokeId, docId);
+        return;
+      }
 
       const toPoint = (p: (typeof rawPts)[number]): Point => ({
         x: p.x,
@@ -359,9 +418,6 @@ export function useBrushStrokeSession(
       });
       const first = toPoint(rawPts[0]);
       const last = toPoint(rawPts[rawPts.length - 1]);
-      const strokeId = ev.entryId || `native-${Date.now()}`;
-      const layerId = ev.layerId;
-      const dirtyRect = ev.dirtyRect;
       const bs = getBrushSettings();
       const tool = getTool();
       // Native raster strokes sync authoritatively as pixel tiles. The intermediate points are NOT
@@ -370,12 +426,8 @@ export function useBrushStrokeSession(
       onStart(strokeId, layerId, bs, tool, first);
       // STROKE_FINISH is emitted only once the stroke's tiles are queued, so it is ordered after
       // them on the wire and carries the exact expected tile count.
-      multiplayerService.streamNativeDirtyRectTiles(layerId, dirtyRect, {
-        strokeId,
-        docId: ev.docId ?? null,
-        onQueued: () => {
-          paramsRef.current.onCollabStrokeFinishRef.current?.(strokeId, layerId, last, dirtyRect);
-        },
+      syncCommittedNativeStroke(ev, strokeId, docId, () => {
+        paramsRef.current.onCollabStrokeFinishRef.current?.(strokeId, layerId, last, dirtyRect);
       });
     });
     return () => {

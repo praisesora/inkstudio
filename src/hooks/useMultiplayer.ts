@@ -73,18 +73,24 @@ import { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import { ResizeCanvasOptions } from '../types/settings';
 import { parseTileKey } from '../utils/tauriEnv';
 import {
+  TILE_CODEC_EMPTY,
+  TILE_CODEC_SUBRECT_LZ4,
   applyTileSubRectPatch,
   serializeWireTilePacket,
 } from '../utils/collabTileCodec';
 import {
   nativeCollabApplyTileDeltas,
   nativeCollabChecksum,
+  nativeCollabStateChecksum,
+  runSerializedNativeCollabOp,
   subscribeNativePointerStat,
 } from '../utils/nativeEngineBridge';
 import {
   DEFAULT_STATE_AUDIT_IDLE_MS,
   DEFAULT_STATE_AUDIT_INTERVAL_MS,
   TileContentHashCacheEntry,
+  DocumentStateChecksum,
+  buildDocumentStateChecksumFromNative,
   buildNativeDocumentStateChecksum,
   diffStateChecksums,
 } from '../utils/collabDiagnostics';
@@ -219,7 +225,7 @@ export interface RemoteTileBatchInfo {
 export function evaluateIncomingTileOrder(
   tMsg: Pick<
     TileStreamMessage,
-    'layerId' | 'tileX' | 'tileY' | 'version' | 'data' | 'subRect' | 'seq' | 'senderId'
+    'layerId' | 'tileX' | 'tileY' | 'version' | 'data' | 'subRect' | 'seq' | 'senderId' | 'codec'
   >,
   authMap: Map<string, AuthoritativeTileCursor>,
   unsequencedSenderVersions: Map<string, number>
@@ -245,7 +251,12 @@ export function evaluateIncomingTileOrder(
   if (senderKey.length > 0) {
     const senderTileKey = `${tileKey}\0${senderKey}`;
     const prevVer = unsequencedSenderVersions.get(senderTileKey);
-    const isEmptyTombstone = tMsg.data === null && !tMsg.subRect;
+    // Native mode never decodes tile bodies in JS (`data` is always null there), so the wire
+    // codec byte is the only reliable way to tell a real EMPTY tombstone from a pixel tile.
+    const isEmptyTombstone =
+      tMsg.codec !== undefined
+        ? tMsg.codec === TILE_CODEC_EMPTY
+        : tMsg.data === null && !tMsg.subRect;
     if (
       !isEmptyTombstone &&
       prevVer !== undefined &&
@@ -263,9 +274,113 @@ export function evaluateIncomingTileOrder(
   return true;
 }
 
-type PendingTileBatchEntry =
+/** Upper bound of tile coords one whole-layer resync may encode (8K × 8K = 1024 tiles). */
+const MAX_RESYNC_GRID_TILES = 4096;
+
+/**
+ * Every `(tx, ty)` of the document's 256-px tile grid, or `null` when the document is too large
+ * (callers then fall back to encoding only the populated tiles).
+ */
+export function buildDocumentTileGridCoords(
+  dims: { width: number; height: number } | null | undefined
+): { tx: number; ty: number }[] | null {
+  if (!dims || !(dims.width > 0) || !(dims.height > 0)) return null;
+  const cols = Math.ceil(dims.width / 256);
+  const rows = Math.ceil(dims.height / 256);
+  if (cols * rows > MAX_RESYNC_GRID_TILES) return null;
+  const out: { tx: number; ty: number }[] = [];
+  for (let ty = 0; ty < rows; ty++) {
+    for (let tx = 0; tx < cols; tx++) {
+      out.push({ tx, ty });
+    }
+  }
+  return out;
+}
+
+/**
+ * Local document checksum for `STATE_CHECKSUM_AUDIT`: the exact Rust per-tile checksum when the
+ * native engine provides it (diverged tiles are pinpointed by `tileDigests`), else the legacy
+ * whole-document hash. Host and guests run the same build, so both sides pick the same method.
+ */
+async function computeLocalStateChecksum(
+  layers: ReadonlyArray<LayerItem>
+): Promise<DocumentStateChecksum> {
+  try {
+    const exact = await nativeCollabStateChecksum();
+    if (exact) return buildDocumentStateChecksumFromNative(layers, exact);
+  } catch {
+    // Older engine without the command: fall through to the legacy checksum.
+  }
+  const hashHex = await nativeCollabChecksum();
+  return buildNativeDocumentStateChecksum(layers, hashHex);
+}
+
+export type PendingTileBatchEntry =
   | { kind: 'full'; msg: TileStreamMessage }
   | { kind: 'subrects'; patches: TileStreamMessage[] };
+
+/**
+ * Coalesces one incoming `BINARY_TILE` into the per-frame pending batch without letting a full
+ * tile and a SUBRECT patch for the same tile clobber each other.
+ *
+ * - A full tile (or EMPTY tombstone) fully determines the tile, so it replaces whatever is
+ *   pending for that key.
+ * - A patch stacks after the pending full tile: merged in JS when its pixels are decoded (web
+ *   mode), otherwise the full tile is handed to `enqueueFull` FIRST and the patch starts the
+ *   pending patch list, so the patch always lands on top of its base, never under it.
+ *
+ * Native mode leaves `subRect` undecoded, so the codec byte decides whether this is a patch.
+ */
+export function coalesceIncomingTile(
+  pending: Map<string, PendingTileBatchEntry>,
+  tMsg: TileStreamMessage,
+  enqueueFull: (layerId: string, packet: Uint8Array) => void
+): void {
+  const tileKey = `${tMsg.layerId}:${tMsg.tileX}:${tMsg.tileY}`;
+  const isSubRect = Boolean(tMsg.subRect) || tMsg.codec === TILE_CODEC_SUBRECT_LZ4;
+  if (!isSubRect) {
+    pending.set(tileKey, { kind: 'full', msg: tMsg });
+    return;
+  }
+  const existing = pending.get(tileKey);
+  if (existing?.kind === 'full') {
+    if (
+      tMsg.subRect &&
+      existing.msg.data !== null &&
+      existing.msg.format === tMsg.format &&
+      applyTileSubRectPatch(existing.msg.data, tMsg.format, tMsg.subRect)
+    ) {
+      existing.msg = {
+        ...existing.msg,
+        rawPacket: undefined,
+        version: tMsg.version,
+        seq: tMsg.seq,
+        senderId: tMsg.senderId,
+      };
+      return;
+    }
+    // Flush the pending full tile first so a patch that can't merge in place never drops it.
+    pending.delete(tileKey);
+    const fullWire =
+      existing.msg.rawPacket ??
+      serializeWireTilePacket({
+        layerId: existing.msg.layerId,
+        tileX: existing.msg.tileX,
+        tileY: existing.msg.tileY,
+        format: existing.msg.format,
+        version: existing.msg.version,
+        data: existing.msg.data,
+      });
+    // Queued (not applied concurrently) so the patches that follow in the same frame are
+    // guaranteed to land on top of this full tile.
+    enqueueFull(existing.msg.layerId, fullWire);
+    pending.set(tileKey, { kind: 'subrects', patches: [tMsg] });
+  } else if (existing?.kind === 'subrects') {
+    existing.patches.push(tMsg);
+  } else {
+    pending.set(tileKey, { kind: 'subrects', patches: [tMsg] });
+  }
+}
 
 const DIAGNOSTICS_POLL_INTERVAL_MS = 1500;
 const AUDIT_RESYNC_COOLDOWN_MS = 15_000;
@@ -520,7 +635,10 @@ export function useMultiplayer({
     if (queue.length === 0) return;
     const batch = queue.splice(0, queue.length);
     nativeTileApplyInFlightRef.current = true;
-    void nativeCollabApplyTileDeltas(batch, true)
+    // Through the shared native-collab FIFO: tiles that land right behind DOC_SYNC_RESPONSE /
+    // LAYER_ADD / LAYER_CLEAR wait for those native ops instead of racing them (a tile applied
+    // before its document or layer exists was silently dropped).
+    void runSerializedNativeCollabOp(() => nativeCollabApplyTileDeltas(batch, true))
       .catch((err) => {
         console.error('[Multiplayer] Failed to apply remote tile batch:', err);
       })
@@ -1035,9 +1153,8 @@ export function useMultiplayer({
   // Manual or periodic Host-driven consistency checksum audit (computed in Rust ink-engine)
   const runConsistencyAuditNow = useCallback((): boolean => {
     if (!isHostRef.current || !multiplayerService.isConnected()) return false;
-    void nativeCollabChecksum().then((hashHex) => {
+    void computeLocalStateChecksum(layersRef.current).then((checksum) => {
       if (!isHostRef.current || !multiplayerService.isConnected()) return;
-      const checksum = buildNativeDocumentStateChecksum(layersRef.current, hashHex);
       multiplayerService.sendStateChecksumAudit(
         Math.max(lastAppliedSeqRef.current, multiplayerService.getLastServerSeq()),
         checksum.docHash,
@@ -1862,50 +1979,7 @@ export function useMultiplayer({
             break;
           }
 
-          const tileKey = `${tMsg.layerId}:${tMsg.tileX}:${tMsg.tileY}`;
-          // Coalesce multiple updates to the same tile within a single animation frame
-          // without clobbering a full tile or earlier sub-rect patch in the same frame.
-          if (!tMsg.subRect) {
-            pendingTileBatchRef.current.set(tileKey, { kind: 'full', msg: tMsg });
-          } else {
-            const existing = pendingTileBatchRef.current.get(tileKey);
-            if (existing?.kind === 'full') {
-              if (
-                existing.msg.data !== null &&
-                existing.msg.format === tMsg.format &&
-                applyTileSubRectPatch(existing.msg.data, tMsg.format, tMsg.subRect)
-              ) {
-                existing.msg = {
-                  ...existing.msg,
-                  rawPacket: undefined,
-                  version: tMsg.version,
-                  seq: tMsg.seq,
-                  senderId: tMsg.senderId,
-                };
-              } else {
-                // Flush the pending full tile first so we never drop it when a sub-rect patch can't merge in-place
-                pendingTileBatchRef.current.delete(tileKey);
-                const fullWire =
-                  existing.msg.rawPacket ??
-                  serializeWireTilePacket({
-                    layerId: existing.msg.layerId,
-                    tileX: existing.msg.tileX,
-                    tileY: existing.msg.tileY,
-                    format: existing.msg.format,
-                    version: existing.msg.version,
-                    data: existing.msg.data,
-                  });
-                // Queued (not applied concurrently) so the sub-rect patches that follow in the
-                // same frame are guaranteed to land on top of this full tile, never under it.
-                enqueueNativeTileApply(existing.msg.layerId, fullWire);
-                pendingTileBatchRef.current.set(tileKey, { kind: 'subrects', patches: [tMsg] });
-              }
-            } else if (existing?.kind === 'subrects') {
-              existing.patches.push(tMsg);
-            } else {
-              pendingTileBatchRef.current.set(tileKey, { kind: 'subrects', patches: [tMsg] });
-            }
-          }
+          coalesceIncomingTile(pendingTileBatchRef.current, tMsg, enqueueNativeTileApply);
           scheduleTileBatchFlush();
           break;
         }
@@ -1931,9 +2005,8 @@ export function useMultiplayer({
             break;
           }
 
-          void nativeCollabChecksum().then((hashHex) => {
+          void computeLocalStateChecksum(layersRef.current).then((localChecksum) => {
             if (isHostRef.current || !multiplayerService.isConnected()) return;
-            const localChecksum = buildNativeDocumentStateChecksum(layersRef.current, hashHex);
             const diff = diffStateChecksums(localChecksum, {
               docHash: auditMsg.docHash,
               layers: auditMsg.layers,
@@ -1999,8 +2072,15 @@ export function useMultiplayer({
           }
 
           if (Array.isArray(reqMsg.layerIds)) {
+            // Whole-layer resync: encode every tile of the document grid, not only the tiles the
+            // host has. Tiles empty on the host go out as 14-byte EMPTY tombstones, which is
+            // what clears phantom tiles that only the requesting guest still holds.
+            const gridCoords = buildDocumentTileGridCoords(dimensionsRef.current);
             for (let i = 0; i < reqMsg.layerIds.length && i < 32; i++) {
-              multiplayerService.streamNativeLayerTiles(reqMsg.layerIds[i], {
+              const layerId = reqMsg.layerIds[i];
+              if (typeof layerId !== 'string' || !layerId) continue;
+              multiplayerService.streamNativeLayerTiles(layerId, {
+                ...(gridCoords ? { coords: gridCoords } : {}),
                 targetPeerId: reqMsg.senderId,
               });
             }

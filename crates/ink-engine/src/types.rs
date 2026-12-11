@@ -959,6 +959,17 @@ pub enum EngineEvent {
         dirty_rect: crate::tiles::RectI32,
         history: crate::history::HistoryStateSnapshot,
         points: Vec<crate::stroke::CommittedStrokePoint>,
+        /// Real history stroke id (`stroke-<seed>`), identical to `HistoryEntry::stroke_id`, so
+        /// peers' selective undo can address the stroke.
+        stroke_id: String,
+        /// The stroke painted the layer mask (peers need the mask, not raster tiles).
+        is_mask: bool,
+        /// Exact unique raster tile coords the stroke changed, including tiles that became
+        /// empty (must go out as `TILE_CODEC_EMPTY`). Never the dirty-rect AABB.
+        touched_coords: Vec<crate::tiles::TileCoord>,
+        /// Id of the CoW tile capture taken inside the commit (see
+        /// `collab::store_tile_captures`), when a collaboration session is active.
+        collab_capture_id: Option<u64>,
     },
     /// Emitted whenever a native selection mask changes (e.g. Select Pen / Select Eraser commit).
     SelectionChanged {

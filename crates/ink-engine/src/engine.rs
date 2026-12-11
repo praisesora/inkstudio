@@ -818,6 +818,23 @@ fn normalize_angle_deg(deg: f32) -> f32 {
     a
 }
 
+/// Exact unique raster tile coords a stroke commit changed (deltas + tiles that became empty),
+/// sorted row-major. Mask / impasto deltas are excluded: they never travel as raster tiles.
+pub(crate) fn stroke_touched_raster_coords(
+    deltas: &[crate::tiles::CowTileDelta],
+    cleared: &[TileCoord],
+) -> Vec<TileCoord> {
+    let mut out: Vec<TileCoord> = deltas
+        .iter()
+        .filter(|d| d.kind == TileKind::Raster)
+        .map(|d| d.coord)
+        .chain(cleared.iter().copied())
+        .collect();
+    out.sort_unstable_by_key(|c| (c.ty, c.tx));
+    out.dedup();
+    out
+}
+
 /// Active Phase 4 GPU stroke session state owned strictly by the engine thread.
 enum ActiveStrokeKind {
     /// Phase 4 instanced stamp / dual-brush / spray / wet-edge / binary ink / eraser.
@@ -859,6 +876,10 @@ struct ActiveGpuStroke {
     before_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
     /// Lazy Copy-on-Write mask tile snapshots when `is_mask_stroke == true`.
     before_mask_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
+    /// `remote_epochs[coord]` captured together with the first-touch `before_*` snapshot. The
+    /// committed deltas record THIS epoch, so a peer tile that lands while the pen is down makes
+    /// the tile count as contested for selective undo (instead of being wiped by Ctrl+Z).
+    before_epochs: HashMap<TileCoord, u64>,
 }
 
 /// Lightweight metadata-only thumbnail job (ZERO `layer.grid.tiles` HashMap clone on pen-up!).
@@ -1827,6 +1848,10 @@ impl EngineThreadState {
             return;
         };
         for &coord in newly_touched {
+            stroke
+                .before_epochs
+                .entry(coord)
+                .or_insert_with(|| layer.grid.remote_epochs.get(&coord).copied().unwrap_or(0));
             if stroke.is_mask_stroke {
                 stroke
                     .before_mask_tiles
@@ -2355,6 +2380,7 @@ impl EngineThreadState {
             symmetry_branches,
             before_tiles: HashMap::with_capacity(32),
             before_mask_tiles: HashMap::with_capacity(16),
+            before_epochs: HashMap::with_capacity(32),
         };
 
         self.clear_pending_stroke_batch();
@@ -3407,6 +3433,9 @@ impl EngineThreadState {
             cleared_coords: Vec<TileCoord>,
             scratch: Arc<dyn ScratchBackend>,
             thumb_job: ThumbnailJob,
+            stroke_id: String,
+            touched_coords: Vec<TileCoord>,
+            collab_capture_id: Option<u64>,
         }
 
         let post_work: Option<PostCommitWork> = {
@@ -3439,12 +3468,14 @@ impl EngineThreadState {
                                 TILE_SIZE as u32,
                             ));
                         }
-                        let (mut all_deltas, cleared) = layer.grid.apply_gpu_committed_tiles(
-                            &active.layer_id,
-                            batch.color_tiles,
-                            &active.before_tiles,
-                            mono_thresh,
-                        );
+                        let (mut all_deltas, cleared) =
+                            layer.grid.apply_gpu_committed_tiles_with_epochs(
+                                &active.layer_id,
+                                batch.color_tiles,
+                                &active.before_tiles,
+                                Some(&active.before_epochs),
+                                mono_thresh,
+                            );
                         if !batch.impasto_tiles.is_empty() {
                             let before_imp = match &active.kind {
                                 ActiveStrokeKind::NaturalPaint {
@@ -3453,11 +3484,13 @@ impl EngineThreadState {
                                 } => before_impasto_tiles,
                                 _ => &active.before_tiles,
                             };
-                            let (imp_deltas, _) = layer.grid.apply_gpu_committed_impasto_tiles(
-                                &active.layer_id,
-                                batch.impasto_tiles,
-                                before_imp,
-                            );
+                            let (imp_deltas, _) =
+                                layer.grid.apply_gpu_committed_impasto_tiles_with_epochs(
+                                    &active.layer_id,
+                                    batch.impasto_tiles,
+                                    before_imp,
+                                    Some(&active.before_epochs),
+                                );
                             all_deltas.extend(imp_deltas);
                             if let Some(light) = active.brush.impasto_layer_light() {
                                 layer.meta.impasto_light = Some(light);
@@ -3475,10 +3508,11 @@ impl EngineThreadState {
                         )
                     }
                     GpuCommitResult::Mask { batch, scratch } => {
-                        let (mask_deltas, _) = layer.grid.apply_gpu_committed_mask_tiles(
+                        let (mask_deltas, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
                             &active.layer_id,
                             batch.tiles,
                             &active.before_mask_tiles,
+                            Some(&active.before_epochs),
                         );
                         layer.meta.mask_version = Some(layer.grid.mask_version);
                         (
@@ -3496,10 +3530,11 @@ impl EngineThreadState {
                         mono_thresh,
                     } => {
                         let drect = batch.dirty_rect;
-                        let (deltas, cleared) = layer.grid.apply_gpu_committed_tiles(
+                        let (deltas, cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
                             &active.layer_id,
                             batch.tiles,
                             &active.before_tiles,
+                            Some(&active.before_epochs),
                             mono_thresh,
                         );
                         let dlods =
@@ -3529,14 +3564,24 @@ impl EngineThreadState {
                 } else {
                     ("brush", "Brush Stroke")
                 };
+                let touched_coords = stroke_touched_raster_coords(&deltas, &cleared_coords);
+                let stroke_id = format!("stroke-{}", active.stroke_seed);
                 let entry_id = doc.record_stroke_deltas(
                     &active.layer_id,
                     action_type,
                     label,
                     deltas,
                     Some("local".to_string()),
-                    Some(format!("stroke-{}", active.stroke_seed)),
+                    Some(stroke_id.clone()),
                 );
+                // Snapshot the committed tiles under this same write lock so the async wire
+                // encoder ships exactly this stroke's result, never a later mutation.
+                let collab_capture_id = if mask_changed {
+                    None
+                } else {
+                    crate::collab::capture_layer_tiles(doc, &active.layer_id, &touched_coords)
+                        .and_then(|cap| crate::collab::store_tile_captures(vec![cap]))
+                };
                 let history = doc.history.snapshot();
                 self.sync_viewport_frustum_locked(&mut mgr);
 
@@ -3551,6 +3596,9 @@ impl EngineThreadState {
                     cleared_coords,
                     scratch,
                     thumb_job,
+                    stroke_id,
+                    touched_coords,
+                    collab_capture_id,
                 })
             }
         };
@@ -3625,6 +3673,10 @@ impl EngineThreadState {
                     dirty_rect: work.dirty_rect,
                     history: work.history,
                     points: committed_pts,
+                    stroke_id: work.stroke_id,
+                    is_mask: work.mask_changed,
+                    touched_coords: work.touched_coords,
+                    collab_capture_id: work.collab_capture_id,
                 });
             } else {
                 self.send_reliable_event(EngineEvent::HistoryChanged {

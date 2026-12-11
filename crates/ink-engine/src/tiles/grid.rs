@@ -339,6 +339,35 @@ impl SparseLayerGrid {
         before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
         mono_threshold: u8,
     ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
+        self.apply_gpu_committed_tiles_with_epochs(
+            layer_id,
+            committed,
+            before_snapshots,
+            None,
+            mono_threshold,
+        )
+    }
+
+    /// `remote_epoch` a delta must record: the epoch captured when the stroke first touched the
+    /// tile (so a peer tile that landed while the pen was down counts as a conflict for
+    /// selective undo), or the live epoch for tiles the stroke never captured.
+    #[inline]
+    fn delta_epoch(&self, coord: TileCoord, captured: Option<&HashMap<TileCoord, u64>>) -> u64 {
+        captured
+            .and_then(|m| m.get(&coord).copied())
+            .unwrap_or_else(|| self.remote_epochs.get(&coord).copied().unwrap_or(0))
+    }
+
+    /// [`Self::apply_gpu_committed_tiles`] recording `captured_epochs[coord]` (the
+    /// `remote_epochs` value at the stroke's first touch) as each delta's `remote_epoch`.
+    pub fn apply_gpu_committed_tiles_with_epochs(
+        &mut self,
+        layer_id: &str,
+        committed: Vec<(TileCoord, Vec<u8>, u64)>,
+        before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
+        captured_epochs: Option<&HashMap<TileCoord, u64>>,
+        mono_threshold: u8,
+    ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
         let mut deltas = Vec::with_capacity(committed.len());
         let mut cleared_coords = Vec::new();
 
@@ -363,7 +392,7 @@ impl SparseLayerGrid {
                         self.tiles.insert(coord, Arc::clone(&arc));
                         Some(arc)
                     };
-                    let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+                    let remote_epoch = self.delta_epoch(coord, captured_epochs);
                     if before.is_some() || after.is_some() {
                         deltas.push(CowTileDelta {
                             layer_id: layer_id.to_string(),
@@ -413,7 +442,7 @@ impl SparseLayerGrid {
             };
 
             self.mark_lod_ancestors_dirty(coord);
-            let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+            let remote_epoch = self.delta_epoch(coord, captured_epochs);
             if before.is_some() || after.is_some() {
                 deltas.push(CowTileDelta {
                     layer_id: layer_id.to_string(),
@@ -475,6 +504,22 @@ impl SparseLayerGrid {
         committed: Vec<(TileCoord, Vec<u8>, u64)>,
         before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
     ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
+        self.apply_gpu_committed_impasto_tiles_with_epochs(
+            layer_id,
+            committed,
+            before_snapshots,
+            None,
+        )
+    }
+
+    /// [`Self::apply_gpu_committed_impasto_tiles`] with first-touch captured `remote_epochs`.
+    pub fn apply_gpu_committed_impasto_tiles_with_epochs(
+        &mut self,
+        layer_id: &str,
+        committed: Vec<(TileCoord, Vec<u8>, u64)>,
+        before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
+        captured_epochs: Option<&HashMap<TileCoord, u64>>,
+    ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
         let mut deltas = Vec::with_capacity(committed.len());
         let mut cleared_coords = Vec::new();
 
@@ -500,7 +545,7 @@ impl SparseLayerGrid {
                 Some(arc)
             };
 
-            let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+            let remote_epoch = self.delta_epoch(coord, captured_epochs);
             if before.is_some() || after.is_some() {
                 deltas.push(CowTileDelta {
                     layer_id: layer_id.to_string(),
@@ -526,6 +571,17 @@ impl SparseLayerGrid {
         layer_id: &str,
         committed: Vec<(TileCoord, Vec<u8>, u64)>,
         before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
+    ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
+        self.apply_gpu_committed_mask_tiles_with_epochs(layer_id, committed, before_snapshots, None)
+    }
+
+    /// [`Self::apply_gpu_committed_mask_tiles`] with first-touch captured `remote_epochs`.
+    pub fn apply_gpu_committed_mask_tiles_with_epochs(
+        &mut self,
+        layer_id: &str,
+        committed: Vec<(TileCoord, Vec<u8>, u64)>,
+        before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
+        captured_epochs: Option<&HashMap<TileCoord, u64>>,
     ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
         let mut deltas = Vec::with_capacity(committed.len());
         let mut cleared_coords = Vec::new();
@@ -560,7 +616,7 @@ impl SparseLayerGrid {
                 Some(arc)
             };
 
-            let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+            let remote_epoch = self.delta_epoch(coord, captured_epochs);
             if before.is_some() || after.is_some() {
                 deltas.push(CowTileDelta {
                     layer_id: layer_id.to_string(),

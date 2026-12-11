@@ -1692,6 +1692,7 @@ fn test_p4_gpu_combine_modes_alpha_lock_and_end_to_end_cow_undo_redo() {
                 dirty_rect,
                 history,
                 points,
+                ..
             } = ev
             {
                 committed_ev = Some((doc_id, layer_id, entry_id, dirty_rect, history, points));

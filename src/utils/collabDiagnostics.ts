@@ -356,6 +356,55 @@ export function buildNativeDocumentStateChecksum(
   };
 }
 
+/** Shape of the Rust `native_collab_state_checksum` result (see nativeEngineBridge). */
+export interface NativeStateChecksumInput {
+  docHash: number;
+  layers: ReadonlyArray<{
+    layerId: string;
+    hash: number;
+    tileCount: number;
+    tileDigests?: Record<string, number>;
+  }>;
+}
+
+/**
+ * Builds the audit checksum from the exact Rust per-layer / per-tile checksum.
+ *
+ * Rust hashes every visible tile byte (+ layer id and opacity); layer type and blend mode live
+ * only in the JS layer tree, so they are folded in here. Unlike
+ * {@link buildNativeDocumentStateChecksum}, each layer hash depends only on THAT layer, so a
+ * diverged tile marks one layer (and its `tileDigests` point at the exact tiles) instead of
+ * marking every layer of the document.
+ */
+export function buildDocumentStateChecksumFromNative(
+  layers: ReadonlyArray<LayerItem>,
+  native: NativeStateChecksumInput
+): DocumentStateChecksum {
+  const byId = new Map<string, LayerItem>();
+  for (let i = 0; i < layers.length; i++) {
+    byId.set(layers[i].id, layers[i]);
+  }
+  const entries: LayerChecksumEntry[] = [];
+  let docHash = FNV1A_OFFSET;
+  for (let i = 0; i < native.layers.length; i++) {
+    const n = native.layers[i];
+    const meta = byId.get(n.layerId);
+    let layerHash = fnv1a32U32(n.hash >>> 0, FNV1A_OFFSET);
+    layerHash = fnv1a32Str(meta?.type || 'raster', layerHash);
+    layerHash = fnv1a32Str(meta?.blendMode || 'normal', layerHash);
+    const entry: LayerChecksumEntry = {
+      layerId: n.layerId,
+      hash: layerHash >>> 0,
+      tileCount: n.tileCount,
+    };
+    if (n.tileDigests) entry.tileDigests = { ...n.tileDigests };
+    entries.push(entry);
+    docHash = fnv1a32Str(n.layerId, docHash);
+    docHash = fnv1a32U32(entry.hash, docHash);
+  }
+  return { docHash: docHash >>> 0, layers: entries };
+}
+
 export interface StateChecksumDiff {
   matches: boolean;
   needsFullDocSync: boolean;
@@ -418,6 +467,7 @@ export function diffStateChecksums(
     if (!l || l.hash === r.hash) continue;
 
     if (r.tileDigests && l.tileDigests) {
+      const layerMismatchStart = mismatchedTileKeys.length;
       const seen = new Set<string>();
       for (const coord of Object.keys(r.tileDigests)) {
         seen.add(coord);
@@ -431,8 +481,10 @@ export function diffStateChecksums(
           mismatchedTileKeys.push(`${r.layerId}:${coord}`);
         }
       }
-      // If tile hashes all matched but layer metadata (opacity/blendMode) differed, resync doc
-      if (mismatchedTileKeys.length === 0) {
+      // If THIS layer's tile hashes all matched but its metadata (opacity/blendMode) differed,
+      // resync the doc. (Checking the accumulator across all layers missed a metadata-only
+      // mismatch whenever an earlier layer already had a diverged tile.)
+      if (mismatchedTileKeys.length === layerMismatchStart) {
         return {
           matches: false,
           needsFullDocSync: true,

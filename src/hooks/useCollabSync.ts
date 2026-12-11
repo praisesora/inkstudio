@@ -61,6 +61,7 @@ import { saveCustomBrush } from '../utils/brushStorage';
 import {
   NativeVectorStrokePath,
   clearNativeLayer,
+  runSerializedNativeCollabOp,
   nativeCollabRemotePeerDispose,
   nativeCollabRemoteStrokeDispose,
   nativeRasterizeVectorLayer,
@@ -149,7 +150,8 @@ export interface UseCollabSyncParams {
     assignedLayerId?: string,
     targetDocumentId?: string,
     syncDims?: CanvasDimensions,
-    onCommitted?: (nextLayers: LayerItem[]) => void
+    onCommitted?: (nextLayers: LayerItem[]) => void,
+    syncMode?: CanvasColorMode
   ) => void;
   resizeCanvas?: (newDims: CanvasDimensions, options: ResizeCanvasOptions) => void;
   renameLayer: (id: string, newName: string) => void;
@@ -694,7 +696,8 @@ export function useCollabSync({
         resolvedActiveLayerId,
         newDocId,
         syncDims,
-        markRemoteLayersSynced
+        markRemoteLayersSynced,
+        syncMode
       );
 
       // Prime document-state refs before updating store so subscribers do not echo back
@@ -818,9 +821,13 @@ export function useCollabSync({
         }
         const docId = useDocumentStore.getState().activeDocumentId;
         if (docId) {
-          void clearNativeLayer(docId, layerId, false).then(() => {
-            updateLayerThumbnail(layerId, true);
-          });
+          // Same FIFO as tile applies: a clear must not overtake tiles that arrived before it
+          // (or be overtaken by tiles that arrived after it).
+          void runSerializedNativeCollabOp(() => clearNativeLayer(docId, layerId, false))
+            .then(() => {
+              updateLayerThumbnail(layerId, true);
+            })
+            .catch(() => {});
         } else {
           updateLayerThumbnail(layerId, true);
         }

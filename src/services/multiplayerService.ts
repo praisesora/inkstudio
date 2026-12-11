@@ -2273,6 +2273,7 @@ class MultiplayerService {
               format,
               version,
               data: null,
+              codec,
               rawPacket: meta.tilePacket.slice(),
               ...(meta.serverSeq > 0 ? { seq: meta.serverSeq } : {}),
             };
@@ -3389,6 +3390,7 @@ class MultiplayerService {
             format,
             version,
             data: null,
+            codec,
             rawPacket: tilePacket.slice(),
           } as TileStreamMessage;
         }
@@ -4478,6 +4480,11 @@ class MultiplayerService {
       targetPeerId?: string | number;
       strokeId?: string;
       docId?: string | null;
+      /**
+       * Id of a Rust CoW tile capture taken inside the stroke commit / history step. When set,
+       * Rust encodes exactly the tiles that operation produced instead of the live document.
+       */
+      captureId?: number;
       onFlushed?: () => void;
       /**
        * Invoked once the stroke's tiles have been handed to the outgoing pipeline (or it is known
@@ -4500,7 +4507,12 @@ class MultiplayerService {
     // Serialize native encodes so tile batches (and the STROKE_FINISH barriers that follow them)
     // reach the wire in exactly the order strokes were committed.
     const encodeTask = this.nativeEncodeChain.then(() =>
-      nativeCollabEncodeTiles(layerId, options?.coords ?? null, options?.docId ?? null)
+      nativeCollabEncodeTiles(
+        layerId,
+        options?.coords ?? null,
+        options?.docId ?? null,
+        options?.captureId ?? null
+      )
     );
     this.nativeEncodeChain = encodeTask.then(
       () => undefined,

@@ -66,6 +66,8 @@ mod sut_field_parity_tests;
 mod wave2b_tests;
 #[cfg(test)]
 mod cpu_engine_tests;
+#[cfg(test)]
+mod collab_history_sync_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_frame_tests;
 

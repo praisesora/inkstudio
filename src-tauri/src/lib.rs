@@ -3451,6 +3451,7 @@ pub fn run() {
             native_tools::native_collab_encode_mask,
             native_tools::native_collab_apply_mask,
             native_tools::native_collab_checksum,
+            native_tools::native_collab_state_checksum,
             native_tools::native_engine_export_image,
             native_tools::native_engine_import_image_layer,
             native_tools::native_engine_read_layer_rgba,
