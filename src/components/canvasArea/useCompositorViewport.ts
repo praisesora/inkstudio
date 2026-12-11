@@ -25,6 +25,7 @@ import {
 } from '../../utils/nativeEngineBridge';
 import { useDocumentStore, useUiStore } from '../../stores';
 import { getEffectivePhysicalDpr, INTERFACE_SCALE_APPLIED_EVENT, isWebKitGtkRuntime } from '../../utils/interfaceScale';
+import { nativeGpuApiName } from '../../utils/nativeGpuApi';
 import {
   computeEffectiveCursorAngleDeg,
   CursorConfig,
@@ -152,7 +153,7 @@ export function useCompositorViewport({
         const d = latestDiagRef.current;
         return {
           backend: 'dx12',
-          rendererName: d?.adapterName || 'DirectX 12 (wgpu)',
+          rendererName: d?.adapterName || `${nativeGpuApiName()} (wgpu)`,
           arrayPoolUsed: d?.gpuTilesResident ?? 0,
           arrayPoolCapacity: d?.gpuTilesCapacity ?? 0,
           texture2DPoolUsed: 0,

@@ -45,6 +45,7 @@ import {
 } from '../utils/sphereColorMath';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
 import { isImeComposing, useI18n } from '../i18n';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 
 export interface SpherePickerSharedState {
   slots: SphereSlotsState;
@@ -379,7 +380,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(getEffectivePhysicalDpr(), 2);
     const pxSize = Math.max(108, Math.round(effectiveSphereSize * dpr));
     canvas.width = pxSize;
     canvas.height = pxSize;

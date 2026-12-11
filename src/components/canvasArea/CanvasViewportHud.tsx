@@ -23,6 +23,8 @@ import { CanvasAreaProps } from './types';
 import { QuickPalettePopover } from './QuickPalettePopover';
 import { useI18n } from '../../i18n';
 import type { NativeEngineDiagnostics } from '../../utils/nativeEngineBridge';
+import { nativeGpuBackendLabel } from '../../utils/nativeGpuApi';
+import { nativeEngineGenericName } from '../../utils/performanceManager';
 
 export {
   computeSymmetryGuideAxes,
@@ -130,12 +132,12 @@ const NativeGpuPerfHud: React.FC = React.memo(() => {
       title={
         nativeDiagnostics
           ? `${nativeDiagnostics.adapterName} · ${nativeDiagnostics.compositionMode} · ${nativeDiagnostics.presentMode} (latency=${nativeDiagnostics.maxFrameLatency})`
-          : 'Native DX12 Engine'
+          : nativeEngineGenericName()
       }
     >
       <span className="inline-flex items-center gap-1 text-ui-primary font-medium">
         <span className="w-1.5 h-1.5 rounded-full bg-ui-success" />
-        {nativeDiagnostics?.backend || 'DX12'}
+        {nativeDiagnostics?.backend || nativeGpuBackendLabel()}
       </span>
       <span className="max-w-[160px] truncate text-ui-muted">
         {nativeDiagnostics?.adapterName || 'Initializing GPU...'}

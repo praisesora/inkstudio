@@ -349,6 +349,60 @@ fn create_external_texture(device: &wgpu::Device, width: u32, height: u32) -> (w
     (texture, view)
 }
 
+/// Swapchain usage on Linux: `COPY_SRC` too when the surface supports it, so a requested
+/// viewport capture copies the presented image instead of rendering the frame offscreen.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_swapchain_usage(supported: wgpu::TextureUsages) -> wgpu::TextureUsages {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if supported.contains(wgpu::TextureUsages::COPY_SRC) {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
+    usage
+}
+
+/// Readback of one viewport frame, encoded into the frame's command buffer.
+#[cfg(target_os = "linux")]
+struct ViewportCaptureCopy {
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    format: wgpu::TextureFormat,
+    reply: crate::types::ViewportFrameReply,
+}
+
+/// Padded readback rows of a `format` texture as tightly packed opaque BGRA bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn readback_rows_to_bgra(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    format: wgpu::TextureFormat,
+) -> Result<Vec<u8>, String> {
+    use wgpu::TextureFormat as F;
+    let swap_rb = match format {
+        F::Bgra8Unorm | F::Bgra8UnormSrgb => false,
+        F::Rgba8Unorm | F::Rgba8UnormSrgb => true,
+        other => return Err(format!("Canvas capture does not support the {other:?} swapchain format")),
+    };
+    let (w, h, stride) = (width as usize, height as usize, bytes_per_row as usize);
+    if w == 0 || h == 0 || stride < w * 4 || bytes.len() < stride * (h - 1) + w * 4 {
+        return Err("Canvas capture readback has the wrong size".to_string());
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        for px in bytes[row * stride..row * stride + w * 4].chunks_exact(4) {
+            if swap_rb {
+                out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            } else {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Lazily-allocated Phase 1 PoC single-texture canvas fallback (zero VRAM when a real `Document` exists).
 struct LegacyDocSurface {
     _texture: wgpu::Texture,
@@ -426,6 +480,13 @@ pub struct GpuRenderer {
     last_fatal_error: Arc<Mutex<Option<String>>>,
     /// Profiling: CPU nanoseconds spent encoding the last document frame's compositor passes.
     pub last_composite_encode_ns: u64,
+    /// Linux: reply for a requested viewport frame readback (`request_viewport_capture`).
+    #[cfg(target_os = "linux")]
+    pending_viewport_capture: Option<crate::types::ViewportFrameReply>,
+    /// Linux: a capture rendered offscreen left the swapchain frame unpresented, so the engine
+    /// draws one more frame.
+    #[cfg(target_os = "linux")]
+    viewport_capture_redraw: bool,
     validation_error_count: Arc<AtomicU64>,
     validation_error_baseline: u64,
     queue: wgpu::Queue,
@@ -723,6 +784,10 @@ impl GpuRenderer {
             device_error_flag: Arc::clone(&env.device_error_flag),
             last_fatal_error: Arc::new(Mutex::new(None)),
             last_composite_encode_ns: 0,
+            #[cfg(target_os = "linux")]
+            pending_viewport_capture: None,
+            #[cfg(target_os = "linux")]
+            viewport_capture_redraw: false,
             validation_error_count: Arc::clone(&env.validation_error_count),
             validation_error_baseline,
             queue,
@@ -1272,8 +1337,13 @@ impl GpuRenderer {
                 let present_mode = Self::pick_present_mode(&caps.present_modes);
                 let alpha_mode = Self::pick_alpha_mode(&caps.alpha_modes);
 
+                #[cfg(not(target_os = "linux"))]
+                let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+                // Linux: readable swapchain images (time-lapse capture) when the driver allows.
+                #[cfg(target_os = "linux")]
+                let usage = linux_swapchain_usage(caps.usages);
                 let config = wgpu::SurfaceConfiguration {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage,
                     format,
                     color_space: wgpu::SurfaceColorSpace::Srgb,
                     width: 1,
@@ -1609,6 +1679,10 @@ impl GpuRenderer {
             device_error_flag,
             last_fatal_error,
             last_composite_encode_ns: 0,
+            #[cfg(target_os = "linux")]
+            pending_viewport_capture: None,
+            #[cfg(target_os = "linux")]
+            viewport_capture_redraw: false,
             validation_error_count,
             validation_error_baseline: 0,
             queue,
@@ -3841,6 +3915,160 @@ impl GpuRenderer {
         let _ = crate::gpu_sync::wait_idle(&self.device);
     }
 
+    /// Linux: reads back the next rendered viewport frame and answers `reply` with it. A newer
+    /// request replaces an older one (its receiver sees a disconnect).
+    #[cfg(target_os = "linux")]
+    pub fn request_viewport_capture(&mut self, reply: crate::types::ViewportFrameReply) {
+        self.pending_viewport_capture = Some(reply);
+    }
+
+    /// Linux: `true` once after a capture frame was rendered offscreen and not presented.
+    #[cfg(target_os = "linux")]
+    pub fn take_viewport_capture_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.viewport_capture_redraw)
+    }
+
+    /// When a capture is pending and the acquired swapchain image cannot be copied from, a
+    /// one-off offscreen target (swapchain format, `COPY_SRC`) the frame is rendered into.
+    #[cfg(target_os = "linux")]
+    fn viewport_capture_offscreen(
+        &self,
+        surface_acquired: bool,
+        width: u32,
+        height: u32,
+    ) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        if self.pending_viewport_capture.is_none() || !surface_acquired {
+            return None;
+        }
+        let OutputTarget::Surface { config, .. } = &self.output else {
+            return None;
+        };
+        if config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            return None;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-viewport-capture-offscreen"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Some((texture, view))
+    }
+
+    /// Encodes the copy of the finished frame (offscreen capture target, readable swapchain
+    /// image, or the offscreen output) into a one-off staging buffer.
+    #[cfg(target_os = "linux")]
+    fn encode_viewport_capture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        reply: crate::types::ViewportFrameReply,
+        surface_texture: Option<&wgpu::Texture>,
+        offscreen: Option<&wgpu::Texture>,
+    ) -> Option<ViewportCaptureCopy> {
+        let source = match (offscreen, surface_texture, &self.output) {
+            (Some(t), _, _) => Some(t),
+            (None, Some(t), _) => Some(t),
+            (None, None, OutputTarget::Headless { texture, .. }) => Some(texture),
+            (None, None, OutputTarget::External(ext)) => Some(&ext.texture),
+            (None, None, OutputTarget::Surface { .. }) => None,
+        };
+        let Some(source) = source.filter(|t| t.usage().contains(wgpu::TextureUsages::COPY_SRC)) else {
+            let _ = reply.send(Err("The canvas frame cannot be read back".to_string()));
+            return None;
+        };
+        let (width, height) = (source.width(), source.height());
+        let bytes_per_row = external_bytes_per_row(width);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-viewport-capture-staging"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Some(ViewportCaptureCopy {
+            buffer,
+            width,
+            height,
+            bytes_per_row,
+            format: source.format(),
+            reply,
+        })
+    }
+
+    /// After the frame was submitted: drops a swapchain image whose frame went to the
+    /// offscreen capture target (nothing was drawn into it) and asks for one more frame.
+    #[cfg(target_os = "linux")]
+    fn discard_frame_rendered_offscreen(
+        &mut self,
+        frame: Option<wgpu::SurfaceTexture>,
+        rendered_offscreen: bool,
+    ) -> Option<wgpu::SurfaceTexture> {
+        if rendered_offscreen && frame.is_some() {
+            // Dropping an unpresented `SurfaceTexture` hands the image back to the swapchain;
+            // the screen keeps the previous frame until the redraw.
+            drop(frame);
+            self.viewport_capture_redraw = true;
+            return None;
+        }
+        frame
+    }
+
+    /// Waits for the capture copy (bounded), converts it to BGRA and answers the request.
+    #[cfg(target_os = "linux")]
+    fn finish_viewport_capture(&mut self, copy: ViewportCaptureCopy) {
+        let slice = copy.buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let res = crate::gpu_sync::wait_for_buffer_map(&self.device, &copy.buffer, None, &rx, "Viewport capture readback")
+            .and_then(|()| {
+                let out = match slice.get_mapped_range() {
+                    Ok(mapped) => {
+                        readback_rows_to_bgra(&mapped[..], copy.width, copy.height, copy.bytes_per_row, copy.format)
+                    }
+                    Err(e) => Err(format!("Viewport capture get_mapped_range failed: {e}")),
+                };
+                copy.buffer.unmap();
+                out
+            });
+        if let Err(err) = &res {
+            if crate::gpu_sync::is_gpu_wait_failure(err) {
+                self.mark_device_error(err);
+            }
+        }
+        let _ = copy.reply.send(res.map(|bgra| (copy.width, copy.height, bgra)));
+    }
+
     /// Copies the finished external frame into the persistent staging buffer, maps it (bounded
     /// wait; the map is cancelled on failure) and hands the bytes to the host sink.
     #[cfg(target_os = "linux")]
@@ -5186,6 +5414,8 @@ impl GpuRenderer {
             AcquiredFrame::Headless => None,
         };
 
+        #[cfg(target_os = "linux")]
+        let capture_offscreen = self.viewport_capture_offscreen(acquired_surface_tex.is_some(), vp_w, vp_h);
         let surface_view_owned;
         let target_view: &wgpu::TextureView = match (&acquired_surface_tex, &self.output) {
             (Some(tex), _) => {
@@ -5198,6 +5428,11 @@ impl GpuRenderer {
             #[cfg(target_os = "linux")]
             (None, OutputTarget::External(ext)) => &ext.view,
             _ => return RenderOutcome::Skipped,
+        };
+        #[cfg(target_os = "linux")]
+        let target_view: &wgpu::TextureView = match &capture_offscreen {
+            Some((_, view)) => view,
+            None => target_view,
         };
 
         let dpr = viewport.safe_dpr();
@@ -5357,7 +5592,20 @@ impl GpuRenderer {
         // Submit the entire frame (selection + compositor + transform/tool/collab overlays + ants + cursor) in ONE submit!
         crate::gpu_timing::end(&mut encoder, "frame (all passes)");
         crate::gpu_timing::resolve(&mut encoder);
+        #[cfg(target_os = "linux")]
+        let capture = match self.pending_viewport_capture.take() {
+            Some(reply) => self.encode_viewport_capture(
+                &mut encoder,
+                reply,
+                acquired_surface_tex.as_ref().map(|f| &f.texture),
+                capture_offscreen.as_ref().map(|(t, _)| t),
+            ),
+            None => None,
+        };
         self.queue.submit(Some(encoder.finish()));
+        #[cfg(target_os = "linux")]
+        let acquired_surface_tex =
+            self.discard_frame_rendered_offscreen(acquired_surface_tex, capture_offscreen.is_some());
 
         if let Some(frame) = acquired_surface_tex {
             self.stage_wayland_destination();
@@ -5365,6 +5613,10 @@ impl GpuRenderer {
             self.commit_after_present_if_needed();
         } else {
             self.finish_offscreen_frame();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(copy) = capture {
+            self.finish_viewport_capture(copy);
         }
         crate::gpu_timing::collect(&self.device);
 
@@ -5499,6 +5751,13 @@ impl GpuRenderer {
             (None, OutputTarget::External(ext)) => &ext.view,
             _ => return RenderOutcome::Skipped,
         };
+        #[cfg(target_os = "linux")]
+        let capture_offscreen = self.viewport_capture_offscreen(acquired_surface_tex.is_some(), vp_w, vp_h);
+        #[cfg(target_os = "linux")]
+        let target_view: &wgpu::TextureView = match &capture_offscreen {
+            Some((_, view)) => view,
+            None => target_view,
+        };
 
         let poc = self.legacy_poc.as_ref().expect("legacy_poc ensured");
         let legacy = poc.doc.as_ref().expect("legacy_doc ensured");
@@ -5572,7 +5831,20 @@ impl GpuRenderer {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let capture = match self.pending_viewport_capture.take() {
+            Some(reply) => self.encode_viewport_capture(
+                &mut encoder,
+                reply,
+                acquired_surface_tex.as_ref().map(|f| &f.texture),
+                capture_offscreen.as_ref().map(|(t, _)| t),
+            ),
+            None => None,
+        };
         self.queue.submit(Some(encoder.finish()));
+        #[cfg(target_os = "linux")]
+        let acquired_surface_tex =
+            self.discard_frame_rendered_offscreen(acquired_surface_tex, capture_offscreen.is_some());
 
         if let Some(frame) = acquired_surface_tex {
             self.stage_wayland_destination();
@@ -5580,6 +5852,10 @@ impl GpuRenderer {
             self.commit_after_present_if_needed();
         } else {
             self.finish_offscreen_frame();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(copy) = capture {
+            self.finish_viewport_capture(copy);
         }
 
         // Keep references alive through instance/adapter fields

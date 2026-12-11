@@ -1889,6 +1889,7 @@ export const JA_BRUSHES: TranslationDictionary = {
   'Select an unlocked, visible raster layer to use Liquify': 'ゆがみを使うには、ロックされていない表示中のラスターレイヤーを選択してください',
   'Select one or more unlocked, visible raster layers to use Liquify': 'ゆがみを使うには、ロックされていない表示中のラスターレイヤーを1つ以上選択してください',
   'Liquify needs the graphics card (DirectX 12). It is not available in CPU Compatibility Mode.': 'ゆがみにはグラフィックカード（DirectX 12）が必要です。CPU互換モードでは使用できません。',
+  'Liquify needs the graphics card (Vulkan). It is not available in CPU Compatibility Mode.': 'ゆがみにはグラフィックカード（Vulkan）が必要です。CPU互換モードでは使用できません。',
   'Splatter': '飛沫',
   'Bristle': '毛筆',
   'Dots': 'ドット',

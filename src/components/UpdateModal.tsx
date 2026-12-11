@@ -4,6 +4,7 @@ import {
   ArrowDownToLine,
   ArrowRight,
   CheckCircle2,
+  ExternalLink,
   Loader2,
   RefreshCw,
   Save,
@@ -44,6 +45,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const totalBytes = useUpdaterStore((s) => s.totalBytes);
   const progressPercent = useUpdaterStore((s) => s.progressPercent);
   const errorMessage = useUpdaterStore((s) => s.errorMessage);
+  // Linux .deb / .rpm: the package manager owns the install, so link to the release instead.
+  const canSelfUpdate = useUpdaterStore((s) => s.canSelfUpdate);
 
   const hasUnsavedChanges = useDocumentStore((s) => s.documents.some((d) => d.isDirty));
   const [confirmingGuard, setConfirmingGuard] = useState(false);
@@ -290,8 +293,16 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </div>
               )}
 
+              {status === 'available' && !canSelfUpdate && (
+                <p className="text-[11px] text-ui-secondary leading-relaxed">
+                  {t(
+                    'This copy of Ink Studio is managed by your package manager. Download the new version from GitHub Releases.'
+                  )}
+                </p>
+              )}
+
               {/* Safety warning for unsaved changes or active multiplayer session */}
-              {status === 'available' && hasSafetyRisk && (
+              {status === 'available' && canSelfUpdate && hasSafetyRisk && (
                 <div
                   className={`p-3 rounded-ui-md border flex items-start gap-2.5 ${
                     confirmingGuard
@@ -366,14 +377,25 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   >
                     {t('Later')}
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleInstallClick}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer"
-                  >
-                    <ArrowDownToLine className="w-3.5 h-3.5" />
-                    <span>{t('Download & Install')}</span>
-                  </button>
+                  {canSelfUpdate ? (
+                    <button
+                      type="button"
+                      onClick={handleInstallClick}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer"
+                    >
+                      <ArrowDownToLine className="w-3.5 h-3.5" />
+                      <span>{t('Download & Install')}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void updaterService.openReleasesPage()}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>{t('Open GitHub Releases')}</span>
+                    </button>
+                  )}
                 </div>
               </>
             )

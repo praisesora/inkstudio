@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
 use std::thread::JoinHandle;
 use tauri::Emitter;
 
+pub mod capture;
 pub mod geometry;
 pub mod overlay;
 pub mod wayland;

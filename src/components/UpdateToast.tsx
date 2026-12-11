@@ -11,6 +11,7 @@ export const UpdateToast: React.FC = () => {
   const availableVersion = useUpdaterStore((s) => s.availableVersion);
   const isBannerDismissed = useUpdaterStore((s) => s.isBannerDismissed);
   const isModalOpen = useUpdaterStore((s) => s.isModalOpen);
+  const canSelfUpdate = useUpdaterStore((s) => s.canSelfUpdate);
 
   if (!isTauriEnvironment()) return null;
   if (status !== 'available' || !availableVersion || isBannerDismissed || isModalOpen) {
@@ -38,7 +39,9 @@ export const UpdateToast: React.FC = () => {
             </span>
           </div>
           <div className="text-[10px] text-ui-muted mt-0.5">
-            {t('A new version of Ink Studio is ready to install')}
+            {canSelfUpdate
+              ? t('A new version of Ink Studio is ready to install')
+              : t('A new version of Ink Studio is available')}
           </div>
         </div>
 
@@ -48,7 +51,7 @@ export const UpdateToast: React.FC = () => {
             onClick={() => updaterService.openUpdateModal()}
             className="flex items-center gap-1 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:bg-ui-accent-hover px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer"
           >
-            <span>{t('View & Install')}</span>
+            <span>{canSelfUpdate ? t('View & Install') : t('View Update')}</span>
             <ArrowRight className="w-3 h-3" />
           </button>
 

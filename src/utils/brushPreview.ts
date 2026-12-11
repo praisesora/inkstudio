@@ -30,6 +30,7 @@ import { evaluatePenPressureCurve, resolveEffectiveBrushPressureCurve } from './
 import { resolveDualBrushConfig } from './dualBrushConfig';
 import { isNativeCanvasActive, renderNativeBrushPreview } from './nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
+import { getEffectivePhysicalDpr } from './interfaceScale';
 
 export interface BrushPreviewOptions {
   preset?: BrushPresetId;
@@ -869,7 +870,7 @@ export function renderBrushPreview(
   }
   removeQueuedTasksForCanvas(canvas);
 
-  const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const dpr = Math.min(2, getEffectivePhysicalDpr());
   const targetWidth = Math.max(32, Math.round((options.width ?? canvas.width ?? 160) * (options.width ? dpr : 1)));
   const targetHeight = Math.max(16, Math.round((options.height ?? canvas.height ?? 44) * (options.height ? dpr : 1)));
   if (canvas.width !== targetWidth) canvas.width = targetWidth;

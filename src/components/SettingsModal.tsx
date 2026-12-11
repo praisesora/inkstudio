@@ -101,6 +101,7 @@ import {
   loadCustomBrushes,
 } from '../utils/brushStorage';
 import { useSubToolGroupStore } from '../stores/useSubToolGroupStore';
+import { isLinuxDesktopApp } from '../utils/nativeGpuApi';
 import {
   acquireNativeOsHotkeyRecording,
   subscribeNativeOsHotkeys,
@@ -1807,6 +1808,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('Reset')}</span>
                   </button>
                 </div>
+
+                {isLinuxDesktopApp() && (
+                  <p className="px-3 py-2 rounded-ui-md bg-ui-header border border-ui-subtle text-[11px] text-ui-muted">
+                    {t(
+                      'On many Linux desktops (KDE Plasma, Xfce, Cinnamon, MATE) Alt + drag moves the whole window, so the canvas never receives it. Change the window-move modifier to Super (Meta) in your desktop settings, or assign the action to a different key here.'
+                    )}
+                  </p>
+                )}
 
                 {/* Mouse Wheel */}
                 <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-ui-md bg-ui-header border border-ui-subtle">

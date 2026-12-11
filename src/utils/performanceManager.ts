@@ -21,9 +21,16 @@ import {
   RenderBackend,
   ScratchDiskCompression,
   ViewportResolutionScale,
+  WebkitDmabufMode,
 } from '../types/settings';
 import { isTauriEnvironment } from './tauriEnv';
+import { nativeGpuBackendLabel } from './nativeGpuApi';
 import { t, td } from '../i18n';
+
+/** Renderer name shown before the engine reports its adapter (`Native DX12 Engine` on Windows). */
+export function nativeEngineGenericName(): string {
+  return `Native ${nativeGpuBackendLabel()} Engine`;
+}
 
 export interface GpuAdapterInfo {
   id: string;
@@ -49,6 +56,8 @@ export interface StartupPerformanceConfig {
   desktopGraphicsApi: DesktopGraphicsApi;
   /** Run the DX12 canvas engine on WARP (software, CPU). Missing in configs from older builds. */
   engineSoftwareAdapter?: boolean;
+  /** Linux WebKitGTK DMA-BUF renderer; omitted while `auto` (the host's default). */
+  webkitDmabuf?: WebkitDmabufMode;
   scratchDiskPath: string;
   scratchDiskCompression: ScratchDiskCompression;
   cpuWorkerThreads: number;
@@ -778,6 +787,8 @@ export function buildStartupPerformanceConfig(settings: AppSettings): StartupPer
     scratchDiskPath: settings.scratchDiskPath || '',
     scratchDiskCompression: settings.scratchDiskCompression,
     cpuWorkerThreads: settings.cpuWorkerThreads,
+    // Sent only when changed from `auto`, so other platforms send exactly what they did.
+    ...(settings.webkitDmabufRenderer === 'disable' ? { webkitDmabuf: 'disable' as const } : {}),
   };
 }
 
@@ -863,7 +874,8 @@ class PerformanceManager {
     return (
       powerPreferenceChanged ||
       applied.desktopGraphicsApi !== next.desktopGraphicsApi ||
-      Boolean(applied.engineSoftwareAdapter) !== Boolean(next.engineSoftwareAdapter)
+      Boolean(applied.engineSoftwareAdapter) !== Boolean(next.engineSoftwareAdapter) ||
+      (applied.webkitDmabuf ?? 'auto') !== (next.webkitDmabuf ?? 'auto')
     );
   }
 
@@ -1122,7 +1134,7 @@ class PerformanceManager {
           ? 'canvas2d'
           : 'webgl2',
       rendererName: nativeStats
-        ? 'Native DX12 Engine'
+        ? nativeEngineGenericName()
         : this.config.renderBackend === 'canvas2d'
           ? 'Canvas 2D (CPU)'
           : this.cachedHardwareInfo?.activeWebGl?.renderer || 'WebGL2',

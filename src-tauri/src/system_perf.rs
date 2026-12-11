@@ -29,6 +29,20 @@ pub struct StartupPerformanceConfig {
     pub cpu_worker_threads: usize,        // 0 = auto
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_budget_mb: Option<u64>,
+    /// Linux: WebKitGTK DMA-BUF renderer, "auto" | "disable" (fix for blank or flickering
+    /// windows on NVIDIA + Wayland). Read before the web view exists; the
+    /// `WEBKIT_DISABLE_DMABUF_RENDERER` variable, when set, wins. Omitted from the file while
+    /// "auto", so other platforms' configs are unchanged.
+    #[serde(default = "default_webkit_dmabuf", skip_serializing_if = "is_default_webkit_dmabuf")]
+    pub webkit_dmabuf: String,
+}
+
+fn default_webkit_dmabuf() -> String {
+    "auto".to_string()
+}
+
+fn is_default_webkit_dmabuf(v: &str) -> bool {
+    v == "auto"
 }
 
 impl Default for StartupPerformanceConfig {
@@ -41,6 +55,7 @@ impl Default for StartupPerformanceConfig {
             scratch_disk_compression: "lz4".to_string(),
             cpu_worker_threads: 0,
             vram_budget_mb: None,
+            webkit_dmabuf: default_webkit_dmabuf(),
         }
     }
 }
@@ -211,6 +226,10 @@ fn sanitize_startup_config(mut cfg: StartupPerformanceConfig) -> StartupPerforma
     }
     cfg.cpu_worker_threads = cfg.cpu_worker_threads.min(64);
     cfg.vram_budget_mb = cfg.vram_budget_mb.map(|mb| mb.clamp(64, 8192));
+    cfg.webkit_dmabuf = match cfg.webkit_dmabuf.as_str() {
+        "auto" | "disable" => cfg.webkit_dmabuf,
+        _ => default_webkit_dmabuf(),
+    };
     cfg
 }
 
@@ -1182,6 +1201,23 @@ mod tests {
             classify_gpu_kind("Microsoft Basic Render Driver", "Microsoft"),
             "software"
         );
+    }
+
+    #[test]
+    fn test_webkit_dmabuf_defaults_to_auto_and_stays_out_of_the_file_until_changed() {
+        let default_json = serde_json::to_string(&StartupPerformanceConfig::default()).unwrap();
+        assert!(!default_json.contains("webkitDmabuf"), "{default_json}");
+        // Configs written before the field existed read as "auto".
+        let old: StartupPerformanceConfig = serde_json::from_str(
+            r#"{"gpuPowerPreference":"default","desktopGraphicsApi":"auto","scratchDiskPath":"","scratchDiskCompression":"lz4","cpuWorkerThreads":0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.webkit_dmabuf, "auto");
+        let disabled = StartupPerformanceConfig { webkit_dmabuf: "disable".to_string(), ..Default::default() };
+        let json = serde_json::to_string(&disabled).unwrap();
+        assert!(json.contains(r#""webkitDmabuf":"disable""#), "{json}");
+        let bogus = StartupPerformanceConfig { webkit_dmabuf: "maybe".to_string(), ..Default::default() };
+        assert_eq!(sanitize_startup_config(bogus).webkit_dmabuf, "auto");
     }
 
     #[test]

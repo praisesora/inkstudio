@@ -13,6 +13,7 @@ import {
 } from '../utils/artworkTimeTracker';
 import { useI18n } from '../i18n';
 import { getCanvasTextureLabel } from './CanvasTexturePicker';
+import { nativeGpuBackendLabel } from '../utils/nativeGpuApi';
 
 function rgbToHsv(r: number, g: number, b: number): { h: number; s: number; v: number } {
   const rn = r / 255;
@@ -315,7 +316,7 @@ export const InfoPanel: React.FC<InfoPanelProps> = React.memo(
             </span>
             <span className="font-ui-mono tabular-nums text-ui-primary">
               {memoryStats.backend === 'dx12'
-                ? `DX12 (wgpu)${memoryStats.vramMb > 0 ? ` · ${memoryStats.vramMb} MB` : ''}`
+                ? `${nativeGpuBackendLabel()} (wgpu)${memoryStats.vramMb > 0 ? ` · ${memoryStats.vramMb} MB` : ''}`
                 : memoryStats.backend === 'webgl2'
                   ? `WebGL2${memoryStats.vramMb > 0 ? ` · ${memoryStats.vramMb} MB` : ''}`
                   : t('Canvas 2D (CPU)')}

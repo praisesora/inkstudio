@@ -229,6 +229,27 @@ impl OverlayUi {
         }
     }
 
+    /// A copy of the frame as it is shown (time-lapse capture); `None` while the canvas is
+    /// hidden or no frame arrived yet.
+    pub fn shown_frame(&self) -> Option<super::capture::CanvasLayer> {
+        let view = self.state.lock().map(|s| *s).ok()?;
+        if !view.visible {
+            return None;
+        }
+        let store = self.store.lock().ok()?;
+        if store.width == 0 || store.height == 0 || store.data.is_empty() {
+            return None;
+        }
+        Some(super::capture::CanvasLayer {
+            bgrx: store.data.clone(),
+            width: store.width,
+            height: store.height,
+            stride: store.stride(),
+            viewport: view.viewport,
+            scale: view.scale,
+        })
+    }
+
     /// Puts the web view back where wry had it (tests; at exit the window just closes).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn uninstall(self) {

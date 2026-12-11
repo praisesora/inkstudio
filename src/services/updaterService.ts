@@ -4,6 +4,7 @@ import { isTauriEnvironment } from '../hooks/useMultiplayer';
 import { uiStoreActions, useUiStore } from '../stores/useUiStore';
 import { updaterStoreActions, useUpdaterStore } from '../stores/useUpdaterStore';
 import { t } from '../i18n';
+import { openExternalUrl } from '../utils/externalLinks';
 
 export interface CheckForUpdatesOptions {
   silent?: boolean;
@@ -12,6 +13,39 @@ export interface CheckForUpdatesOptions {
 let pendingUpdate: Update | null = null;
 let isCheckInFlight = false;
 let isDownloadInFlight = false;
+let selfUpdateCapability: Promise<boolean> | null = null;
+
+/** Latest GitHub release, for installations the updater cannot replace (Linux .deb / .rpm). */
+export const GITHUB_RELEASES_LATEST_URL = 'https://github.com/praisesora/inkstudio/releases/latest';
+
+/**
+ * Asks the host once whether the updater may replace this installation (`can_self_update`:
+ * always on Windows, AppImage only on Linux). Older hosts without the command count as `true`,
+ * so the Windows flow never changes.
+ */
+export async function resolveSelfUpdateCapability(): Promise<boolean> {
+  if (!isTauriEnvironment()) {
+    return true;
+  }
+  if (!selfUpdateCapability) {
+    selfUpdateCapability = (async () => {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        return (await invoke<boolean>('can_self_update')) !== false;
+      } catch {
+        return true;
+      }
+    })();
+  }
+  const canSelfUpdate = await selfUpdateCapability;
+  useUpdaterStore.setState({ canSelfUpdate });
+  return canSelfUpdate;
+}
+
+/** Opens the latest GitHub release in the browser (package-manager installs). */
+export async function openReleasesPage(): Promise<void> {
+  await openExternalUrl(GITHUB_RELEASES_LATEST_URL);
+}
 
 function formatErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message.trim()) {
@@ -87,6 +121,7 @@ export async function checkForUpdates(
 
   try {
     await resolveCurrentVersion();
+    await resolveSelfUpdateCapability();
 
     const { check } = await import('@tauri-apps/plugin-updater');
     const update = await check();
@@ -170,6 +205,12 @@ export async function downloadAndInstallUpdate(): Promise<boolean> {
 
   const currentState = useUpdaterStore.getState();
   if (isDownloadInFlight || currentState.status === 'downloading') {
+    return false;
+  }
+
+  // A package-manager install is never overwritten: point at the release instead.
+  if (!(await resolveSelfUpdateCapability())) {
+    await openReleasesPage();
     return false;
   }
 
@@ -319,12 +360,15 @@ export function scheduleStartupUpdateCheck(delayMs = 4500): () => void {
 export async function resetUpdaterService(): Promise<void> {
   isCheckInFlight = false;
   isDownloadInFlight = false;
+  selfUpdateCapability = null;
   await disposePendingUpdate();
   updaterStoreActions.reset();
 }
 
 export const updaterService = {
   resolveCurrentVersion,
+  resolveSelfUpdateCapability,
+  openReleasesPage,
   checkForUpdates,
   downloadAndInstallUpdate,
   skipAvailableVersion,

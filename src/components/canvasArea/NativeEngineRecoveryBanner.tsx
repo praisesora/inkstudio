@@ -10,6 +10,7 @@ import {
 import { performanceManager } from '../../utils/performanceManager';
 import { loadAppSettings, saveAppSettings } from '../../types/settings';
 import { t } from '../../i18n';
+import { isLinuxDesktopApp, nativeGpuBackendLabel } from '../../utils/nativeGpuApi';
 
 interface NativeEngineRecoveryBannerProps {
   nativeActive: boolean;
@@ -75,6 +76,9 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
   }
 
   const isCrash = crashMessage !== null;
+  // Windows keeps its DirectX 12 wording; Linux names its Vulkan renderer.
+  const isLinux = isLinuxDesktopApp();
+  const backendLabel = nativeGpuBackendLabel();
   // Already on the CPU renderer (or legacy WARP): switching again would only replay the failure.
   const alreadySoftware = /basic render|warp|software/i.test(status.adapterName || '');
 
@@ -87,7 +91,11 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
       >
         <div className="flex items-center gap-3 px-4 py-3 rounded-ui-md bg-ui-panel/95 border border-ui-default shadow-xl text-ui-primary text-xs">
           <Loader2 className="w-4 h-4 text-ui-accent animate-spin shrink-0" />
-          <span>{t('Initializing DirectX 12 graphics engine...')}</span>
+          <span>
+            {isLinux
+              ? t('Initializing Vulkan graphics engine...')
+              : t('Initializing DirectX 12 graphics engine...')}
+          </span>
         </div>
       </div>
     );
@@ -138,11 +146,11 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
   const handleCopyDiagnostics = async () => {
     const diagText = [
       isCrash
-        ? 'InkStudio Native DX12 Render Thread Crash'
-        : 'InkStudio Native DX12 Startup Diagnostics',
+        ? `InkStudio Native ${backendLabel} Render Thread Crash`
+        : `InkStudio Native ${backendLabel} Startup Diagnostics`,
       `Active: ${status.active}`,
       `Adapter: ${status.adapterName || 'none'}`,
-      `Backend: ${status.backend || 'DX12'}`,
+      `Backend: ${status.backend || backendLabel}`,
       `Composition: ${status.compositionMode || 'unknown'}`,
       isCrash
         ? `Crash: ${crashMessage}`
@@ -177,7 +185,15 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
                 : t('Graphics Engine Failed to Initialize')}
             </h2>
             <p className="text-xs text-ui-secondary leading-relaxed">
-              {isCrash
+              {isCrash && isLinux
+                ? t(
+                    'The Vulkan canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio. If it keeps happening, CPU Compatibility Mode draws the canvas without the graphics card and avoids GPU driver problems.'
+                  )
+                : isLinux
+                ? t(
+                    'Ink Studio could not start its Vulkan canvas renderer on your graphics driver. Switching to CPU Compatibility Mode draws the canvas on the processor instead and avoids GPU driver or overlay conflicts.'
+                  )
+                : isCrash
                 ? t(
                     'The DirectX 12 canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio. If it keeps happening, CPU Compatibility Mode draws the canvas without the graphics card and avoids GPU driver problems.'
                   )
@@ -192,7 +208,10 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
           <div className="text-ui-warning break-words">
             {isCrash
               ? crashMessage
-              : status.initError || t('DirectX 12 renderer did not become active.')}
+              : status.initError ||
+                (isLinux
+                  ? t('Vulkan renderer did not become active.')
+                  : t('DirectX 12 renderer did not become active.'))}
           </div>
           {status.logPath && (
             <div className="text-ui-muted break-all">

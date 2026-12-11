@@ -16,7 +16,7 @@ import { canvasToScreen, screenToCanvas } from '../utils/canvasUtils';
 import { CanvasDimensions } from '../types/editor';
 import { CanvasNavigationHandle } from '../hooks/useCanvasNavigation';
 import { performanceManager, resolveEffectiveDpr } from '../utils/performanceManager';
-import { INTERFACE_SCALE_APPLIED_EVENT } from '../utils/interfaceScale';
+import { getEffectivePhysicalDpr, INTERFACE_SCALE_APPLIED_EVENT } from '../utils/interfaceScale';
 import {
   Eye,
   EyeOff,
@@ -164,7 +164,7 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
     }
     if (vpWidth <= 0 || vpHeight <= 0) return;
 
-    const rawDpr = window.devicePixelRatio || 1;
+    const rawDpr = getEffectivePhysicalDpr();
     const dpr = resolveEffectiveDpr(rawDpr, performanceManager.getConfig().viewportResolutionScale);
     const targetW = Math.max(1, Math.round(vpWidth * dpr));
     const targetH = Math.max(1, Math.round(vpHeight * dpr));

@@ -38,6 +38,7 @@ import {
   readTauriFileBytes,
 } from '../utils/fileDropImport';
 import { isImeComposing, useI18n } from '../i18n';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 
 export interface ColorSetsPanelProps {
   colorMode?: CanvasColorMode;
@@ -373,7 +374,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
       const isPointInPanel = (pos: { x: number; y: number }): boolean => {
         const el = panelRef.current;
         if (!el) return false;
-        const dpr = window.devicePixelRatio || 1;
+        const dpr = getEffectivePhysicalDpr();
         const x = pos.x / dpr;
         const y = pos.y / dpr;
         const rect = el.getBoundingClientRect();

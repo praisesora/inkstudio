@@ -27,6 +27,7 @@ import {
   TEXT_QUICK_COLORS,
 } from '../utils/textSettings';
 import { isImeComposing, useI18n } from '../i18n';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 
 interface TextEditorOverlayProps {
   x: number;
@@ -158,7 +159,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
 
     const cssW = boxWidth + canvasPad * 2;
     const cssH = boxHeight + canvasPad * 2;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const dpr = getEffectivePhysicalDpr();
     const renderScale = Math.max(1, Math.min(3, dpr * Math.min(2, safeZoom)));
     const pixelW = Math.max(1, Math.round(cssW * renderScale));
     const pixelH = Math.max(1, Math.round(cssH * renderScale));

@@ -760,6 +760,21 @@ fn take_pending_deep_links() -> Vec<String> {
     deep_link::mark_frontend_ready_and_take_pending()
 }
 
+/// Whether the updater may replace this installation itself: always on Windows; on Linux only
+/// an AppImage can (a `.deb` / `.rpm` install belongs to the package manager, so the UI links
+/// to the GitHub release instead).
+#[tauri::command]
+fn can_self_update() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE").is_some_and(|p| !p.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[tauri::command]
 async fn write_allowed_file_binary(
     app: tauri::AppHandle,
@@ -3030,7 +3045,7 @@ pub fn run() {
     // WebKitGTK reads its environment when the first web view is created: decide the
     // DMA-BUF renderer now, before the builder exists.
     #[cfg(target_os = "linux")]
-    native_engine::prepare_linux_webkit_environment(startup_crash_fallback);
+    native_engine::prepare_linux_webkit_environment(startup_crash_fallback, &startup_perf.webkit_dmabuf);
     let startup_gpu_prefs =
         native_engine::gpu_prefs_from_startup_config(&startup_perf, startup_crash_fallback);
     let startup_vram_budget_bytes = system_perf::resolve_initial_vram_budget_bytes(&startup_perf);
@@ -3069,6 +3084,13 @@ pub fn run() {
             if let Err(err) = deep_link::register_windows_url_protocol() {
                 eprintln!("[deep_link] Failed to register inkstudio:// protocol: {}", err);
             }
+            // Linux (AppImage / local builds): XDG handler via `xdg-mime`, off the startup path.
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(|| {
+                if let Err(err) = deep_link::register_linux_url_protocol() {
+                    eprintln!("[deep_link] Failed to register inkstudio:// protocol: {}", err);
+                }
+            });
 
             // Hydrate persisted authorized file paths from previous sessions so Recent Projects
             // saved outside Documents/InkStudio can be reopened directly after app restarts.
@@ -3261,6 +3283,7 @@ pub fn run() {
             write_allowed_file_binary,
             take_pending_open_files,
             take_pending_deep_links,
+            can_self_update,
             recovery_init_session,
             recovery_append_wal_entry,
             recovery_checkpoint,

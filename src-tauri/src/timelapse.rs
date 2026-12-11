@@ -283,6 +283,119 @@ pub fn quality_to_ffmpeg_crf_preset(quality: &str) -> (&'static str, &'static st
     }
 }
 
+/// H.264 / MPEG-4 encoders the export can use, in order of preference. Some distribution
+/// builds (e.g. Fedora's `ffmpeg-free`) ship without `libx264`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEncoder {
+    Libx264,
+    Libopenh264,
+    Mpeg4,
+}
+
+impl VideoEncoder {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub const PREFERENCE: [VideoEncoder; 3] = [VideoEncoder::Libx264, VideoEncoder::Libopenh264, VideoEncoder::Mpeg4];
+
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            VideoEncoder::Libx264 => "libx264",
+            VideoEncoder::Libopenh264 => "libopenh264",
+            VideoEncoder::Mpeg4 => "mpeg4",
+        }
+    }
+}
+
+/// Video encoder names from `ffmpeg -hide_banner -encoders` (rows after the `------` line,
+/// whose flags start with `V`).
+#[cfg_attr(windows, allow(dead_code))]
+pub fn parse_ffmpeg_video_encoders(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("------"))
+        .skip(1)
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let flags = parts.next()?;
+            let name = parts.next()?;
+            flags.starts_with('V').then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// The first encoder of [`VideoEncoder::PREFERENCE`] present in `available`.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn pick_video_encoder(available: &[String]) -> Option<VideoEncoder> {
+    VideoEncoder::PREFERENCE
+        .into_iter()
+        .find(|e| available.iter().any(|a| a == e.ffmpeg_name()))
+}
+
+/// `-c:v` and rate-control arguments for `encoder` at `quality`. libx264 keeps the CRF and
+/// preset it always had; openh264 has no CRF (bitrate from pixels per second) and mpeg4
+/// uses a fixed quantizer.
+pub fn video_encoder_args(encoder: VideoEncoder, quality: &str, width: u32, height: u32, fps: u32) -> Vec<String> {
+    let q = quality.to_ascii_lowercase();
+    let mut args = vec!["-c:v".to_string(), encoder.ffmpeg_name().to_string()];
+    match encoder {
+        VideoEncoder::Libx264 => {
+            let (crf, preset) = quality_to_ffmpeg_crf_preset(&q);
+            args.extend(["-preset".to_string(), preset.to_string(), "-crf".to_string(), crf.to_string()]);
+        }
+        VideoEncoder::Libopenh264 => {
+            let bits_per_pixel = match q.as_str() {
+                "standard" | "low" => 0.08,
+                "ultra" => 0.3,
+                "lossless" | "max" => 0.5,
+                _ => 0.15,
+            };
+            let pixels_per_second = f64::from(width) * f64::from(height) * f64::from(fps.max(1));
+            let bitrate = (pixels_per_second * bits_per_pixel).clamp(1_000_000.0, 100_000_000.0) as u64;
+            args.extend(["-b:v".to_string(), bitrate.to_string()]);
+        }
+        VideoEncoder::Mpeg4 => {
+            let qv = match q.as_str() {
+                "standard" | "low" => "5",
+                "ultra" => "2",
+                "lossless" | "max" => "1",
+                _ => "3",
+            };
+            args.extend(["-q:v".to_string(), qv.to_string()]);
+        }
+    }
+    args
+}
+
+/// Error shown when no usable `ffmpeg` is on `PATH`.
+#[cfg(not(windows))]
+const FFMPEG_MISSING_MESSAGE: &str = "FFmpeg is not installed. Install it with your package manager (for example `sudo apt install ffmpeg` or `sudo dnf install ffmpeg-free`) and try again.";
+
+/// Video encoders of the installed ffmpeg, probed once (a failed probe is retried next time,
+/// so installing ffmpeg while the app runs works).
+#[cfg(not(windows))]
+static FFMPEG_VIDEO_ENCODERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+#[cfg(not(windows))]
+async fn resolve_video_encoder() -> Result<VideoEncoder, String> {
+    let available = match FFMPEG_VIDEO_ENCODERS.get() {
+        Some(list) => list.clone(),
+        None => {
+            let output = Command::new("ffmpeg")
+                .args(["-hide_banner", "-encoders"])
+                .output()
+                .await
+                .map_err(|_| FFMPEG_MISSING_MESSAGE.to_string())?;
+            if !output.status.success() {
+                return Err(FFMPEG_MISSING_MESSAGE.to_string());
+            }
+            let list = parse_ffmpeg_video_encoders(&String::from_utf8_lossy(&output.stdout));
+            FFMPEG_VIDEO_ENCODERS.get_or_init(|| list).clone()
+        }
+    };
+    pick_video_encoder(&available).ok_or_else(|| {
+        "This FFmpeg build has no H.264 or MPEG-4 video encoder (libx264, libopenh264 or mpeg4).".to_string()
+    })
+}
+
 /// Builds the FFmpeg `-vf` / `-filter_complex` expression and output map flag.
 pub fn build_ffmpeg_filtergraph(
     width: u32,
@@ -880,7 +993,21 @@ async fn export_ffmpeg_to_temp_file(
         params.watermark_x,
         params.watermark_y,
     );
-    let (crf, preset) = quality_to_ffmpeg_crf_preset(params.quality);
+    // Windows keeps libx264 as always; elsewhere the first encoder this ffmpeg build has.
+    #[cfg(windows)]
+    let encoder = VideoEncoder::Libx264;
+    #[cfg(not(windows))]
+    let encoder = match resolve_video_encoder().await {
+        Ok(enc) => enc,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&list_path).await;
+            if has_watermark {
+                let _ = tokio::fs::remove_file(&wm_path).await;
+            }
+            return Err(e);
+        }
+    };
+    let encoder_args = video_encoder_args(encoder, params.quality, safe_w, safe_h, safe_fps);
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -900,15 +1027,9 @@ async fn export_ffmpeg_to_temp_file(
     } else {
         cmd.args(["-vf", &filter_expr]);
     }
+    cmd.args(["-r", &safe_fps.to_string()]);
+    cmd.args(&encoder_args);
     cmd.args([
-        "-r",
-        &safe_fps.to_string(),
-        "-c:v",
-        "libx264",
-        "-preset",
-        preset,
-        "-crf",
-        crf,
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -1217,7 +1338,18 @@ pub async fn capture_app_window(
             .await
             .map_err(|e| format!("App window capture worker failed: {}", e))?
     }
-    #[cfg(not(target_os = "windows"))]
+    // WebKit snapshot of the UI composited over the canvas frame: no ScreenCast portal prompt.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || {
+            let (w, h, bgra) = crate::native_engine::capture_linux_app_window()?;
+            downscale_bgra_to_packed_rgba(&bgra, w, h, max_dim)
+        })
+        .await
+        .map_err(|e| format!("App window capture worker failed: {}", e))?
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, max_dim);
         Err("Native app window capture is not supported on this platform".to_string())
@@ -1311,6 +1443,43 @@ mod tests {
         assert!(complex3);
         assert!(expr3.contains("boxblur=20:2"));
         assert!(expr3.contains("overlay=24:32:format=auto[out]"));
+    }
+
+    #[test]
+    fn test_ffmpeg_encoder_listing_parse_and_fallback_order() {
+        let listing = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V....D libopenh264          OpenH264 H.264 / AVC (codec h264)\n V..... mpeg4                MPEG-4 part 2\n A....D aac                  AAC (Advanced Audio Coding)\n";
+        let names = parse_ffmpeg_video_encoders(listing);
+        assert_eq!(names, vec!["libopenh264".to_string(), "mpeg4".to_string()], "legend rows and audio skipped");
+        assert_eq!(pick_video_encoder(&names), Some(VideoEncoder::Libopenh264));
+
+        let all = vec!["mpeg4".to_string(), "libx264".to_string(), "libopenh264".to_string()];
+        assert_eq!(pick_video_encoder(&all), Some(VideoEncoder::Libx264));
+        assert_eq!(pick_video_encoder(&["mpeg4".to_string()]), Some(VideoEncoder::Mpeg4));
+        assert_eq!(pick_video_encoder(&["libvpx".to_string()]), None);
+        assert!(parse_ffmpeg_video_encoders("").is_empty());
+    }
+
+    #[test]
+    fn test_video_encoder_args_keep_libx264_and_map_quality_for_fallbacks() {
+        // libx264: exactly the arguments the export always used.
+        assert_eq!(
+            video_encoder_args(VideoEncoder::Libx264, "high", 1920, 1080, 30),
+            vec!["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+        );
+        assert_eq!(
+            video_encoder_args(VideoEncoder::Libx264, "Standard", 1920, 1080, 30),
+            vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"]
+        );
+        // openh264: bitrate from pixels per second, clamped.
+        assert_eq!(
+            video_encoder_args(VideoEncoder::Libopenh264, "high", 1920, 1080, 30),
+            vec!["-c:v", "libopenh264", "-b:v", "9331200"]
+        );
+        assert_eq!(video_encoder_args(VideoEncoder::Libopenh264, "standard", 64, 64, 1)[3], "1000000");
+        assert_eq!(
+            video_encoder_args(VideoEncoder::Mpeg4, "ultra", 1920, 1080, 30),
+            vec!["-c:v", "mpeg4", "-q:v", "2"]
+        );
     }
 
     #[test]

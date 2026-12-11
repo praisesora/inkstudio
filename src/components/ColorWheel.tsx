@@ -12,6 +12,7 @@ import {
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from '../utils/safeStorage';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { useI18n } from '../i18n';
+import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 
 export const COLOR_WHEEL_MODE_STORAGE_KEY = 'ink_color_wheel_mode';
 
@@ -218,7 +219,7 @@ export const ColorWheel: React.FC<ColorWheelProps> = ({
   const sqX = cx - squareSize / 2;
   const sqY = cy - squareSize / 2;
 
-  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const dpr = getEffectivePhysicalDpr();
 
   const handleColorChange = useCallback(
     (newHsv: HSV, commitToRecent = false) => {

@@ -224,6 +224,8 @@ export const DEFAULT_PRESSURE_CURVE_SETTINGS: PressureCurveSettings = {
 export type RenderBackend = 'auto' | 'webgl2' | 'canvas2d';
 export type GpuPowerPreference = 'high-performance' | 'low-power' | 'default';
 export type DesktopGraphicsApi = 'auto' | 'd3d11' | 'vulkan' | 'gl' | 'warp';
+/** Linux (WebKitGTK) DMA-BUF renderer: `disable` fixes blank windows on NVIDIA + Wayland. */
+export type WebkitDmabufMode = 'auto' | 'disable';
 export type GpuTexturePoolPreset = 'low' | 'balanced' | 'high' | 'ultra';
 export type ViewportResolutionScale = 'native' | 'capped-2x' | '1x' | '0.75x';
 export type CanvasFilteringQuality = 'auto' | 'smooth' | 'pixelated';
@@ -318,6 +320,8 @@ export interface AppSettings {
   renderBackend: RenderBackend;
   gpuPowerPreference: GpuPowerPreference;
   desktopGraphicsApi: DesktopGraphicsApi;
+  /** Linux only: WebKitGTK DMA-BUF renderer (applied at the next start). */
+  webkitDmabufRenderer: WebkitDmabufMode;
   gpuBrushAcceleration: boolean;
   gpuTexturePoolPreset: GpuTexturePoolPreset;
   layerStackCaching: boolean;
@@ -392,6 +396,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   renderBackend: 'auto',
   gpuPowerPreference: 'high-performance',
   desktopGraphicsApi: 'auto',
+  webkitDmabufRenderer: 'auto',
   gpuBrushAcceleration: true,
   gpuTexturePoolPreset: 'balanced',
   layerStackCaching: true,
@@ -716,6 +721,8 @@ export function loadAppSettings(): AppSettings {
           ? 'auto'
           : parsed.desktopGraphicsApi
         : DEFAULT_APP_SETTINGS.desktopGraphicsApi;
+      const validWebkitDmabufRenderer: WebkitDmabufMode =
+        parsed.webkitDmabufRenderer === 'disable' ? 'disable' : 'auto';
       const validGpuBrushAcceleration: boolean =
         typeof parsed.gpuBrushAcceleration === 'boolean'
           ? parsed.gpuBrushAcceleration
@@ -855,6 +862,7 @@ export function loadAppSettings(): AppSettings {
         renderBackend: validRenderBackend,
         gpuPowerPreference: validGpuPowerPreference,
         desktopGraphicsApi: validDesktopGraphicsApi,
+        webkitDmabufRenderer: validWebkitDmabufRenderer,
         gpuBrushAcceleration: validGpuBrushAcceleration,
         gpuTexturePoolPreset: validGpuTexturePoolPreset,
         layerStackCaching: validLayerStackCaching,

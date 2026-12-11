@@ -32,6 +32,7 @@ import { ROTATE_CURSOR_CSS } from '../hooks/useCanvasNavigation';
 import { resolvePointerModifierAction } from '../utils/shortcutManager';
 import { useUiStore } from '../stores';
 import { useI18n } from '../i18n';
+import { meshWarpNeedsGpuMessage } from '../utils/nativeGpuApi';
 
 export interface TransformOverlayProps {
   session: TransformSession;
@@ -488,7 +489,7 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
         .catch((err) => {
           if (isCpuCompatibilityModeError(err)) {
             dispatchActionToast(
-              t('Mesh, Puppet and Cage warps need the graphics card (DirectX 12). In CPU Compatibility Mode use Free Transform or Perspective.'),
+              meshWarpNeedsGpuMessage(),
               'tool'
             );
           }

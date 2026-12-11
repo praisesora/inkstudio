@@ -55,6 +55,7 @@ import {
 import { documentStoreActions, useDocumentStore, useToolStore } from '../../stores';
 import { multiplayerService } from '../../services/multiplayerService';
 import { t } from '../../i18n';
+import { meshWarpNeedsGpuMessage } from '../../utils/nativeGpuApi';
 import { PushHistoryStepFn } from './types';
 
 export function nativeTransformSnapshotToSession(
@@ -620,7 +621,7 @@ export function useSelectionTools({
           console.warn('[NativeTransform] begin failed:', err);
           showToast(
             isCpuCompatibilityModeError(err)
-              ? t('Mesh, Puppet and Cage warps need the graphics card (DirectX 12). In CPU Compatibility Mode use Free Transform or Perspective.')
+              ? meshWarpNeedsGpuMessage()
               : t('Nothing to transform on selected layer')
           );
         });
