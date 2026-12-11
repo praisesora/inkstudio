@@ -62,6 +62,12 @@ check_tree() { # <label> <extracted root>: binary, desktop entry, MIME file, ico
   compgen -G "$root/usr/share/icons/hicolor/*/apps/$bin.png" > /dev/null && pass "$label: hicolor icons" || fail "$label: no hicolor icons"
 }
 
+check_only_app_binary() { # <label> <extracted root>: usr/bin holds the app and nothing else
+  local label=$1 root=$2 extra
+  extra=$(find "$root/usr/bin" -mindepth 1 ! -name "$bin" -printf '%f ' 2>/dev/null)
+  [ -z "$extra" ] && pass "$label: usr/bin holds only $bin" || fail "$label: unexpected files in usr/bin: $extra"
+}
+
 check_depends() { # <label> <jq path> <actual list, one per line>
   local label=$1 path=$2 actual=$3 dep
   while IFS= read -r dep; do
@@ -77,6 +83,7 @@ if deb=$(one_file "$bundle_dir/deb" '*.deb'); then
   echo "  $(basename "$deb") ($(stat -c %s "$deb") bytes)"
   dpkg-deb -x "$deb" "$work/deb"
   check_tree deb "$work/deb"
+  check_only_app_binary deb "$work/deb"
   check_depends deb .bundle.linux.deb.depends "$(dpkg-deb -f "$deb" Depends | tr ',' '\n' | sed 's/^ *//; s/ *$//; s/ *(.*)$//')"
   recommends=$(dpkg-deb -f "$deb" Recommends | tr ',' '\n' | sed 's/^ *//; s/ *$//')
   grep -qxF ffmpeg <<< "$recommends" && pass "deb recommends ffmpeg" || fail "deb: Recommends lacks ffmpeg (have: $recommends)"
@@ -106,6 +113,7 @@ if rpm_file=$(one_file "$bundle_dir/rpm" '*.rpm'); then
     fi
   fi
   check_tree rpm "$work/rpm"
+  check_only_app_binary rpm "$work/rpm"
   check_depends rpm .bundle.linux.rpm.depends "$(rpm -qp --requires "$rpm_file" 2>/dev/null | sed 's/ *$//')"
 else
   fail "expected exactly one .rpm in $bundle_dir/rpm, found $rpm_file"
