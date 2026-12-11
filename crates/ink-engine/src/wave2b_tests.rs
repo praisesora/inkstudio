@@ -1401,11 +1401,13 @@ fn test_wave2b_native_symmetry_rulers_and_pull_string_tether_dx12() {
         "Radial(6) + PullString stroke must commit cleanly"
     );
 
-    // Verify all 6 rotational arms at radius 100 around (256, 256) received pigment!
+    // Verify all 6 rotational arms received pigment. Sample mid-stroke (radius 110; pull-string
+    // ends this short arm near radius 117): the default pressure brush starts with a pointed
+    // tip, so the touchdown pixel itself is only partly covered.
     for k in 0..6 {
         let ang = (k as f32) * std::f32::consts::TAU / 6.0;
-        let rx = (256.0 + 100.0 * ang.cos()).round() as i32;
-        let ry = (256.0 + 100.0 * ang.sin()).round() as i32;
+        let rx = (256.0 + 110.0 * ang.cos()).round() as i32;
+        let ry = (256.0 + 110.0 * ang.sin()).round() as i32;
         let px = read_active_layer_pixel(&handle, rx, ry);
         assert!(
             px[3] > 150,

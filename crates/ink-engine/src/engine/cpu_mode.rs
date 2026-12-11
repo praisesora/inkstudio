@@ -864,6 +864,7 @@ impl EngineThreadState {
             if let Some(s) = self.cpu.as_mut().and_then(|c| c.stroke.as_mut()) {
                 s.reset_accumulation();
             }
+            self.active_stroke_dabs = dabs.len() as u64;
             let newly = self.cpu_stamp_dabs(&dabs);
             self.perf_counters.stamp_dispatches.fetch_add(1, Ordering::Relaxed);
             self.capture_cow_before_tiles(&mut active, &newly);

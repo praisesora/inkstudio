@@ -192,6 +192,7 @@ pub fn render_scratchpad_preview_rgba8(
             post_correction: b.post_correction,
             smoothing: b.smoothing,
             enable_flick_taper: b.enable_flick_taper,
+            natural_pressure_tips: b.natural_pressure_tips(),
             zoom: 1.0,
             straight_ruler: None,
             perspective_ruler: None,

@@ -1453,11 +1453,27 @@ impl NativeBrushConfig {
         })
     }
 
+    /// Pressure-driven pointed tips for line-art stamp brushes whose size follows pressure: the
+    /// touchdown pressure ramps in over distance and the pen-up release is reshaped into a point
+    /// (see `StrokePipelineConfig::natural_pressure_tips`). Brushes with their own Starting /
+    /// Ending taper or speed flick taper keep those instead; paint simulations are left alone.
+    pub fn natural_pressure_tips(&self) -> bool {
+        self.use_pressure
+            && self.min_size_factor <= 0.25
+            && !self.enable_flick_taper
+            && !self.taper.as_ref().is_some_and(|t| t.is_active())
+            && !self.is_natural_paint_brush()
+            && !self.is_color_mixing_stamp_brush()
+            && !self.is_ribbon_brush()
+    }
+
     /// True if finalizing the stroke requires re-rasterizing the full finalized spline
-    /// (when CSP Post-Correction > 0 or Ending Taper `useOut` is enabled).
+    /// (when CSP Post-Correction > 0, Ending Taper `useOut` is enabled, or the pen-up tip is
+    /// reshaped by [`Self::natural_pressure_tips`]).
     #[inline]
     pub fn requires_finalize_reraster(&self) -> bool {
-        self.post_correction > 0
+        self.natural_pressure_tips()
+            || self.post_correction > 0
             || self
                 .taper
                 .as_ref()

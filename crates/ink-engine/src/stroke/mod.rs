@@ -13,6 +13,7 @@
 //! - `prediction.rs`: Ephemeral speculative stroke head prediction rendered natively in `wgpu`.
 
 pub mod curves;
+mod pen_trace;
 pub mod prediction;
 pub mod rulers;
 pub mod spline;
@@ -154,6 +155,10 @@ pub struct StrokePipelineConfig {
     pub post_correction: u8,
     pub smoothing: bool,
     pub enable_flick_taper: bool,
+    /// Pressure-driven pointed tips for line-art brushes (see [`NativeStrokePipeline`] tip shaping):
+    /// pressure built up while the pen rests at touchdown ramps in over a length proportional to
+    /// the line width, and the release at pen-up is reshaped into a tapered point.
+    pub natural_pressure_tips: bool,
     pub zoom: f64,
     pub straight_ruler: Option<StraightRulerConfig>,
     pub perspective_ruler: Option<PerspectiveRulerConfig>,
@@ -178,6 +183,7 @@ impl Default for StrokePipelineConfig {
             post_correction: 0,
             smoothing: true,
             enable_flick_taper: false,
+            natural_pressure_tips: false,
             zoom: 1.0,
             straight_ruler: None,
             perspective_ruler: None,
@@ -210,6 +216,8 @@ pub struct NativeStrokePipeline {
     ruler: ActiveRulerSession,
     committed_points: Vec<StrokePoint>,
     last_timestamp_ms: f64,
+    tips: TipShaping,
+    pen_trace: Option<String>,
 }
 
 impl Default for NativeStrokePipeline {
@@ -230,6 +238,8 @@ impl NativeStrokePipeline {
             ruler: ActiveRulerSession::None,
             committed_points: Vec::with_capacity(256),
             last_timestamp_ms: 0.0,
+            pen_trace: None,
+            tips: TipShaping::default(),
         }
     }
 
@@ -268,6 +278,7 @@ impl NativeStrokePipeline {
         self.ruler = ActiveRulerSession::None;
         self.committed_points.clear();
         self.last_timestamp_ms = 0.0;
+        self.tips = TipShaping::default();
     }
 
     #[inline]
@@ -279,6 +290,70 @@ impl NativeStrokePipeline {
                 .global_pressure_curve
                 .evaluate_raw(raw_pressure, self.config.global_pressure_lut.as_ref())
         }
+    }
+
+    /// Calibrated pressure and width of an emitted sample, with the stroke-start tip ramp applied
+    /// when [`StrokePipelineConfig::natural_pressure_tips`] is on.
+    fn eval_shaped_pressure_and_width(
+        &mut self,
+        x: f64,
+        y: f64,
+        timestamp_ms: f64,
+        stabilized_pressure: f32,
+    ) -> (f32, f32) {
+        let (cal_p, width) = self.eval_calibrated_pressure_and_width(stabilized_pressure);
+        if !self.config.natural_pressure_tips || !self.config.use_pressure {
+            return (cal_p, width);
+        }
+        let env = self
+            .tips
+            .start_envelope(x, y, timestamp_ms, cal_p, width, self.config.base_size);
+        if env >= 1.0 {
+            return (cal_p, width);
+        }
+        let shaped = cal_p * env;
+        (shaped, self.width_for_calibrated(shaped))
+    }
+
+    /// While the entry ramp is still running and the pen rests (the stabilizer emits nothing),
+    /// keeps swelling the last knot as the ramp's hold time advances, so a press-and-hold dot
+    /// grows live instead of only at pen-up.
+    fn grow_resting_entry_dot(&mut self, timestamp_ms: f64, pressure: f32) -> PipelineStepOutput {
+        if !self.config.natural_pressure_tips || !self.config.use_pressure || self.tips.done {
+            return PipelineStepOutput::default();
+        }
+        let Some(&last) = self.committed_points.last() else {
+            return PipelineStepOutput::default();
+        };
+        let (cal_p, width) =
+            self.eval_shaped_pressure_and_width(last.x, last.y, timestamp_ms, pressure);
+        if width <= last.width + 0.01 * self.config.base_size.max(1.0) {
+            return PipelineStepOutput::default();
+        }
+        let mut pt = last;
+        pt.pressure = cal_p;
+        pt.width = width;
+        pt.timestamp_ms = timestamp_ms;
+        if let Some(l) = self.committed_points.last_mut() {
+            *l = pt;
+        }
+        self.spline.update_last_knot_pressure(pt);
+        PipelineStepOutput {
+            sealed_segments: Vec::new(),
+            initial_point: Some(pt),
+            finalized_points: None,
+        }
+    }
+
+    fn width_for_calibrated(&self, cal_p: f32) -> f32 {
+        calculate_stroke_width(
+            cal_p,
+            self.config.base_size,
+            self.config.use_pressure,
+            self.config.min_size_factor,
+            1.0,
+            self.config.brush_pressure_lut.as_ref(),
+        )
     }
 
     #[inline]
@@ -318,6 +393,7 @@ impl NativeStrokePipeline {
         self.config = config;
         self.active = true;
         self.committed_points.clear();
+        self.tips = TipShaping::default();
         self.spline = SplineGenerator::new(if self.config.smoothing { 0.0 } else { 1.0 });
 
         self.ruler = ActiveRulerSession::begin(
@@ -351,11 +427,35 @@ impl NativeStrokePipeline {
         })
         .with_mode(eff_mode, self.pull_string_radius);
 
+        self.pen_trace = pen_trace::start(format_args!(
+            "zoom={} size={} min={} stab={} mode={:?} ps={} sharp={} smooth={}",
+            self.config.zoom,
+            self.config.base_size,
+            self.config.min_size_factor,
+            eff_stab,
+            eff_mode,
+            self.config.pressure_smoothing,
+            self.config.sharp_corners,
+            self.config.smoothing
+        ));
         let gp = self.eval_global_pressure(raw_pressure);
+        pen_trace::sample(
+            &mut self.pen_trace,
+            'B',
+            doc_x,
+            doc_y,
+            raw_pressure,
+            gp,
+            tilt_x,
+            tilt_y,
+            twist,
+            timestamp_ms,
+        );
         let sample = self
             .stabilizer
             .process(sx, sy, gp, tilt_x, tilt_y, twist, timestamp_ms);
-        let (cal_p, width) = self.eval_calibrated_pressure_and_width(sample.pressure);
+        let (cal_p, width) =
+            self.eval_shaped_pressure_and_width(sample.x, sample.y, timestamp_ms, sample.pressure);
         let pt = StrokePoint {
             x: sample.x,
             y: sample.y,
@@ -408,17 +508,30 @@ impl NativeStrokePipeline {
         }
         let (sx, sy) = self.ruler.snap(doc_x, doc_y, alt_override);
         let gp = self.eval_global_pressure(raw_pressure);
+        pen_trace::sample(
+            &mut self.pen_trace,
+            'M',
+            doc_x,
+            doc_y,
+            raw_pressure,
+            gp,
+            tilt_x,
+            tilt_y,
+            twist,
+            timestamp_ms,
+        );
         let sample = self
             .stabilizer
             .process(sx, sy, gp, tilt_x, tilt_y, twist, timestamp_ms);
         self.last_timestamp_ms = timestamp_ms;
 
         if !sample.should_emit {
-            return PipelineStepOutput::default();
+            return self.grow_resting_entry_dot(timestamp_ms, sample.pressure);
         }
 
         let mut sealed_segments = Vec::new();
-        let (cal_p, width) = self.eval_calibrated_pressure_and_width(sample.pressure);
+        let (cal_p, width) =
+            self.eval_shaped_pressure_and_width(sample.x, sample.y, timestamp_ms, sample.pressure);
 
         // Stationary press-and-swell: update last knot's pressure/width in place and surface as
         // a stationary stamp update so pressing harder without moving swells the dot cleanly.
@@ -547,7 +660,8 @@ impl NativeStrokePipeline {
         // 1. Flush full stabilizer catch-up tail to exact lift coordinate
         let catchup = self.stabilizer.flush_catch_up(lift_timestamp_ms);
         for s in catchup {
-            let (cal_p, width) = self.eval_calibrated_pressure_and_width(s.pressure);
+            let (cal_p, width) =
+                self.eval_shaped_pressure_and_width(s.x, s.y, s.timestamp_ms, s.pressure);
             let pt = StrokePoint {
                 x: s.x,
                 y: s.y,
@@ -601,7 +715,34 @@ impl NativeStrokePipeline {
         } else {
             self.committed_points.clone()
         };
+        let mut finalized = finalized;
+        if self.config.natural_pressure_tips && self.config.use_pressure {
+            let cfg = &self.config;
+            shape_release_tip(&mut finalized, self.tips.peak_pressure, self.tips.d_ref, |p| {
+                calculate_stroke_width(
+                    p,
+                    cfg.base_size,
+                    cfg.use_pressure,
+                    cfg.min_size_factor,
+                    1.0,
+                    cfg.brush_pressure_lut.as_ref(),
+                )
+            });
+        }
 
+        pen_trace::sample(
+            &mut self.pen_trace,
+            'E',
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            lift_timestamp_ms,
+        );
+        pen_trace::finish(&mut self.pen_trace, &finalized);
         self.active = false;
         PipelineStepOutput {
             sealed_segments,
@@ -609,6 +750,238 @@ impl NativeStrokePipeline {
             finalized_points: Some(finalized),
         }
     }
+}
+
+// =============================================================================
+// Pressure-driven pointed tips (`StrokePipelineConfig::natural_pressure_tips`)
+// =============================================================================
+
+/// Start tip length, in line widths: pressure built up at touchdown reaches full strength after
+/// travelling this many widths (CSP-style long, needle-sharp entry).
+const TIP_IN_WIDTHS: f32 = 6.0;
+/// Release tip length, in line widths, over which the pen-up is reshaped into a point.
+const TIP_OUT_WIDTHS: f32 = 5.0;
+/// Time also advances the entry ramp (after [`TIP_IN_GRACE_MS`]), so press-and-hold dots still
+/// swell in full.
+const TIP_IN_HOLD_MS: f64 = 400.0;
+/// The usual pressure build-up while the pen settles at touchdown (~50-100 ms) never thickens
+/// the start on its own.
+const TIP_IN_GRACE_MS: f64 = 150.0;
+/// Floor for the entry ramp reference width as a share of the brush size, so the near-zero
+/// width at touchdown cannot shrink the ramp to a few pixels before the real width is known.
+const TIP_IN_MIN_SIZE_SHARE: f32 = 0.15;
+/// Neither tip may take more than this share of the stroke, so short flicks keep a body.
+const TIP_MAX_STROKE_SHARE: f32 = 0.45;
+/// Length of the stroke end, in line widths, in which a lift-off curl is replaced by the
+/// line's own continuation.
+const TIP_CURL_ZONE_WIDTHS: f32 = 5.0;
+/// Most the continued tip may keep turning (radians, ~11 deg).
+const TIP_CURL_MAX_TURN_RAD: f64 = 0.2;
+
+/// Ease-out ramp `0 -> 1` with a sharp (linear) start and a seamless (zero-slope) join.
+#[inline]
+fn tip_ramp(u: f32) -> f32 {
+    let v = 1.0 - u.clamp(0.0, 1.0);
+    1.0 - v * v
+}
+
+/// Per-stroke state of the entry ramp.
+#[derive(Debug, Clone, Copy, Default)]
+struct TipShaping {
+    /// Ramp progress `0..1`, advanced by distance (in widths) and by resting time.
+    u: f32,
+    /// Distance part of the ramp progress.
+    u_dist: f32,
+    t0: Option<f64>,
+    done: bool,
+    last: Option<(f64, f64)>,
+    /// Widest un-shaped line width seen so far (canvas px).
+    d_ref: f32,
+    /// Strongest un-shaped calibrated pressure seen so far.
+    peak_pressure: f32,
+}
+
+impl TipShaping {
+    /// Returns the entry-ramp multiplier for a sample at `(x, y, t)` whose un-shaped calibrated
+    /// pressure and width are `cal_p` / `width`.
+    fn start_envelope(
+        &mut self,
+        x: f64,
+        y: f64,
+        t: f64,
+        cal_p: f32,
+        width: f32,
+        base_size: f32,
+    ) -> f32 {
+        self.peak_pressure = self.peak_pressure.max(cal_p);
+        self.d_ref = self.d_ref.max(width);
+        if self.done {
+            return 1.0;
+        }
+        if let Some((lx, ly)) = self.last {
+            let ds = (x - lx).hypot(y - ly) as f32;
+            let ref_w = self.d_ref.max(TIP_IN_MIN_SIZE_SHARE * base_size);
+            let span = (TIP_IN_WIDTHS * ref_w).max(1.0);
+            self.u_dist += ds / span;
+        }
+        let t0 = *self.t0.get_or_insert(t);
+        let held = ((t - t0 - TIP_IN_GRACE_MS) / TIP_IN_HOLD_MS).max(0.0) as f32;
+        self.u = self.u_dist + held;
+        self.last = Some((x, y));
+        if self.u >= 1.0 {
+            self.done = true;
+            return 1.0;
+        }
+        tip_ramp(self.u)
+    }
+}
+
+/// Reshapes the end of a finished stroke so the release ends in a point instead of the blunt
+/// cap left by the last contact sample (tablets stop reporting at ~20% of working pressure).
+/// The last `TIP_OUT_WIDTHS` line widths follow the held pressure times an ease-out ramp that
+/// reaches zero exactly at the lift point; a stroke shorter than half a width is a tap and is
+/// restored to a full dot instead.
+fn shape_release_tip(
+    points: &mut [StrokePoint],
+    peak_pressure: f32,
+    d_ref: f32,
+    width_of: impl Fn(f32) -> f32,
+) {
+    let n = points.len();
+    if n < 1 {
+        return;
+    }
+    let mut arc = Vec::with_capacity(n);
+    let mut s = 0.0f64;
+    arc.push(0.0f64);
+    for i in 1..n {
+        s += (points[i].x - points[i - 1].x).hypot(points[i].y - points[i - 1].y);
+        arc.push(s);
+    }
+    let total = s as f32;
+    let w_all = points.iter().fold(0.0f32, |m, p| m.max(p.width));
+
+    // A tap: nothing to taper, so show the dot at the pressure the pen actually reached.
+    if total < 0.5 * w_all.max(d_ref) {
+        for p in points.iter_mut() {
+            if p.pressure < peak_pressure {
+                p.pressure = peak_pressure;
+                p.width = width_of(peak_pressure);
+            }
+        }
+        return;
+    }
+
+    // Width of the line just before the release (two fixed-point passes over the end zone).
+    let mut w_end = w_all;
+    for _ in 0..2 {
+        let zone = (TIP_OUT_WIDTHS * w_end) as f64;
+        w_end = points
+            .iter()
+            .zip(&arc)
+            .filter(|(_, &a)| s - a <= zone)
+            .fold(0.0f32, |m, (p, _)| m.max(p.width));
+    }
+    let span = (TIP_OUT_WIDTHS * w_end).min(TIP_MAX_STROKE_SHARE * total);
+    if span <= 1e-3 {
+        return;
+    }
+
+    if straighten_release_curl(points, &arc, w_end) {
+        s = 0.0;
+        for i in 1..n {
+            s += (points[i].x - points[i - 1].x).hypot(points[i].y - points[i - 1].y);
+            arc[i] = s;
+        }
+    }
+
+    let mut held = 0.0f32;
+    for (p, &a) in points.iter_mut().zip(&arc) {
+        let d = (s - a) as f32;
+        if d >= span {
+            continue;
+        }
+        held = held.max(p.pressure);
+        let shaped = held * tip_ramp(d / span);
+        p.pressure = shaped;
+        p.width = width_of(shaped);
+    }
+}
+
+/// Removes the lift-off curl: as the hand lifts, the pen swings sideways or back over the last
+/// samples while the pressure collapses, which would draw a hook on the pointed tip. From where
+/// the final pressure decline starts (within the last [`TIP_CURL_ZONE_WIDTHS`] line widths) the
+/// tip instead continues the line itself: same heading and same curvature the line had just
+/// before the release, for as far as the pen still travelled forward. A straight line ends in a
+/// straight needle, an arc keeps arcing. Returns `true` if any point moved.
+fn straighten_release_curl(points: &mut [StrokePoint], arc: &[f64], w_end: f32) -> bool {
+    let n = points.len();
+    if n < 3 {
+        return false;
+    }
+    let w = (w_end as f64).max(1e-3);
+    let total = arc[n - 1];
+    let zone = TIP_CURL_ZONE_WIDTHS as f64 * w;
+    let zone_start = arc.iter().position(|&a| total - a <= zone).unwrap_or(n - 1);
+    // Start of the final pressure decline (allowing tiny jitter), but not before the zone.
+    let mut r = n - 1;
+    while r > zone_start && points[r - 1].pressure + 0.002 >= points[r].pressure {
+        r -= 1;
+    }
+    if r == 0 || r >= n - 1 || points[n - 1].pressure > 0.6 * points[r].pressure {
+        return false; // no real release at the end
+    }
+
+    // Heading and curvature of the line over the last ~2 widths before the release.
+    let at_or_before = |a: f64| arc[..=r].iter().rposition(|&x| x <= a).unwrap_or(0);
+    let i0 = at_or_before(arc[r] - 2.0 * w);
+    let i1 = at_or_before(arc[r] - 1.0 * w).max(i0);
+    let dir = |a: usize, b: usize| {
+        let (dx, dy) = (points[b].x - points[a].x, points[b].y - points[a].y);
+        let len = dx.hypot(dy);
+        (len > 1e-6).then(|| (dy.atan2(dx), len))
+    };
+    let Some((th2, len2)) = dir(i1, r).or_else(|| dir(i0, r)) else {
+        return false;
+    };
+    let mut kappa = match (i0 < i1).then(|| dir(i0, i1)).flatten() {
+        Some((th1, len1)) => {
+            let turn = (th2 - th1 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI;
+            turn / (0.5 * (len1 + len2)).max(1e-6)
+        }
+        None => 0.0,
+    };
+    // Tangent at the release start (the chord direction lags it by half the chord's turn).
+    let theta0 = th2 + kappa * 0.5 * len2;
+
+    // Tip length: how far the pen still went forward along the line.
+    let (ox, oy) = (points[r].x, points[r].y);
+    let tip_arc = (arc[n - 1] - arc[r]).max(1e-9);
+    let fwd = (points[n - 1].x - ox) * theta0.cos() + (points[n - 1].y - oy) * theta0.sin();
+    let len = fwd.clamp(0.0, tip_arc);
+    // Never curl the tip itself by more than ~45 deg, however tight the line was turning.
+    if kappa.abs() * len > TIP_CURL_MAX_TURN_RAD {
+        kappa = kappa.signum() * TIP_CURL_MAX_TURN_RAD / len.max(1e-9);
+    }
+
+    let mut moved = false;
+    for i in (r + 1)..n {
+        let s = len * ((arc[i] - arc[r]) / tip_arc).clamp(0.0, 1.0);
+        let (nx, ny) = if kappa.abs() < 1e-9 {
+            (ox + s * theta0.cos(), oy + s * theta0.sin())
+        } else {
+            let th = theta0 + kappa * s;
+            (
+                ox + (th.sin() - theta0.sin()) / kappa,
+                oy - (th.cos() - theta0.cos()) / kappa,
+            )
+        };
+        moved |= (nx - points[i].x).abs() + (ny - points[i].y).abs() > 1e-6;
+        points[i].x = nx;
+        points[i].y = ny;
+    }
+    moved
 }
 
 // =============================================================================

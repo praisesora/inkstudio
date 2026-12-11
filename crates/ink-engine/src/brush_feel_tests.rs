@@ -2057,3 +2057,535 @@ fn brush_feel_sharp_corner_snaps_without_backtrack_hook_across_zooms() {
         );
     }
 }
+
+// -----------------------------------------------------------------------------------------
+// Stroke ends follow the real pressure release ("shoelace" end regression)
+// -----------------------------------------------------------------------------------------
+
+/// Pressure the pen really had at `(x, y)`: projects onto the raw trace polyline and
+/// interpolates the raw pressure there.
+fn true_pressure_at(trace: &[(f64, f64, f32, f64)], x: f64, y: f64) -> f32 {
+    let mut best = (f64::MAX, trace[0].2);
+    for w in trace.windows(2) {
+        let (ax, ay, ap, _) = w[0];
+        let (bx, by, bp, _) = w[1];
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-12 {
+            (((x - ax) * dx + (y - ay) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (px, py) = (ax + dx * t, ay + dy * t);
+        let d2 = (x - px).powi(2) + (y - py).powi(2);
+        if d2 < best.0 {
+            best = (d2, ap + (bp - ap) * t as f32);
+        }
+    }
+    best.1
+}
+
+/// Straight downward hatch at 266 Hz: 60 body samples at 1.4 px/sample-ms, then `tail`
+/// `(speed px/ms, pressure)` samples while the pen lifts.
+fn hatch_with_lift(tail: &[(f64, f32)]) -> Vec<(f64, f64, f32, f64)> {
+    let dt = 1000.0 / 266.0;
+    let mut out = Vec::new();
+    let mut y = 40.0;
+    let mut push = |v: f64, p: f32, out: &mut Vec<(f64, f64, f32, f64)>| {
+        let i = out.len();
+        out.push((100.0 + 0.08 * (y - 40.0), y, p, i as f64 * dt));
+        y += v * dt;
+    };
+    for i in 0..60 {
+        push(1.4, (0.12 + 0.63 * i as f32 / 8.0).min(0.75), &mut out);
+    }
+    for &(v, p) in tail {
+        push(v, p, &mut out);
+    }
+    out
+}
+
+#[test]
+fn brush_feel_stroke_end_width_follows_the_real_release_without_shoelace() {
+    let size = 14.0f32;
+    let cases: [(&str, Vec<(f64, f32)>); 4] = [
+        ("quick release", vec![(1.4, 0.55), (1.4, 0.36), (1.4, 0.18), (1.4, 0.05)]),
+        ("snap release", vec![(1.4, 0.40), (1.4, 0.04)]),
+        (
+            "decelerating lift",
+            vec![(1.0, 0.6), (0.7, 0.45), (0.45, 0.3), (0.3, 0.17), (0.2, 0.07), (0.1, 0.02)],
+        ),
+        (
+            "gradual release",
+            vec![
+                (1.4, 0.66),
+                (1.4, 0.57),
+                (1.4, 0.48),
+                (1.4, 0.39),
+                (1.4, 0.30),
+                (1.4, 0.21),
+                (1.4, 0.12),
+                (1.4, 0.04),
+            ],
+        ),
+    ];
+    for (label, tail) in &cases {
+        let trace = hatch_with_lift(tail);
+        let (end_x, end_y, _, _) = *trace.last().unwrap();
+        for &stab in &[0.0f32, 10.0, 20.0] {
+            for &zoom in &[0.5f64, 1.0, 2.0] {
+                let pts = run_trace(
+                    &trace,
+                    StrokePipelineConfig {
+                        base_size: size,
+                        min_size_factor: 0.0,
+                        stabilization: stab,
+                        sharp_corners: true,
+                        enable_flick_taper: false,
+                        zoom,
+                        ..Default::default()
+                    },
+                );
+                let last = pts.last().unwrap();
+                let tag = format!("{label} (stab={stab}, zoom={zoom})");
+                // The line ends where the pen lifted: no blunt stop short of it, nothing past it.
+                assert!(
+                    (last.x - end_x).hypot(last.y - end_y) < 0.5,
+                    "{tag}: stroke ended at ({:.2}, {:.2}), pen lifted at ({end_x:.2}, {end_y:.2})",
+                    last.x,
+                    last.y
+                );
+                assert!(
+                    pts.iter().all(|p| p.y <= end_y + 0.5),
+                    "{tag}: ink drawn past the lift point"
+                );
+                // Over the last 25 px the drawn width tracks the width the pen really had at
+                // that spot. Stabilization may soften a release over its smoothing length, but
+                // the old pipeline drew it `L` px early, leaving a blunt end plus a near-zero
+                // "needle" (errors of 0.4-0.7 of the brush size).
+                let mut max_err = 0.0f32;
+                for p in pts.iter().filter(|p| end_y - p.y <= 25.0) {
+                    let want = size * true_pressure_at(&trace, p.x, p.y);
+                    max_err = max_err.max((p.width - want).abs());
+                }
+                assert!(
+                    max_err <= 0.3 * size,
+                    "{tag}: end width strays {max_err:.2} px from the real release (limit {:.2})",
+                    0.3 * size
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn brush_feel_stabilized_pressure_stays_with_the_position() {
+    // Pressure rises linearly with x, then falls linearly: under stabilization the width drawn
+    // at every x must be the pressure the pen had at that x (no early swell, no early collapse).
+    let true_p = |x: f64| -> f32 {
+        if x <= 260.0 {
+            (0.05 + 0.85 * ((x - 100.0) / 160.0).clamp(0.0, 1.0)) as f32
+        } else {
+            (0.90 - 0.85 * ((x - 260.0) / 160.0).clamp(0.0, 1.0)) as f32
+        }
+    };
+    let trace: Vec<(f64, f64, f32, f64)> = (0..=80)
+        .map(|i| {
+            let x = 100.0 + i as f64 * 4.0;
+            (x, 200.0, true_p(x), i as f64 * DT)
+        })
+        .collect();
+    for &stab in &[10.0f32, 20.0, 30.0] {
+        let pts = run_trace(
+            &trace,
+            StrokePipelineConfig {
+                enable_flick_taper: false,
+                ..gpen_cfg(stab)
+            },
+        );
+        let mut max_err = 0.0f32;
+        for p in pts
+            .iter()
+            .filter(|p| (115.0..=240.0).contains(&p.x) || (280.0..=405.0).contains(&p.x))
+        {
+            max_err = max_err.max((p.pressure - true_p(p.x)).abs());
+        }
+        assert!(
+            max_err < 0.06,
+            "stab={stab}: pressure drawn {max_err:.3} away from the pen's pressure at that spot"
+        );
+    }
+}
+
+#[test]
+fn brush_feel_easing_off_in_place_keeps_the_last_point() {
+    for &stab in &[0.0f32, 10.0] {
+        let mut pipe = NativeStrokePipeline::new();
+        pipe.begin(100.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(stab));
+        for i in 1..=25 {
+            pipe.push_move(100.0 + i as f64 * 3.0, 100.0, 0.8, 0.0, 0.0, 0.0, i as f64 * DT, false);
+        }
+        // Let the stabilized tip settle on the pen, then release pressure without moving.
+        let x = 175.0;
+        let mut t = 26.0 * DT;
+        for _ in 0..20 {
+            pipe.push_move(x, 100.0, 0.8, 0.0, 0.0, 0.0, t, false);
+            t += DT;
+        }
+        let width_before = pipe.committed_points().last().unwrap().width;
+        for p in [0.6f32, 0.35, 0.15, 0.02] {
+            let step = pipe.push_move(x, 100.0, p, 0.0, 0.0, 0.0, t, false);
+            assert!(
+                step.initial_point.is_none() && step.sealed_segments.is_empty(),
+                "stab={stab}: easing off in place must not stamp or seal anything"
+            );
+            t += DT;
+        }
+        let width_after = pipe.committed_points().last().unwrap().width;
+        assert!(
+            (width_after - width_before).abs() < 1e-4,
+            "stab={stab}: last point rewritten {width_before:.2} -> {width_after:.2}"
+        );
+        // Pressing harder in place still swells the dot.
+        let step = pipe.push_move(x, 100.0, 1.0, 0.0, 0.0, 0.0, t, false);
+        let swelled = (0..6).fold(step.initial_point, |acc, i| {
+            acc.or(pipe
+                .push_move(x, 100.0, 1.0, 0.0, 0.0, 0.0, t + (i + 1) as f64 * DT, false)
+                .initial_point)
+        });
+        assert!(swelled.is_some(), "stab={stab}: press-and-swell in place stopped working");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pressure-driven pointed tips (`natural_pressure_tips`), modelled on recorded strokes from a
+// Wintab pen: pressure builds 0 -> ~0.14 while the pen rests ~60 ms at touchdown, the body is
+// drawn at ~0.17, and the last contact sample before pen-up still reads ~20% of that.
+// -----------------------------------------------------------------------------
+
+const TIP_HZ: f64 = 250.0;
+
+/// `(x, y, pressure, t_ms)` samples of a recorded-style inking stroke plus its lift time.
+fn recorded_style_stroke() -> (Vec<(f64, f64, f32, f64)>, f64) {
+    let dt = 1000.0 / TIP_HZ;
+    let mut tr = Vec::new();
+    let mut t = 0.0;
+    // Touchdown: pen rests while the pressure builds.
+    for i in 0..15 {
+        tr.push((100.0, 100.0, 0.006 + 0.134 * (i as f32 / 14.0), t));
+        t += dt;
+    }
+    // Body: 4 px per sample, pressure creeping up to ~0.17.
+    let mut y = 100.0;
+    for i in 0..60 {
+        y += 4.0;
+        tr.push((100.0, y, 0.15 + 0.02 * (i as f32 / 59.0), t));
+        t += dt;
+    }
+    // Release while still moving: the last contact sample reads ~20% of the body pressure.
+    for &p in &[0.15f32, 0.12, 0.07, 0.033] {
+        y += 4.0;
+        tr.push((100.0, y, p, t));
+        t += dt;
+    }
+    let lift = t + dt;
+    (tr, lift)
+}
+
+fn tips_cfg(stabilization: f32, tips: bool) -> StrokePipelineConfig {
+    StrokePipelineConfig {
+        base_size: 120.0,
+        min_size_factor: 0.0,
+        use_pressure: true,
+        stabilization,
+        sharp_corners: true,
+        natural_pressure_tips: tips,
+        zoom: 1.0,
+        ..Default::default()
+    }
+}
+
+fn run_with_lift(tr: &[(f64, f64, f32, f64)], lift: f64, cfg: StrokePipelineConfig) -> Vec<StrokePoint> {
+    let mut pipe = NativeStrokePipeline::new();
+    let (x0, y0, p0, t0) = tr[0];
+    pipe.begin(x0, y0, p0, 0.0, 0.0, 0.0, t0, false, None, cfg);
+    for &(x, y, p, t) in &tr[1..] {
+        pipe.push_move(x, y, p, 0.0, 0.0, 0.0, t, false);
+    }
+    pipe.end(lift).finalized_points.unwrap()
+}
+
+fn with_arc(pts: &[StrokePoint]) -> Vec<(f64, f32)> {
+    let mut s = 0.0;
+    pts.iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i > 0 {
+                s += (p.x - pts[i - 1].x).hypot(p.y - pts[i - 1].y);
+            }
+            (s, p.width)
+        })
+        .collect()
+}
+
+#[test]
+fn natural_tips_start_grows_from_a_point_instead_of_a_touchdown_blob() {
+    let (tr, lift) = recorded_style_stroke();
+    for stab in [0.0f32, 10.0, 20.0] {
+        let pts = run_with_lift(&tr, lift, tips_cfg(stab, true));
+        let aw = with_arc(&pts);
+        let body = aw.iter().fold(0.0f32, |m, &(_, w)| m.max(w));
+        assert!(body > 15.0, "stab={stab}: body width {body}");
+        // Within the first body width of travel the line is still a thin needle ...
+        for &(s, w) in aw.iter().filter(|(s, _)| *s <= body as f64) {
+            assert!(w <= 0.35 * body, "stab={stab}: blob at the start: width {w} at arc {s:.1} (body {body})");
+        }
+        // ... and it widens without bumps until it reaches the body.
+        let entry: Vec<f32> = aw.iter().filter(|(s, _)| *s <= 3.0 * body as f64).map(|&(_, w)| w).collect();
+        for w in entry.windows(2) {
+            assert!(w[1] + 0.02 * body >= w[0], "stab={stab}: entry width dips {} -> {}", w[0], w[1]);
+        }
+
+        // Without tip shaping the touchdown pressure build-up stamps a fat start.
+        let old = with_arc(&run_with_lift(&tr, lift, tips_cfg(stab, false)));
+        let old_body = old.iter().fold(0.0f32, |m, &(_, w)| m.max(w));
+        let old_start = old.iter().filter(|(s, _)| *s <= old_body as f64).fold(0.0f32, |m, &(_, w)| m.max(w));
+        assert!(old_start > 0.6 * old_body, "stab={stab}: reference trace no longer reproduces the blob");
+    }
+}
+
+#[test]
+fn natural_tips_release_ends_in_a_point_at_the_lift() {
+    let (tr, lift) = recorded_style_stroke();
+    let (lx, ly) = (tr.last().unwrap().0, tr.last().unwrap().1);
+    for stab in [0.0f32, 10.0, 20.0] {
+        let pts = run_with_lift(&tr, lift, tips_cfg(stab, true));
+        let end = pts.last().unwrap();
+        assert!((end.x - lx).hypot(end.y - ly) < 0.5, "stab={stab}: stroke must end at the lift point");
+        let aw = with_arc(&pts);
+        let total = aw.last().unwrap().0;
+        let body = aw.iter().fold(0.0f32, |m, &(_, w)| m.max(w));
+        assert!(end.width < 0.02 * body, "stab={stab}: blunt end, width {} (body {body})", end.width);
+        // No knob before the point: the last stretch only narrows ...
+        let tail: Vec<(f64, f32)> = aw.iter().copied().filter(|(s, _)| total - s <= 3.0 * body as f64).collect();
+        for w in tail.windows(2) {
+            assert!(w[1].1 <= w[0].1 + 0.02 * body, "stab={stab}: end widens {} -> {} near arc {:.1}", w[0].1, w[1].1, w[1].0);
+        }
+        // ... and gradually: half a width from the end it is already a needle.
+        for &(s, w) in aw.iter().filter(|(s, _)| total - s <= 0.5 * body as f64) {
+            assert!(w <= 0.3 * body, "stab={stab}: shoelace knob, width {w} at {:.1} from the end", total - s);
+        }
+
+        // Without tip shaping the last contact sample leaves a ~20% cap.
+        let old = run_with_lift(&tr, lift, tips_cfg(stab, false));
+        let old_body = old.iter().fold(0.0f32, |m, p| m.max(p.width));
+        assert!(old.last().unwrap().width > 0.12 * old_body, "stab={stab}: reference cap vanished");
+    }
+}
+
+#[test]
+fn natural_tips_keep_taps_and_press_and_hold_dots_full() {
+    let dt = 1000.0 / TIP_HZ;
+    // A quick tap: no travel, pressure peaks at 0.5.
+    let tap: Vec<(f64, f64, f32, f64)> =
+        (0..20).map(|i| (50.0, 50.0, (0.05 + 0.05 * i as f32).min(0.5), i as f64 * dt)).collect();
+    let lift = tap.last().unwrap().3 + dt;
+    let full = calculate_stroke_width(0.5, 120.0, true, 0.0, 1.0, None);
+    for stab in [0.0f32, 10.0] {
+        let pts = run_with_lift(&tap, lift, tips_cfg(stab, true));
+        let widest = pts.iter().fold(0.0f32, |m, p| m.max(p.width));
+        assert!((widest - full).abs() < 0.02 * full, "stab={stab}: tap dot {widest} vs {full}");
+    }
+
+    // Press-and-hold in place: the live dot reaches full size while the pen still rests.
+    let mut pipe = NativeStrokePipeline::new();
+    pipe.begin(50.0, 50.0, 0.1, 0.0, 0.0, 0.0, 0.0, false, None, tips_cfg(0.0, true));
+    let mut t = 0.0;
+    for i in 1..=200 {
+        t = i as f64 * dt;
+        pipe.push_move(50.0, 50.0, (0.1 + 0.01 * i as f32).min(0.5), 0.0, 0.0, 0.0, t, false);
+    }
+    let live = pipe.committed_points().last().unwrap().width;
+    assert!(live > 0.95 * full, "press-and-hold dot stuck at {live} of {full} after {t} ms");
+}
+
+#[test]
+fn natural_tips_are_limited_to_line_art_brushes_and_off_by_default_in_the_pipeline() {
+    assert!(!StrokePipelineConfig::default().natural_pressure_tips);
+
+    let pen = NativeBrushConfig {
+        use_pressure: true,
+        min_size_factor: 0.0,
+        ..Default::default()
+    };
+    assert!(pen.natural_pressure_tips());
+    assert!(pen.requires_finalize_reraster(), "the reshaped release needs the pen-up re-raster");
+
+    let no_pressure = NativeBrushConfig { use_pressure: false, ..pen.clone() };
+    assert!(!no_pressure.natural_pressure_tips());
+    let pencil_floor = NativeBrushConfig { min_size_factor: 0.5, ..pen.clone() };
+    assert!(!pencil_floor.natural_pressure_tips());
+    let flick = NativeBrushConfig { enable_flick_taper: true, ..pen.clone() };
+    assert!(!flick.natural_pressure_tips());
+    let own_taper = NativeBrushConfig {
+        taper: Some(crate::stroke::taper::CspTaperSettings {
+            use_out: true,
+            out_length: 40.0,
+            ..Default::default()
+        }),
+        ..pen.clone()
+    };
+    assert!(!own_taper.natural_pressure_tips());
+}
+
+/// Signed turn (degrees) at each interior point of a polyline.
+fn turns_deg(pts: &[StrokePoint]) -> Vec<f64> {
+    pts.windows(3)
+        .map(|w| {
+            let (ax, ay) = (w[1].x - w[0].x, w[1].y - w[0].y);
+            let (bx, by) = (w[2].x - w[1].x, w[2].y - w[1].y);
+            (ax * by - ay * bx).atan2(ax * bx + ay * by).to_degrees()
+        })
+        .collect()
+}
+
+#[test]
+fn natural_tips_release_drops_the_lift_off_hook() {
+    // Recorded-style flick: the hand swings the pen up and back over the last samples while the
+    // pressure collapses (a ~100 deg hook on a real Wintab trace).
+    let dt = 1000.0 / TIP_HZ;
+    let mut tr = Vec::new();
+    let (mut x, mut t) = (100.0f64, 0.0f64);
+    for i in 0..50 {
+        tr.push((x, 300.0, if i < 5 { 0.05 + 0.03 * i as f32 } else { 0.17 }, t));
+        x += 6.0;
+        t += dt;
+    }
+    let mut y = 300.0;
+    for &(dx, dy, p) in &[(4.0, -1.0, 0.13f32), (1.5, -4.0, 0.077), (-0.5, -5.0, 0.035)] {
+        x += dx;
+        y += dy;
+        tr.push((x, y, p, t));
+        t += dt;
+    }
+    let lift = t + dt;
+    for stab in [0.0f32, 10.0, 20.0] {
+        let pts = run_with_lift(&tr, lift, tips_cfg(stab, true));
+        let aw = with_arc(&pts);
+        let total = aw.last().unwrap().0;
+        let body = aw.iter().fold(0.0f32, |m, &(_, w)| m.max(w)) as f64;
+        // Heading of the line before the release: +x.
+        let tip: Vec<&StrokePoint> = pts.iter().zip(&aw).filter(|(_, (s, _))| total - s <= 2.0 * body).map(|(p, _)| p).collect();
+        for w in tip.windows(2) {
+            let (dx, dy) = (w[1].x - w[0].x, w[1].y - w[0].y);
+            let len = dx.hypot(dy);
+            if len < 1e-6 {
+                continue;
+            }
+            let ang = dy.atan2(dx).to_degrees().abs();
+            assert!(ang <= 20.0, "stab={stab}: tip still hooks {ang:.0} deg off the line at ({:.1}, {:.1})", w[1].x, w[1].y);
+        }
+        let end = pts.last().unwrap();
+        assert!(end.width < 0.05 * body as f32, "stab={stab}: tip is not a point");
+    }
+}
+
+#[test]
+fn catch_up_tail_continues_the_line_without_a_kink() {
+    // A steady arc (radius 600) drawn fast, released while moving: where the live stabilized
+    // line hands over to the pen-up catch-up tail the path must keep turning the same way.
+    let dt = 1000.0 / TIP_HZ;
+    let r = 600.0f64;
+    let n = 70;
+    let tr: Vec<(f64, f64, f32, f64)> = (0..n)
+        .map(|i| {
+            let a = i as f64 * 6.0 / r;
+            let p = if i + 4 >= n { 0.17 * (n - i) as f32 / 5.0 } else { 0.17 };
+            (300.0 + r * a.sin(), 300.0 + r * (1.0 - a.cos()), p, i as f64 * dt)
+        })
+        .collect();
+    let lift = tr.last().unwrap().3 + dt;
+    for stab in [10.0f32, 20.0, 30.0] {
+        for tips in [false, true] {
+            let pts = run_with_lift(&tr, lift, tips_cfg(stab, tips));
+            let turns = turns_deg(&pts);
+            for (i, &d) in turns.iter().enumerate().skip(turns.len().saturating_sub(30)) {
+                assert!(d > -1.0, "stab={stab} tips={tips}: the end bends backwards ({d:.1} deg) at knot {}", i + 1);
+            }
+        }
+    }
+}
+
+/// A real fast flick (Wintab pen, G-Pen size 20, stabilization 27, zoom 1/3): straight down at
+/// speed, then the hand slows and curls ~100 deg to the side while the pressure falls to the lift.
+const RECORDED_CURL_FLICK: &[(f64, f64, f32, f64)] = &[
+    (2624.2, 3457.6, 0.023, 0.0),
+    (2626.4, 3450.9, 0.068, 2.6),
+    (2624.2, 3446.5, 0.166, 17.9),
+    (2608.7, 3450.9, 0.323, 23.0),
+    (2597.5, 3459.8, 0.376, 26.9),
+    (2584.2, 3473.1, 0.428, 30.7),
+    (2568.6, 3488.7, 0.478, 34.8),
+    (2553.1, 3508.7, 0.528, 37.8),
+    (2533.1, 3535.4, 0.573, 41.6),
+    (2513.1, 3564.3, 0.618, 45.4),
+    (2493.1, 3602.0, 0.660, 47.4),
+    (2470.9, 3639.8, 0.698, 51.4),
+    (2446.4, 3686.5, 0.733, 56.0),
+    (2422.0, 3737.6, 0.766, 60.2),
+    (2395.3, 3791.0, 0.795, 63.9),
+    (2373.1, 3846.5, 0.820, 67.9),
+    (2350.8, 3902.1, 0.842, 73.0),
+    (2330.8, 3957.6, 0.861, 76.8),
+    (2310.8, 4015.4, 0.876, 80.7),
+    (2295.3, 4071.0, 0.887, 84.7),
+    (2282.0, 4124.3, 0.893, 87.7),
+    (2270.8, 4175.4, 0.896, 91.6),
+    (2261.9, 4219.9, 0.894, 93.4),
+    (2255.3, 4262.1, 0.887, 97.3),
+    (2253.1, 4295.5, 0.870, 101.4),
+    (2253.1, 4322.1, 0.842, 106.3),
+    (2257.5, 4346.6, 0.801, 110.2),
+    (2264.2, 4362.1, 0.743, 114.0),
+    (2273.1, 4375.5, 0.669, 118.0),
+    (2282.0, 4382.1, 0.558, 124.0),
+    (2293.1, 4384.3, 0.325, 127.8),
+    (2304.2, 4382.1, 0.146, 131.7),
+];
+
+#[test]
+fn heavy_stabilization_ends_without_an_s_wiggle() {
+    // The stabilized line lags far behind the pen at the lift. The pen-up tail must not swing back
+    // toward the raw path and then out along the curl (a "~" on the tip): the end bends one way
+    // only, gently, and still ends in a point.
+    let cfg = StrokePipelineConfig {
+        base_size: 20.0,
+        min_size_factor: 0.0,
+        use_pressure: true,
+        stabilization: 27.0,
+        pressure_smoothing: 0.35,
+        sharp_corners: true,
+        natural_pressure_tips: true,
+        zoom: 0.3333,
+        ..Default::default()
+    };
+    let pts = run_with_lift(RECORDED_CURL_FLICK, 137.3, cfg);
+    let aw = with_arc(&pts);
+    let total = aw.last().unwrap().0;
+    let body = aw.iter().fold(0.0f32, |m, &(_, w)| m.max(w)) as f64;
+    let end: Vec<StrokePoint> = pts
+        .iter()
+        .zip(&aw)
+        .filter(|(_, (s, _))| total - s <= 4.0 * body)
+        .map(|(p, _)| *p)
+        .collect();
+    let turns = turns_deg(&end);
+    let left: f64 = turns.iter().filter(|&&d| d > 0.0).sum();
+    let right: f64 = -turns.iter().filter(|&&d| d < 0.0).sum::<f64>();
+    assert!(
+        left.min(right) < 5.0,
+        "the tip wiggles: bends {left:.1} deg one way and {right:.1} deg the other"
+    );
+    assert!(left.max(right) < 40.0, "the tip hooks: it bends {:.1} deg", left.max(right));
+    assert!(pts.last().unwrap().width < 0.05 * body as f32, "tip is not a point");
+}

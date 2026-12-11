@@ -2332,6 +2332,7 @@ impl EngineThreadState {
             post_correction: stroke_brush.post_correction,
             smoothing: stroke_brush.smoothing,
             enable_flick_taper: stroke_brush.enable_flick_taper,
+            natural_pressure_tips: stroke_brush.natural_pressure_tips(),
             zoom: self.camera.zoom.max(0.05) as f64,
             straight_ruler: self.straight_ruler.clone(),
             perspective_ruler: self.perspective_ruler.clone(),
@@ -3012,6 +3013,8 @@ impl EngineThreadState {
                         );
                         self.renderer
                             .set_selection_brush_stroke(active.is_selection_stroke);
+                        // The re-raster replaces the live dabs (their pending batch was dropped above).
+                        self.active_stroke_dabs = p_dabs.len() as u64;
                         if !p_dabs.is_empty() || !s_dabs.is_empty() {
                             let newly_touched =
                                 self.renderer.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);

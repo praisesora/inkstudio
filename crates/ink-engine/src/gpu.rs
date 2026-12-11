@@ -3500,6 +3500,7 @@ impl GpuRenderer {
                     post_correction: preview_brush.post_correction,
                     smoothing: preview_brush.smoothing,
                     enable_flick_taper: preview_brush.enable_flick_taper,
+                    natural_pressure_tips: preview_brush.natural_pressure_tips(),
                     zoom: 1.0,
                     straight_ruler: None,
                     perspective_ruler: None,

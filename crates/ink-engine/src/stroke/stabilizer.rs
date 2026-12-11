@@ -27,6 +27,13 @@ pub enum StabilizerMode {
     PullString,
 }
 
+/// Raw samples kept for the pen-up catch-up (long enough to span the stabilizer lag on slow strokes).
+const RAW_HISTORY_LEN: usize = 96;
+/// Raw samples sharp-corner detection looks back over.
+const CORNER_HISTORY_LEN: usize = 32;
+/// 1-Euro derivative cutoff for the pressure filter.
+const PRESSURE_DERIVATIVE_CUTOFF_HZ: f64 = 5.0;
+
 #[inline]
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
     v.clamp(lo, hi)
@@ -162,6 +169,12 @@ pub struct CornerConvergencePlan {
 struct RawEntry {
     x: f64,
     y: f64,
+    /// Pressure the pen reported here (unfiltered, so the pen-up catch-up replays the release
+    /// exactly where it happened) and the smoothed tilt / twist.
+    pressure: f32,
+    tilt_x: f32,
+    tilt_y: f32,
+    twist: f32,
     ts_ms: f64,
 }
 
@@ -177,10 +190,20 @@ pub struct InputStabilizer {
     // so the tip always moves directly toward the pen with zero directional inertia.
     pos_x: f64,
     pos_y: f64,
+    // Stylus channels at the stabilized position `(pos_x, pos_y)`. They are smoothed with the
+    // same gain as the position, so the width drawn at a spot is the pressure the pen had
+    // around that spot. Before this, pressure ran `L` px ahead of the lagging tip: a release
+    // landed early and the catch-up tail was drawn as a hair-thin needle (the "shoelace" end).
+    pos_pressure: f32,
+    pos_tilt_x: f32,
+    pos_tilt_y: f32,
+    pos_twist: f32,
 
     // Last emitted point & raw pointer tracking
     last_out_x: f64,
     last_out_y: f64,
+    /// Unit direction of the last emitted step (for a kink-free pen-up catch-up tail).
+    out_dir: Option<(f64, f64)>,
     last_raw_x: f64,
     last_raw_y: f64,
     motion_anchor_x: f64,
@@ -236,11 +259,19 @@ impl InputStabilizer {
             config,
             mode: StabilizerMode::WeightedEma,
             pull_string_radius_px: 0.0,
-            pressure_filter: OneEuroAxis::new(min_cutoff, beta, 1.5),
+            // Derivative cutoff 5 Hz: the filter notices a real press / release within a couple of
+            // samples (about half the lag of 1.5 Hz, so line starts and ends are not drawn one
+            // sample late and blunt) while resting jitter is still damped about 3x.
+            pressure_filter: OneEuroAxis::new(min_cutoff, beta, PRESSURE_DERIVATIVE_CUTOFF_HZ),
             pos_x: 0.0,
             pos_y: 0.0,
+            pos_pressure: 0.5,
+            pos_tilt_x: 0.0,
+            pos_tilt_y: 0.0,
+            pos_twist: 0.0,
             last_out_x: 0.0,
             last_out_y: 0.0,
+            out_dir: None,
             last_raw_x: 0.0,
             last_raw_y: 0.0,
             motion_anchor_x: 0.0,
@@ -260,7 +291,7 @@ impl InputStabilizer {
             tangent_y: 0.0,
             has_tangent: false,
             total_travel_screen: 0.0,
-            recent_raw: Vec::with_capacity(32),
+            recent_raw: Vec::with_capacity(RAW_HISTORY_LEN + 1),
             liftoff_hold_count: 0,
             initialized: false,
             sample_count: 0,
@@ -293,12 +324,17 @@ impl InputStabilizer {
     pub fn reset(&mut self) {
         self.pressure_filter.reset();
         self.initialized = false;
+        self.out_dir = None;
         self.has_tangent = false;
         self.total_travel_screen = 0.0;
         self.ema_vel_doc_per_ms = 0.0;
         self.angular_rate_rad_per_ms = 0.0;
         self.last_motion_ts_ms = 0.0;
         self.last_emitted_pressure = 0.5;
+        self.pos_pressure = 0.5;
+        self.pos_tilt_x = 0.0;
+        self.pos_tilt_y = 0.0;
+        self.pos_twist = 0.0;
         self.pressure_falling_streak = 0;
         self.recent_raw.clear();
         self.liftoff_hold_count = 0;
@@ -454,6 +490,7 @@ impl InputStabilizer {
             self.pos_y = raw_y;
             self.last_out_x = raw_x;
             self.last_out_y = raw_y;
+            self.out_dir = None;
             self.last_raw_x = raw_x;
             self.last_raw_y = raw_y;
             self.motion_anchor_x = raw_x;
@@ -472,6 +509,10 @@ impl InputStabilizer {
             self.last_tilt_x = tilt_x;
             self.last_tilt_y = tilt_y;
             self.last_twist = twist;
+            self.pos_pressure = p_out;
+            self.pos_tilt_x = tilt_x;
+            self.pos_tilt_y = tilt_y;
+            self.pos_twist = twist;
             self.ema_vel_doc_per_ms = 0.0;
             self.angular_rate_rad_per_ms = 0.0;
             self.total_travel_screen = 0.0;
@@ -481,6 +522,10 @@ impl InputStabilizer {
             self.recent_raw.push(RawEntry {
                 x: raw_x,
                 y: raw_y,
+                pressure: p_out,
+                tilt_x,
+                tilt_y,
+                twist,
                 ts_ms: timestamp_ms,
             });
             return StabilizedSample {
@@ -604,10 +649,10 @@ impl InputStabilizer {
             let out_dist_doc = out_dx.hypot(out_dy);
             let min_emit_doc = (0.45 / safe_zoom).max(0.05);
             let moved = !held_glitch && out_dist_doc >= min_emit_doc;
-            let pressure_changed =
-                !held_glitch && (filtered_p - self.last_emitted_pressure).abs() > 0.03;
-            let should_emit = moved || pressure_changed;
-            let is_stationary_pressure_update = !moved && pressure_changed;
+            let pressure_swelled =
+                !held_glitch && (filtered_p - self.last_emitted_pressure) > 0.03;
+            let should_emit = moved || pressure_swelled;
+            let is_stationary_pressure_update = !moved && pressure_swelled;
 
             if moved && out_dist_doc > 1e-4 && self.total_travel_screen >= 2.0 {
                 let nx = out_dx / out_dist_doc;
@@ -635,9 +680,12 @@ impl InputStabilizer {
 
             self.pos_x = eff_x;
             self.pos_y = eff_y;
+            self.pos_pressure = filtered_p;
+            self.pos_tilt_x = smooth_tx;
+            self.pos_tilt_y = smooth_ty;
+            self.pos_twist = smooth_twist;
             if moved {
-                self.last_out_x = eff_x;
-                self.last_out_y = eff_y;
+                self.set_last_out(eff_x, eff_y);
             }
             if should_emit {
                 self.last_emitted_pressure = filtered_p;
@@ -646,7 +694,7 @@ impl InputStabilizer {
             self.last_raw_y = eff_y;
             self.last_timestamp_ms = timestamp_ms;
             if !held_glitch {
-                self.push_raw_history(eff_x, eff_y, timestamp_ms);
+                self.push_raw_history(eff_x, eff_y, safe_p, smooth_tx, smooth_ty, smooth_twist, timestamp_ms);
             }
             return StabilizedSample {
                 x: if is_stationary_pressure_update {
@@ -688,6 +736,10 @@ impl InputStabilizer {
                 let pull = (dist - radius_doc) / dist;
                 self.pos_x += dx * pull;
                 self.pos_y += dy * pull;
+                self.advance_pos_channels(filtered_p, smooth_tx, smooth_ty, smooth_twist, pull as f32);
+            } else if dist * safe_zoom < 0.5 {
+                // Tip sits on the pen (touchdown, press-and-swell in place): follow the pen directly.
+                self.advance_pos_channels(filtered_p, smooth_tx, smooth_ty, smooth_twist, 1.0);
             }
             let out_dx = self.pos_x - self.last_out_x;
             let out_dy = self.pos_y - self.last_out_y;
@@ -717,22 +769,21 @@ impl InputStabilizer {
             }
             let min_emit_doc = (0.35 / safe_zoom).max(0.05);
             let moved = out_dist_doc >= min_emit_doc;
-            let pressure_changed =
-                !held_glitch && (filtered_p - self.last_emitted_pressure).abs() > 0.03;
-            let should_emit = moved || pressure_changed;
-            let is_stationary_pressure_update = !moved && pressure_changed;
+            let pressure_swelled =
+                !held_glitch && (self.pos_pressure - self.last_emitted_pressure) > 0.03;
+            let should_emit = moved || pressure_swelled;
+            let is_stationary_pressure_update = !moved && pressure_swelled;
             if moved {
-                self.last_out_x = self.pos_x;
-                self.last_out_y = self.pos_y;
+                self.set_last_out(self.pos_x, self.pos_y);
             }
             if should_emit {
-                self.last_emitted_pressure = filtered_p;
+                self.last_emitted_pressure = self.pos_pressure;
             }
             self.last_raw_x = eff_x;
             self.last_raw_y = eff_y;
             self.last_timestamp_ms = timestamp_ms;
             if !held_glitch {
-                self.push_raw_history(eff_x, eff_y, timestamp_ms);
+                self.push_raw_history(eff_x, eff_y, safe_p, smooth_tx, smooth_ty, smooth_twist, timestamp_ms);
             }
             return StabilizedSample {
                 x: if is_stationary_pressure_update {
@@ -745,10 +796,10 @@ impl InputStabilizer {
                 } else {
                     self.pos_y
                 },
-                pressure: filtered_p,
-                tilt_x: smooth_tx,
-                tilt_y: smooth_ty,
-                twist: smooth_twist,
+                pressure: self.pos_pressure,
+                tilt_x: self.pos_tilt_x,
+                tilt_y: self.pos_tilt_y,
+                twist: self.pos_twist,
                 timestamp_ms,
                 velocity: self.ema_vel_doc_per_ms,
                 is_corner: false,
@@ -783,7 +834,25 @@ impl InputStabilizer {
                         apex_y,
                     });
                 }
-                // Re-anchor tracker at the detected apex so outgoing leg starts crisp
+                // Re-anchor tracker at the detected apex so outgoing leg starts crisp. The stylus
+                // channels restart from what the pen had at the apex.
+                let apex_entry = self
+                    .recent_raw
+                    .iter()
+                    .min_by(|a, b| {
+                        let da = (a.x - apex_x).powi(2) + (a.y - apex_y).powi(2);
+                        let db = (b.x - apex_x).powi(2) + (b.y - apex_y).powi(2);
+                        da.total_cmp(&db)
+                    })
+                    .copied();
+                if let Some(e) = apex_entry {
+                    self.pos_pressure = e.pressure;
+                    self.pos_tilt_x = e.tilt_x;
+                    self.pos_tilt_y = e.tilt_y;
+                    self.pos_twist = e.twist;
+                }
+                let apex_pressure = self.pos_pressure;
+                let apex_tilt = (self.pos_tilt_x, self.pos_tilt_y, self.pos_twist);
                 self.pos_x = apex_x;
                 self.pos_y = apex_y;
                 // Update tangent to outgoing leg direction & advance onto outgoing leg
@@ -799,18 +868,17 @@ impl InputStabilizer {
                 let k_out = clamp_f64(out_len / (out_len + eff_len_doc), 0.15, 0.92);
                 self.pos_x += (eff_x - self.pos_x) * k_out;
                 self.pos_y += (eff_y - self.pos_y) * k_out;
+                self.advance_pos_channels(filtered_p, smooth_tx, smooth_ty, smooth_twist, k_out as f32);
                 let min_emit_doc = (0.35 / safe_zoom).max(0.05);
                 let post_out_dist = (self.pos_x - apex_x).hypot(self.pos_y - apex_y);
                 let corner_outgoing = if post_out_dist >= min_emit_doc {
-                    self.last_out_x = self.pos_x;
-                    self.last_out_y = self.pos_y;
+                    self.set_last_out(self.pos_x, self.pos_y);
                     Some((self.pos_x, self.pos_y))
                 } else {
-                    self.last_out_x = apex_x;
-                    self.last_out_y = apex_y;
+                    self.set_last_out(apex_x, apex_y);
                     None
                 };
-                self.last_emitted_pressure = filtered_p;
+                self.last_emitted_pressure = self.pos_pressure;
                 self.last_raw_x = eff_x;
                 self.last_raw_y = eff_y;
                 self.motion_anchor_x = eff_x;
@@ -821,20 +889,28 @@ impl InputStabilizer {
                 self.recent_raw.push(RawEntry {
                     x: apex_x,
                     y: apex_y,
+                    pressure: apex_pressure,
+                    tilt_x: apex_tilt.0,
+                    tilt_y: apex_tilt.1,
+                    twist: apex_tilt.2,
                     ts_ms: (timestamp_ms - 1.0).max(0.0),
                 });
                 self.recent_raw.push(RawEntry {
                     x: eff_x,
                     y: eff_y,
+                    pressure: safe_p,
+                    tilt_x: smooth_tx,
+                    tilt_y: smooth_ty,
+                    twist: smooth_twist,
                     ts_ms: timestamp_ms,
                 });
                 return StabilizedSample {
                     x: apex_x,
                     y: apex_y,
-                    pressure: filtered_p,
-                    tilt_x: smooth_tx,
-                    tilt_y: smooth_ty,
-                    twist: smooth_twist,
+                    pressure: apex_pressure,
+                    tilt_x: apex_tilt.0,
+                    tilt_y: apex_tilt.1,
+                    twist: apex_tilt.2,
                     timestamp_ms,
                     velocity: self.ema_vel_doc_per_ms,
                     is_corner: true,
@@ -888,8 +964,15 @@ impl InputStabilizer {
 
         let k = clamp_f64(k_space.max(k_time), 0.0, 0.96);
 
+        // While the tip sits on the pen (touchdown, press-and-swell in place) the stylus channels
+        // follow the pen directly; once the tip trails the pen they move with the same gain `k`
+        // as the position.
+        let tip_on_pen = (eff_x - self.pos_x).hypot(eff_y - self.pos_y) * safe_zoom < 0.5
+            && step_dist_screen < 0.5;
         self.pos_x += (eff_x - self.pos_x) * k;
         self.pos_y += (eff_y - self.pos_y) * k;
+        let k_channels = if tip_on_pen { 1.0 } else { k as f32 };
+        self.advance_pos_channels(filtered_p, smooth_tx, smooth_ty, smooth_twist, k_channels);
 
         let out_dx = self.pos_x - self.last_out_x;
         let out_dy = self.pos_y - self.last_out_y;
@@ -922,23 +1005,25 @@ impl InputStabilizer {
 
         let min_emit_doc = (0.35 / safe_zoom).max(0.05);
         let moved = out_dist_doc >= min_emit_doc;
-        let pressure_changed =
-            !held_glitch && (filtered_p - self.last_emitted_pressure).abs() > 0.03;
-        let should_emit = moved || pressure_changed;
-        let is_stationary_pressure_update = !moved && pressure_changed;
+        // Stationary updates only ever swell the dot. Easing off in place must not rewrite the
+        // last committed point thinner: that pulled the previous segment into a short pinch.
+        // The pen-up catch-up replays any real release along the real path instead.
+        let pressure_swelled =
+            !held_glitch && (self.pos_pressure - self.last_emitted_pressure) > 0.03;
+        let should_emit = moved || pressure_swelled;
+        let is_stationary_pressure_update = !moved && pressure_swelled;
         if moved {
-            self.last_out_x = self.pos_x;
-            self.last_out_y = self.pos_y;
+            self.set_last_out(self.pos_x, self.pos_y);
         }
         if should_emit {
-            self.last_emitted_pressure = filtered_p;
+            self.last_emitted_pressure = self.pos_pressure;
         }
 
         self.last_raw_x = eff_x;
         self.last_raw_y = eff_y;
         self.last_timestamp_ms = timestamp_ms;
         if !held_glitch {
-            self.push_raw_history(eff_x, eff_y, timestamp_ms);
+            self.push_raw_history(eff_x, eff_y, safe_p, smooth_tx, smooth_ty, smooth_twist, timestamp_ms);
         }
 
         StabilizedSample {
@@ -952,10 +1037,10 @@ impl InputStabilizer {
             } else {
                 self.pos_y
             },
-            pressure: filtered_p,
-            tilt_x: smooth_tx,
-            tilt_y: smooth_ty,
-            twist: smooth_twist,
+            pressure: self.pos_pressure,
+            tilt_x: self.pos_tilt_x,
+            tilt_y: self.pos_tilt_y,
+            twist: self.pos_twist,
             timestamp_ms,
             velocity: self.ema_vel_doc_per_ms,
             is_corner: false,
@@ -981,18 +1066,17 @@ impl InputStabilizer {
         Some((self.last_raw_x, self.last_raw_y, dist))
     }
 
-    /// Generates curvature-preserving pen-up catch-up samples from `last_out` to `last_raw`,
-    /// smoothly blending onto the recent raw stylus path so curved arcs never cut corners.
-    /// Guarantees zero overshoot, smooth pressure tapering toward `last_raw_pressure` (no clubbed
-    /// stroke ends), and honest motion timestamps that never mask a pre-lift dwell pause.
+    /// Generates pen-up catch-up samples from the lagging tip (`last_out`) to the exact lift
+    /// point (`last_raw`), replaying the real recent stylus path WITH the pressure, tilt and
+    /// twist the pen had along it. The tip starts from its own position and pressure and merges
+    /// onto the real path within the tail, so the line ends where the pen lifted and tapers the
+    /// way the hand released (no blunt end with a hair-thin "needle" behind it). Timestamps
+    /// never mask a pre-lift dwell pause.
     pub fn flush_catch_up(&mut self, final_timestamp_ms: f64) -> Vec<StabilizedSample> {
         let Some((tx, ty, dist)) = self.get_catch_up_target() else {
             return Vec::new();
         };
         let safe_zoom = (self.config.zoom as f64).clamp(0.05, 64.0);
-        let step_len = (6.0 / safe_zoom).max(1.5);
-        let steps = ((dist / step_len).ceil() as usize).clamp(1, 16);
-        let mut out = Vec::with_capacity(steps);
         let p0x = self.last_out_x;
         let p0y = self.last_out_y;
         let start_t = self.last_timestamp_ms;
@@ -1003,12 +1087,21 @@ impl InputStabilizer {
             final_timestamp_ms.max(start_t)
         };
         let dt_total = (end_t - start_t).max(0.0);
-        let p_start = self.last_pressure;
+        let start_ch = TailNode {
+            x: p0x,
+            y: p0y,
+            pressure: self.last_emitted_pressure,
+            tilt_x: self.pos_tilt_x,
+            tilt_y: self.pos_tilt_y,
+            twist: self.pos_twist,
+            arc_s: 0.0,
+        };
         let p_end = self.last_raw_pressure;
 
-        // Build cumulative arc-length polyline of the recent raw tail closest to `last_out`
-        // (bounded to recent suffix within 1.4*dist so loops never match an earlier crossing).
-        let mut raw_tail_pts: Vec<(f64, f64, f64)> = Vec::new();
+        // Cumulative arc-length polyline of the recent raw tail, starting at the raw sample
+        // closest to `last_out` (bounded to a recent suffix within 1.4*dist so loops never match
+        // an earlier crossing) and ending exactly on the target `(tx, ty)`.
+        let mut tail: Vec<TailNode> = Vec::new();
         if self.recent_raw.len() >= 2 {
             let n = self.recent_raw.len();
             let mut best_idx = n - 1;
@@ -1030,45 +1123,100 @@ impl InputStabilizer {
             }
             if best_idx < n - 1 {
                 let mut acc = 0.0;
-                raw_tail_pts.push((self.recent_raw[best_idx].x, self.recent_raw[best_idx].y, 0.0));
-                for i in (best_idx + 1)..n {
-                    let prev = self.recent_raw[i - 1];
+                for i in best_idx..n {
                     let cur = self.recent_raw[i];
-                    acc += (cur.x - prev.x).hypot(cur.y - prev.y);
-                    raw_tail_pts.push((cur.x, cur.y, acc));
+                    if i > best_idx {
+                        let prev = self.recent_raw[i - 1];
+                        acc += (cur.x - prev.x).hypot(cur.y - prev.y);
+                    }
+                    tail.push(TailNode {
+                        x: cur.x,
+                        y: cur.y,
+                        pressure: cur.pressure,
+                        tilt_x: cur.tilt_x,
+                        tilt_y: cur.tilt_y,
+                        twist: cur.twist,
+                        arc_s: acc,
+                    });
                 }
-                // Ensure the polyline ends on the exact target `(tx, ty)`
-                if let Some(&(lx, ly, la)) = raw_tail_pts.last() {
-                    let tail_gap = (tx - lx).hypot(ty - ly);
-                    if tail_gap > 1e-4 {
-                        raw_tail_pts.push((tx, ty, la + tail_gap));
+                if let Some(last) = tail.last().copied() {
+                    let gap = (tx - last.x).hypot(ty - last.y);
+                    if gap > 1e-4 {
+                        tail.push(TailNode {
+                            x: tx,
+                            y: ty,
+                            arc_s: last.arc_s + gap,
+                            ..last
+                        });
                     }
                 }
             }
         }
-        let raw_total_arc = raw_tail_pts.last().map(|p| p.2).unwrap_or(0.0);
-
-        for i in 1..=steps {
-            let u = i as f64 / steps as f64;
-            let (x, y) = if raw_total_arc > 1e-4 {
-                let target_s = u * raw_total_arc;
-                let (rx, ry) = sample_polyline_at_arc(&raw_tail_pts, target_s);
-                let (s0x, s0y, _) = raw_tail_pts[0];
-                // Quadratic decay of the initial radial offset smoothly merges onto the exact raw curve
-                let inv = 1.0 - u;
-                let w = inv * inv;
-                (rx + (p0x - s0x) * w, ry + (p0y - s0y) * w)
-            } else {
-                (p0x + (tx - p0x) * u, p0y + (ty - p0y) * u)
-            };
-            let p_u = (p_start + (p_end - p_start) * (u as f32)).clamp(0.0, 1.0);
-            out.push(StabilizedSample {
-                x,
-                y,
-                pressure: p_u,
+        let tail_arc = tail.last().map(|p| p.arc_s).unwrap_or(0.0);
+        if tail_arc <= 1e-4 {
+            // No usable raw history: straight bridge to the lift point.
+            tail.clear();
+            tail.push(start_ch);
+            tail.push(TailNode {
+                x: tx,
+                y: ty,
+                pressure: p_end,
                 tilt_x: self.last_tilt_x,
                 tilt_y: self.last_tilt_y,
                 twist: self.last_twist,
+                arc_s: dist,
+            });
+        }
+        let tail_arc = tail.last().map(|p| p.arc_s).unwrap_or(dist).max(1e-4);
+        // ~2 screen px knots so the real pressure release along the tail is reproduced.
+        let step_len = (2.0 / safe_zoom).clamp(0.5, 3.0);
+        let steps = ((tail_arc / step_len).ceil() as usize).clamp(1, 64);
+        let s0 = tail[0];
+
+        // The tail continues the line straight along the heading it already had, for as far as
+        // the lift point lies ahead (no kink where the live line meets it). It does not replay
+        // the raw path: as the hand lifts, the pen swings sideways over the last samples, and
+        // following that would draw a wiggle or hook on the tip, as the stabilized line had
+        // smoothed that swing away. Only the pressure, tilt and twist come from the real path.
+        // After a reversal (the lift point lies behind the heading) the tail eases onto the real
+        // path instead.
+        let (cx, cy) = (tx - p0x, ty - p0y);
+        let straight_end = self.out_dir.and_then(|(hx, hy)| {
+            let along = hx * cx + hy * cy;
+            (along > 0.0).then_some((p0x + hx * along, p0y + hy * along))
+        });
+        let (tx, ty) = straight_end.unwrap_or((tx, ty));
+        let (cx_end, cy_end) = (tx - p0x, ty - p0y);
+
+        let mut out = Vec::with_capacity(steps);
+        for i in 1..=steps {
+            let u = i as f64 / steps as f64;
+            let s = sample_tail_at_arc(&tail, u * tail_arc);
+            let w = (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u);
+            let wf = w as f32;
+            let (x, y) = if i == steps {
+                (tx, ty)
+            } else if straight_end.is_some() {
+                (p0x + cx_end * u, p0y + cy_end * u)
+            } else {
+                (
+                    s.x + (start_ch.x - s0.x) * w,
+                    s.y + (start_ch.y - s0.y) * w,
+                )
+            };
+            let pressure = if i == steps {
+                p_end
+            } else {
+                s.pressure + (start_ch.pressure - s0.pressure) * wf
+            };
+            let d_tw = wrap_angle_delta_deg(start_ch.twist - s0.twist);
+            out.push(StabilizedSample {
+                x,
+                y,
+                pressure: pressure.clamp(0.0, 1.0),
+                tilt_x: s.tilt_x + (start_ch.tilt_x - s0.tilt_x) * wf,
+                tilt_y: s.tilt_y + (start_ch.tilt_y - s0.tilt_y) * wf,
+                twist: (s.twist + d_tw * wf).rem_euclid(360.0),
                 timestamp_ms: start_t + dt_total * u,
                 velocity: self.ema_vel_doc_per_ms,
                 is_corner: false,
@@ -1083,14 +1231,60 @@ impl InputStabilizer {
         self.pos_y = ty;
         self.last_out_x = tx;
         self.last_out_y = ty;
+        self.pos_pressure = p_end;
+        self.pos_tilt_x = self.last_tilt_x;
+        self.pos_tilt_y = self.last_tilt_y;
+        self.pos_twist = self.last_twist;
         self.last_pressure = p_end;
         self.last_emitted_pressure = p_end;
         out
     }
 
-    fn push_raw_history(&mut self, x: f64, y: f64, ts_ms: f64) {
-        self.recent_raw.push(RawEntry { x, y, ts_ms });
-        if self.recent_raw.len() > 32 {
+    /// Moves the emitted tip to `(x, y)`, remembering the direction of that step.
+    #[inline]
+    fn set_last_out(&mut self, x: f64, y: f64) {
+        let (dx, dy) = (x - self.last_out_x, y - self.last_out_y);
+        let len = dx.hypot(dy);
+        if len > 1e-6 {
+            self.out_dir = Some((dx / len, dy / len));
+        }
+        self.last_out_x = x;
+        self.last_out_y = y;
+    }
+
+    /// Moves the stylus channels at the stabilized position toward the pen's current filtered
+    /// values with gain `k` (the same gain that moved the position).
+    #[inline]
+    fn advance_pos_channels(&mut self, pressure: f32, tilt_x: f32, tilt_y: f32, twist: f32, k: f32) {
+        let k = k.clamp(0.0, 1.0);
+        self.pos_pressure = (self.pos_pressure + (pressure - self.pos_pressure) * k).clamp(0.0, 1.0);
+        self.pos_tilt_x += (tilt_x - self.pos_tilt_x) * k;
+        self.pos_tilt_y += (tilt_y - self.pos_tilt_y) * k;
+        let d_tw = wrap_angle_delta_deg(twist - self.pos_twist);
+        self.pos_twist = (self.pos_twist + d_tw * k).rem_euclid(360.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_raw_history(
+        &mut self,
+        x: f64,
+        y: f64,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        twist: f32,
+        ts_ms: f64,
+    ) {
+        self.recent_raw.push(RawEntry {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
+            twist,
+            ts_ms,
+        });
+        if self.recent_raw.len() > RAW_HISTORY_LEN {
             self.recent_raw.remove(0);
         }
     }
@@ -1110,7 +1304,10 @@ impl InputStabilizer {
     /// Returns a bump-free snap apex (projected forward onto the outgoing ray if `last_out` has
     /// already progressed past `apex`, so snapping never backtracks into an "ink bump" / hook).
     fn detect_sharp_corner(&self, cur_x: f64, cur_y: f64, zoom: f64) -> Option<(f64, f64)> {
-        let n = self.recent_raw.len();
+        // Corner detection keeps its original 32-sample view; the longer history only serves
+        // the pen-up catch-up.
+        let raw = &self.recent_raw[self.recent_raw.len().saturating_sub(CORNER_HISTORY_LEN)..];
+        let n = raw.len();
         if n < 3 {
             return None;
         }
@@ -1130,7 +1327,7 @@ impl InputStabilizer {
         const MAX_ADJACENT_CURVE_COS: f64 = 0.82;
 
         let check_candidate = |apex_idx: usize, min_out_doc: f64| -> Option<(f64, f64)> {
-            let apex = self.recent_raw[apex_idx];
+            let apex = raw[apex_idx];
             let odx = cur_x - apex.x;
             let ody = cur_y - apex.y;
             let olen = odx.hypot(ody);
@@ -1141,14 +1338,14 @@ impl InputStabilizer {
             // 1. Locate incoming chord endpoint >= in_min_doc behind apex
             let mut in_idx = None;
             for i in (0..apex_idx).rev() {
-                let cand = self.recent_raw[i];
+                let cand = raw[i];
                 if (apex.x - cand.x).hypot(apex.y - cand.y) >= in_min_doc {
                     in_idx = Some(i);
                     break;
                 }
             }
             let in_idx = in_idx?;
-            let cand = self.recent_raw[in_idx];
+            let cand = raw[in_idx];
             let in_dx = apex.x - cand.x;
             let in_dy = apex.y - cand.y;
             let in_len = in_dx.hypot(in_dy);
@@ -1169,7 +1366,7 @@ impl InputStabilizer {
             // 2. Verify incoming leg is coherent & low-curvature (rejects smooth curved approaches)
             let mut prev_in_proj = 0.0f64;
             for j in (in_idx + 1)..apex_idx {
-                let pt = self.recent_raw[j];
+                let pt = raw[j];
                 let rx = pt.x - cand.x;
                 let ry = pt.y - cand.y;
                 let proj = rx * uix + ry * uiy;
@@ -1183,13 +1380,13 @@ impl InputStabilizer {
             // Immediate local incoming direction entering apex
             let mut loc_in_idx = in_idx;
             for i in (in_idx..apex_idx).rev() {
-                let pt = self.recent_raw[i];
+                let pt = raw[i];
                 if (apex.x - pt.x).hypot(apex.y - pt.y) >= local_min_doc {
                     loc_in_idx = i;
                     break;
                 }
             }
-            let loc_in_pt = self.recent_raw[loc_in_idx];
+            let loc_in_pt = raw[loc_in_idx];
             let lidx = apex.x - loc_in_pt.x;
             let lidy = apex.y - loc_in_pt.y;
             let lilen = lidx.hypot(lidy);
@@ -1206,7 +1403,7 @@ impl InputStabilizer {
             let mut prev_out_proj = 0.0f64;
             let mut loc_out: Option<(f64, f64, usize)> = None;
             for j in (apex_idx + 1)..n {
-                let pt = self.recent_raw[j];
+                let pt = raw[j];
                 let rx = pt.x - apex.x;
                 let ry = pt.y - apex.y;
                 let proj = rx * uox + ry * uoy;
@@ -1242,7 +1439,7 @@ impl InputStabilizer {
             let cur_cross = ulix * uloy - uliy * ulox;
             if loc_in_idx > 0 {
                 for i in (0..loc_in_idx).rev() {
-                    let prev_pt = self.recent_raw[i];
+                    let prev_pt = raw[i];
                     let pdx = loc_in_pt.x - prev_pt.x;
                     let pdy = loc_in_pt.y - prev_pt.y;
                     let plen = pdx.hypot(pdy);
@@ -1259,10 +1456,10 @@ impl InputStabilizer {
                 }
             }
             if loc_out_idx < n {
-                let loc_out_pt = self.recent_raw[loc_out_idx];
+                let loc_out_pt = raw[loc_out_idx];
                 let mut next_vec: Option<(f64, f64, f64)> = None;
                 for j in (loc_out_idx + 1)..n {
-                    let pt = self.recent_raw[j];
+                    let pt = raw[j];
                     let ndx = pt.x - loc_out_pt.x;
                     let ndy = pt.y - loc_out_pt.y;
                     let nlen = ndx.hypot(ndy);
@@ -1327,27 +1524,54 @@ impl InputStabilizer {
     }
 }
 
-/// Samples a cumulative-arc-length polyline `[(x, y, arc_s)]` at distance `target_s`.
+/// One node of the pen-up catch-up tail: a point on the real stylus path plus the stylus
+/// channels the pen had there, at cumulative arc length `arc_s`.
+#[derive(Debug, Clone, Copy)]
+struct TailNode {
+    x: f64,
+    y: f64,
+    pressure: f32,
+    tilt_x: f32,
+    tilt_y: f32,
+    twist: f32,
+    arc_s: f64,
+}
+
+/// Samples a catch-up tail polyline at arc length `target_s` (linear in position and channels).
 #[inline]
-fn sample_polyline_at_arc(pts: &[(f64, f64, f64)], target_s: f64) -> (f64, f64) {
-    if pts.is_empty() {
-        return (0.0, 0.0);
-    }
-    if pts.len() == 1 || target_s <= pts[0].2 {
-        return (pts[0].0, pts[0].1);
+fn sample_tail_at_arc(pts: &[TailNode], target_s: f64) -> TailNode {
+    let Some(&first) = pts.first() else {
+        return TailNode {
+            x: 0.0,
+            y: 0.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            arc_s: 0.0,
+        };
+    };
+    if pts.len() == 1 || target_s <= first.arc_s {
+        return first;
     }
     for w in pts.windows(2) {
-        if target_s <= w[1].2 {
-            let span = (w[1].2 - w[0].2).max(1e-9);
-            let frac = ((target_s - w[0].2) / span).clamp(0.0, 1.0);
-            return (
-                w[0].0 + (w[1].0 - w[0].0) * frac,
-                w[0].1 + (w[1].1 - w[0].1) * frac,
-            );
+        if target_s <= w[1].arc_s {
+            let span = (w[1].arc_s - w[0].arc_s).max(1e-9);
+            let frac = ((target_s - w[0].arc_s) / span).clamp(0.0, 1.0);
+            let ff = frac as f32;
+            let d_tw = wrap_angle_delta_deg(w[1].twist - w[0].twist);
+            return TailNode {
+                x: w[0].x + (w[1].x - w[0].x) * frac,
+                y: w[0].y + (w[1].y - w[0].y) * frac,
+                pressure: w[0].pressure + (w[1].pressure - w[0].pressure) * ff,
+                tilt_x: w[0].tilt_x + (w[1].tilt_x - w[0].tilt_x) * ff,
+                tilt_y: w[0].tilt_y + (w[1].tilt_y - w[0].tilt_y) * ff,
+                twist: (w[0].twist + d_tw * ff).rem_euclid(360.0),
+                arc_s: target_s,
+            };
         }
     }
-    let last = pts[pts.len() - 1];
-    (last.0, last.1)
+    pts[pts.len() - 1]
 }
 
 /// CSP Post-Correction (`postCorrection` 0..=5):
