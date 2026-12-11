@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-inkstudio-project">
+    <comment>Ink Studio Project File</comment>
+    <glob pattern="*.ink"/>
+  </mime-type>
+  <mime-type type="application/x-inkstudio-brush">
+    <comment>Ink Studio Brush Preset File</comment>
+    <glob pattern="*.inkb"/>
+  </mime-type>
+</mime-info>

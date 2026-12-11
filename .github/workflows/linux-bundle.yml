@@ -1,0 +1,161 @@
+name: Linux bundles
+
+# Builds the .deb, .rpm and .AppImage exactly like release.yml does (release config, updater
+# signature with a throwaway key) and checks what ends up inside, without publishing anything.
+# The packages are kept as run artifacts for manual testing on a real Linux desktop.
+
+on:
+  push:
+    branches: ['linux-port/**']
+  pull_request:
+    paths:
+      - 'src-tauri/tauri*.conf.json'
+      - 'src-tauri/linux/**'
+      - 'src-tauri/Cargo.toml'
+      - '.github/workflows/linux-bundle.yml'
+      - '.github/workflows/release.yml'
+      - '.github/scripts/verify-linux-bundles.sh'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bundle:
+    name: bundle (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # The release.yml list, plus the tools the checks below use.
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf pkg-config libssl-dev \
+            libwayland-dev libxkbcommon-dev libvulkan-dev libxi-dev libxdo-dev libfuse2 \
+            rpm cpio libarchive-tools desktop-file-utils jq \
+            mesa-vulkan-drivers xvfb x11-utils dbus
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          key: linux-bundle
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Same `--config` as the release, so the updater signature (.AppImage.sig) is produced too.
+      # The key is generated per run and never leaves the runner.
+      - name: Generate a throwaway updater signing key
+        run: |
+          npx tauri signer generate --ci -p "" -w "$RUNNER_TEMP/ci-updater.key"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$RUNNER_TEMP/ci-updater.key" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
+
+      - name: Build Linux bundles
+        id: build
+        env:
+          # linuxdeploy's bundled strip fails on the newer `.relr.dyn` ELF sections.
+          NO_STRIP: 'true'
+        run: npx tauri build --ci --config src-tauri/tauri.release.conf.json
+
+      - name: Check bundle contents
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash .github/scripts/verify-linux-bundles.sh target/release/bundle --expect-updater-sig
+
+      - name: Install the .deb (dependencies resolve on Ubuntu 22.04)
+        # Runs even when an earlier check failed, so one run reports everything.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          deb=$(ls target/release/bundle/deb/*.deb)
+          sudo apt-get install -y "./$deb"
+          dpkg -L "$(dpkg-deb -f "$deb" Package)" | grep -E '/usr/bin/|\.desktop$|mime/packages'
+          missing=$(ldd /usr/bin/ink-studio | grep 'not found' || true)
+          if [ -n "$missing" ]; then
+            echo "::error title=ldd::unresolved libraries: $missing"
+            exit 1
+          fi
+          # The dpkg triggers of shared-mime-info / desktop-file-utils have run by now.
+          grep -E 'application/x-inkstudio-(project|brush)' /usr/share/mime/globs2
+          grep -F 'x-scheme-handler/inkstudio' /usr/share/applications/mimeinfo.cache
+
+      - name: Install the .rpm on Fedora (dependency names exist there)
+        # Runs even when an earlier check failed, so one run reports everything.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD/target/release/bundle/rpm:/pkgs:ro" fedora:latest \
+            bash -euo pipefail -c '
+              dnf install -y --setopt=install_weak_deps=False /pkgs/*.rpm > /tmp/dnf.log 2>&1 \
+                || { tail -n 60 /tmp/dnf.log; exit 1; }
+              name=$(rpm -qp --qf "%{NAME}" /pkgs/*.rpm)
+              rpm -q --requires "$name"
+              rpm -ql "$name" | grep -E "/usr/bin/|\.desktop$|mime/packages"
+              missing=$(ldd /usr/bin/ink-studio | grep "not found" || true)
+              [ -z "$missing" ] || { echo "unresolved libraries: $missing"; exit 1; }
+            '
+
+      # Starts the installed app on Xvfb (lavapipe Vulkan) and prints the X11 WM_CLASS that the
+      # .desktop StartupWMClass must match. Fails if the app does not stay up.
+      - name: Smoke-start the installed app under Xvfb
+        # Runs even when an earlier check failed, so one run reports everything.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cat > "$RUNNER_TEMP/smoke.sh" <<'EOF'
+          set -u
+          export HOME="$(mktemp -d)"
+          unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+          ink-studio > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          classes=""
+          for _ in $(seq 1 60); do
+            sleep 1
+            kill -0 "$pid" 2>/dev/null || break
+            classes=$(xwininfo -root -tree 2>/dev/null | grep -oE '^ +0x[0-9a-f]+' \
+              | xargs -r -n1 xprop WM_CLASS -id 2>/dev/null | grep -v 'not found' | sort -u)
+            [ -n "$classes" ] && break
+          done
+          alive=no
+          kill -0 "$pid" 2>/dev/null && alive=yes
+          echo "app alive: $alive"
+          echo "WM_CLASS of the app windows:"
+          echo "${classes:-<none>}"
+          kill "$pid" 2>/dev/null; sleep 2; kill -9 "$pid" 2>/dev/null
+          echo "--- app log (tail)"; tail -n 40 "$RUNNER_TEMP/app.log"
+          [ "$alive" = yes ] || exit 1
+          [ -n "$classes" ] || { echo "no X11 window appeared"; exit 1; }
+          echo "$classes" | grep -q '"ink-studio"' || { echo "WM_CLASS does not match StartupWMClass=ink-studio"; exit 1; }
+          EOF
+          timeout -k 10 180 xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- bash "$RUNNER_TEMP/smoke.sh"
+
+      - name: Upload Linux bundles
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-studio-linux-bundles
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
+            target/release/bundle/appimage/*.AppImage
