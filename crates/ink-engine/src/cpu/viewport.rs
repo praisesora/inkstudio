@@ -145,10 +145,10 @@ pub struct CpuFrameStats {
 
 /// Doc→viewport affine mapping (doc = origin + sx * ax + sy * bx for viewport pixel centers).
 #[derive(Clone, Copy, Debug)]
-struct ViewMapping {
-    origin: (f32, f32),
-    dx: (f32, f32),
-    dy: (f32, f32),
+pub(super) struct ViewMapping {
+    pub(super) origin: (f32, f32),
+    pub(super) dx: (f32, f32),
+    pub(super) dy: (f32, f32),
     /// Inverse: viewport phys = inv_origin + doc_x * inv_dx + doc_y * inv_dy.
     inv_origin: (f32, f32),
     inv_dx: (f32, f32),
@@ -156,7 +156,7 @@ struct ViewMapping {
 }
 
 impl ViewMapping {
-    fn new(cam: &CameraState, doc_w: f32, doc_h: f32, dpr: f32) -> Self {
+    pub(super) fn new(cam: &CameraState, doc_w: f32, doc_h: f32, dpr: f32) -> Self {
         let dpr = if dpr.is_finite() && dpr > 0.05 { dpr } else { 1.0 };
         let zoom = cam.zoom.max(crate::camera::MIN_ZOOM);
         let (s, c) = cam.rotation.to_radians().sin_cos();
@@ -201,7 +201,7 @@ impl ViewMapping {
     }
 
     #[inline]
-    fn phys_to_doc(&self, px: f32, py: f32) -> (f32, f32) {
+    pub(super) fn phys_to_doc(&self, px: f32, py: f32) -> (f32, f32) {
         (
             self.origin.0 + px * self.dx.0 + py * self.dy.0,
             self.origin.1 + px * self.dx.1 + py * self.dy.1,
@@ -209,7 +209,7 @@ impl ViewMapping {
     }
 
     /// Viewport-pixel AABB of a document rect.
-    fn doc_rect_to_phys(&self, x0: f32, y0: f32, x1: f32, y1: f32, w: u32, h: u32) -> PxRect {
+    pub(super) fn doc_rect_to_phys(&self, x0: f32, y0: f32, x1: f32, y1: f32, w: u32, h: u32) -> PxRect {
         let pts = [
             self.doc_to_phys(x0, y0),
             self.doc_to_phys(x1, y0),

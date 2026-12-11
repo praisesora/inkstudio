@@ -1073,7 +1073,9 @@ impl EngineThreadState {
             let doc = mgr.active_document();
             match self.cpu.as_mut() {
                 Some(cpu) => {
-                    let (_stats, dirty) = cpu.render_frame(doc, Some(scratch.as_ref()), &params, cursor);
+                    let ants_time = cpu.ants_time_sec();
+                    let (_stats, dirty) =
+                        cpu.render_frame(doc, Some(scratch.as_ref()), &params, cursor, ants_time);
                     drop(mgr);
                     cpu.present(dirty)
                 }
@@ -1099,6 +1101,11 @@ impl EngineThreadState {
                 self.dirty = false;
                 self.skipped_retry_after_ms = 0.0;
                 self.consecutive_failed_rebuilds = 0;
+                if self.has_selection_cache.load(Ordering::Relaxed) {
+                    if let Some(cpu) = self.cpu.as_mut() {
+                        cpu.mark_marching_ants_rendered(clock::now_ms());
+                    }
+                }
                 if matches!(result, PresentResult::Presented) {
                     self.note_cpu_frame_presented(frame_start_ms);
                 } else {

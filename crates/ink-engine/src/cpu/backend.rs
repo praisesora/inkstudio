@@ -1,12 +1,15 @@
 //! State of the CPU compatibility backend owned by the engine thread: viewport compositor,
-//! presenter, brush tips, the active CPU stroke and the brush cursor overlay.
+//! presenter, brush tips, the active CPU stroke, selection marching ants / floating preview,
+//! and the brush cursor overlay.
 
 use super::present::{CpuPresenter, PresentResult};
+use super::selection::CpuSelectionOverlay;
 use super::stroke::{CpuStroke, CpuTipStore};
 use super::viewport::{CpuFrameStats, CpuViewParams, CpuViewportRenderer, PxRect};
 use crate::document::Document;
 use crate::memory::ScratchBackend;
 use crate::types::SurfaceTarget;
+use std::time::Instant;
 
 /// Brush cursor outline drawn over the CPU frame (viewport physical pixels).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,6 +29,9 @@ pub struct CpuBackend {
     pub stroke: Option<CpuStroke>,
     /// Active Free Transform / Perspective session.
     pub transform: Option<super::transform::CpuTransformSession>,
+    /// Selection floating pixels + animated marching ants overlay.
+    pub selection: CpuSelectionOverlay,
+    ants_start_instant: Instant,
     doc_w: u32,
     doc_h: u32,
     /// Canvas pixels hidden under the cursor drawn into the last frame.
@@ -46,6 +52,8 @@ impl CpuBackend {
             tips: CpuTipStore::new(),
             stroke: None,
             transform: None,
+            selection: CpuSelectionOverlay::new(),
+            ants_start_instant: Instant::now(),
             doc_w: doc_w.max(1),
             doc_h: doc_h.max(1),
             cursor_saved: None,
@@ -53,6 +61,21 @@ impl CpuBackend {
             reason,
             consecutive_present_failures: 0,
         }
+    }
+
+    #[inline]
+    pub fn ants_time_sec(&self) -> f32 {
+        self.ants_start_instant.elapsed().as_secs_f32()
+    }
+
+    #[inline]
+    pub fn should_redraw_marching_ants_idle(&self, now_ms: f64) -> bool {
+        self.selection.should_redraw_ants_idle(now_ms)
+    }
+
+    #[inline]
+    pub fn mark_marching_ants_rendered(&mut self, now_ms: f64) {
+        self.selection.mark_ants_rendered(now_ms);
     }
 
     pub fn doc_size(&self) -> (u32, u32) {
@@ -71,19 +94,22 @@ impl CpuBackend {
         (self.viewport.width, self.viewport.height)
     }
 
-    /// Composites the frame (only what changed) and draws the cursor. Returns the stats and the
-    /// rect that must be presented.
+    /// Composites the frame (only what changed), draws the selection overlay (floating pixels +
+    /// animated marching ants), and draws the cursor. Returns the stats and the rect that must be
+    /// presented.
     pub fn render_frame(
         &mut self,
         doc: Option<&Document>,
         scratch: Option<&dyn ScratchBackend>,
         params: &CpuViewParams,
         cursor: Option<CursorOverlay>,
+        ants_time_sec: f32,
     ) -> (CpuFrameStats, Option<PxRect>) {
         if let Some(d) = doc {
             self.set_doc_size(d.dimensions.width, d.dimensions.height);
         }
-        // 1. Put back the canvas pixels the previous cursor covered.
+        // 1. Put back the canvas pixels the previous overlays covered (reverse draw order:
+        //    cursor -> marching ants -> floating selection) so `viewport.render` sees pure document pixels.
         let mut extra: Option<PxRect> = None;
         if let Some((rect, saved)) = self.cursor_saved.take() {
             let w = self.viewport.width as usize;
@@ -96,13 +122,35 @@ impl CpuBackend {
                 extra = Some(rect);
             }
         }
+        let (prev_fl_rect, prev_ants_rect) = self.selection.restore(
+            &mut self.viewport.canvas,
+            self.viewport.width,
+            self.viewport.height,
+        );
+
         // 2. Canvas.
         let stats = self.viewport.render(doc, scratch, params);
         if stats.full_redraw {
             extra = None;
         }
         let mut dirty = PxRect::union_opt(stats.dirty, extra);
-        // 3. Cursor.
+
+        // 3. Selection floating pixels + animated marching ants.
+        let sel_dirty = self.selection.draw(
+            &mut self.viewport.canvas,
+            self.viewport.width,
+            self.viewport.height,
+            doc,
+            params,
+            ants_time_sec,
+            if stats.full_redraw { None } else { prev_fl_rect },
+            if stats.full_redraw { None } else { prev_ants_rect },
+        );
+        if !stats.full_redraw {
+            dirty = PxRect::union_opt(dirty, sel_dirty);
+        }
+
+        // 4. Cursor.
         if let Some(c) = cursor {
             if let Some(r) = self.draw_cursor(&c) {
                 dirty = PxRect::union_opt(dirty, Some(r));
@@ -211,6 +259,7 @@ impl CpuBackend {
     /// Drops caches (memory trim). The next frame redraws everything.
     pub fn trim(&mut self) {
         self.viewport.clear_caches();
+        self.selection.clear();
         self.cursor_saved = None;
     }
 }

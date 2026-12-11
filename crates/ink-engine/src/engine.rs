@@ -3839,11 +3839,16 @@ impl EngineThreadState {
                 }
             }
 
-            // Animate GPU marching ants at Wave 2A's 18 Hz idle cadence using lock-free cached
-            // selection presence (ZERO `documents.read()` per wake solely to poll selection!).
+            // Animate marching ants at Wave 2A's 18 Hz idle cadence (both GPU and CPU backends)
+            // using lock-free cached selection presence (ZERO `documents.read()` per wake!).
             let has_active_sel =
                 self.visible && self.has_selection_cache.load(Ordering::Relaxed);
-            if has_active_sel && !self.is_cpu_mode() && self.renderer.should_redraw_marching_ants_idle(now) {
+            let should_redraw_ants = if let Some(cpu) = self.cpu.as_ref() {
+                cpu.should_redraw_marching_ants_idle(now)
+            } else {
+                self.renderer.should_redraw_marching_ants_idle(now)
+            };
+            if has_active_sel && should_redraw_ants {
                 self.dirty = true;
             }
 

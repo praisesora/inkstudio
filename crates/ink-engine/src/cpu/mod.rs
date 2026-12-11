@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod present;
 pub mod preview;
+pub mod selection;
 pub mod stroke;
 pub mod transform;
 pub mod viewport;
