@@ -1598,13 +1598,23 @@ pub fn native_collab_remote_stroke_chunk(
     native_engine::remote_stroke_chunk(peer_id, stroke_id, points);
 }
 
+/// The peer lifted the pen. The draft stays on screen until the stroke's tiles are applied
+/// (`native_collab_apply_tile_deltas` with `x-dispose-strokes`) or a 10 s safety timeout.
 #[tauri::command]
-pub fn native_collab_remote_stroke_finish(
-    peer_id: String,
-    stroke_id: String,
-    expected_tiles: Option<u32>,
-) {
-    native_engine::remote_stroke_finish(peer_id, stroke_id, expected_tiles.unwrap_or(0));
+pub fn native_collab_remote_stroke_finish(peer_id: String, stroke_id: String) {
+    native_engine::remote_stroke_finish(peer_id, stroke_id);
+}
+
+/// Drops every live draft on a layer (peer deleted / cleared it).
+#[tauri::command]
+pub fn native_collab_remote_layer_dispose(layer_id: String) {
+    native_engine::remote_layer_dispose(layer_id);
+}
+
+/// Drops every live draft (document replaced by a sync, disconnected).
+#[tauri::command]
+pub fn native_collab_remote_drafts_clear() {
+    native_engine::remote_drafts_clear();
 }
 
 #[tauri::command]
@@ -1719,7 +1729,6 @@ pub async fn native_collab_apply_tile_delta(
                 .ok_or_else(|| format!("Document not found: {did}"))?;
             apply_tile_delta_packet(doc, &layer_id, &body, bump_epoch, Some(scratch.as_ref()))?
         };
-        native_engine::remote_notify_tile_delta(layer_id.clone());
         native_engine::sync_active_document();
         emit_doc_pixels_changed(&app, &did, vec![layer_id.clone()]);
         native_docs::spawn_thumbnail_generation(app, did, vec![layer_id]);
@@ -1740,6 +1749,11 @@ pub async fn native_collab_apply_tile_delta(
 ///   no longer stall the local user's live stroke on lock contention,
 /// - triggers a single document re-sync and NO per-tile thumbnail regeneration (the frontend
 ///   already requests debounced layer thumbnails after each applied batch).
+///
+/// Optional `x-dispose-strokes` header (percent-encoded JSON `[[peerId, strokeId], ...]`): the
+/// live drafts of those finished strokes are dropped in the SAME engine step that re-syncs the
+/// document (sent while the document write lock is still held), so the frame that first shows
+/// the committed tiles no longer draws the draft — no flash, no double-darkening.
 #[tauri::command]
 pub async fn native_collab_apply_tile_deltas(
     app: tauri::AppHandle,
@@ -1757,6 +1771,13 @@ pub async fn native_collab_apply_tile_deltas(
         .and_then(|v| v.to_str().ok())
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
+    let mut dispose_strokes: Vec<(String, String)> = request
+        .headers()
+        .get("x-dispose-strokes")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| crate::percent_decode(s).ok())
+        .and_then(|s| serde_json::from_str::<Vec<(String, String)>>(&s).ok())
+        .unwrap_or_default();
     let body = match request.body() {
         tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
         _ => return Err("Expected raw binary tile delta batch body".to_string()),
@@ -1765,6 +1786,9 @@ pub async fn native_collab_apply_tile_deltas(
     tauri::async_runtime::spawn_blocking(move || -> Result<u32, String> {
         let entries = parse_tile_delta_batch(&body)?;
         if entries.is_empty() {
+            if !dispose_strokes.is_empty() {
+                native_engine::remote_strokes_handoff(dispose_strokes);
+            }
             return Ok(0);
         }
         let did = resolve_doc_id(doc_id_hdr.as_deref())?;
@@ -1789,12 +1813,16 @@ pub async fn native_collab_apply_tile_deltas(
                     }
                 }
             }
+            // Still under the write lock: the engine cannot render the new tiles before it
+            // has the handoff (draft drop + doc sync) queued.
+            if !dispose_strokes.is_empty() {
+                native_engine::remote_strokes_handoff(std::mem::take(&mut dispose_strokes));
+            } else if applied_count > 0 {
+                native_engine::sync_active_document();
+            }
         }
         if applied_count > 0 {
-            for layer_id in &applied_layers {
-                native_engine::remote_notify_tile_delta(layer_id.clone());
-            }
-            native_engine::sync_active_document();
+            applied_layers.dedup();
             emit_doc_pixels_changed(&app, &did, applied_layers);
         }
         Ok(applied_count)

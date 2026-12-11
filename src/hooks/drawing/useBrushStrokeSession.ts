@@ -23,11 +23,37 @@ import {
 } from '../../utils/pressureCurve';
 import { enforceColorMode } from '../../utils/colorUtils';
 import {
+  NativeCommittedStrokePoint,
   NativeStrokeCommittedEvent,
+  subscribeNativeCollabLiveStrokeCancel,
+  subscribeNativeCollabLiveStrokeChunk,
+  subscribeNativeCollabLiveStrokeStart,
   subscribeNativeStrokeCommitted,
 } from '../../utils/nativeEngineBridge';
 import { commitVectorStrokeOrErase } from './useVectorDrawing';
-import { LastStrokeEndState, PushHistoryStepFn } from './types';
+import {
+  CollabStrokeFinishOptions,
+  CollabStrokeStartExtras,
+  LastStrokeEndState,
+  PushHistoryStepFn,
+} from './types';
+
+/** Vector-layer live strokes stream their points to peers this often (ms). */
+export const VECTOR_LIVE_CHUNK_INTERVAL_MS = 30;
+
+function nativePointToPoint(p: NativeCommittedStrokePoint): Point {
+  return {
+    x: p.x,
+    y: p.y,
+    pressure: p.pressure,
+    width: p.width,
+    tiltX: p.tiltX,
+    tiltY: p.tiltY,
+    twist: p.twist,
+    timestamp: p.timestampMs,
+    isCorner: p.isCorner,
+  };
+}
 
 /**
  * Mirrors one committed native stroke to peers.
@@ -116,7 +142,8 @@ export interface UseBrushStrokeSessionParams {
         layerId: string,
         brushSettings: BrushSettings,
         tool: ToolType,
-        startPoint: Point
+        startPoint: Point,
+        extras?: CollabStrokeStartExtras
       ) => void)
     | undefined
   >;
@@ -129,7 +156,8 @@ export interface UseBrushStrokeSessionParams {
         layerId: string,
         endPoint: Point,
         dirtyRect?: DirtyRect,
-        vectorStroke?: VectorStroke
+        vectorStroke?: VectorStroke,
+        options?: CollabStrokeFinishOptions
       ) => void)
     | undefined
   >;
@@ -196,6 +224,11 @@ export function useBrushStrokeSession(
     cachedRect: DOMRect | null;
     statRaf: number | null;
     pendingStat: { x: number | null; y: number | null; pressure: number } | null;
+    /** The vector stroke was announced to peers (STROKE_START sent). */
+    liveAnnounced: boolean;
+    liveLayerId: string | null;
+    livePending: Point[];
+    liveLastFlush: number;
   }>({
     activePointerId: null,
     strokeId: null,
@@ -207,7 +240,18 @@ export function useBrushStrokeSession(
     cachedRect: null,
     statRaf: null,
     pendingStat: null,
+    liveAnnounced: false,
+    liveLayerId: null,
+    livePending: [],
+    liveLastFlush: 0,
   });
+
+  /**
+   * Native strokes announced live (STROKE_START already sent from the engine's live-stroke
+   * event) and their latest streamed point: the commit must not announce them again, and a
+   * cancel must tell peers to drop the draft.
+   */
+  const liveStartedStrokeIdsRef = useRef<Map<string, { layerId: string; last: Point }>>(new Map());
 
   const getTool = useCallback(
     (): ToolType => toolOverrideRef.current ?? useToolStore.getState().tool,
@@ -296,6 +340,23 @@ export function useBrushStrokeSession(
 
   const abortActiveStroke = useCallback(() => {
     const s = vectorStateRef.current;
+    if (s.liveAnnounced && s.strokeId && s.liveLayerId) {
+      // Peers already show this vector stroke live: tell them to drop it.
+      const last = s.points[s.points.length - 1];
+      if (last) {
+        paramsRef.current.onCollabStrokeFinishRef.current?.(
+          s.strokeId,
+          s.liveLayerId,
+          last,
+          undefined,
+          undefined,
+          { expectedTileCount: 0, cancelled: true }
+        );
+      }
+    }
+    s.liveAnnounced = false;
+    s.liveLayerId = null;
+    s.livePending = [];
     if (
       s.activePointerId !== null &&
       interactionRef.current?.hasPointerCapture?.(s.activePointerId)
@@ -399,39 +460,78 @@ export function useBrushStrokeSession(
       const onStart = paramsRef.current.onCollabStrokeStartRef.current;
       const onFinish = paramsRef.current.onCollabStrokeFinishRef.current;
 
+      const live = liveStartedStrokeIdsRef.current.get(strokeId);
+      if (live) {
+        // Already announced (and streamed) live: no second STROKE_START. STROKE_FINISH follows
+        // the stroke's tiles on the wire so peers can hand the draft over to them atomically.
+        liveStartedStrokeIdsRef.current.delete(strokeId);
+        const end = rawPts && rawPts.length > 0 ? nativePointToPoint(rawPts[rawPts.length - 1]) : live.last;
+        syncCommittedNativeStroke(ev, strokeId, docId, () => {
+          paramsRef.current.onCollabStrokeFinishRef.current?.(strokeId, layerId, end, dirtyRect);
+        });
+        return;
+      }
+
       if (!rawPts || rawPts.length === 0 || !onStart || !onFinish) {
         // No stroke endpoints to announce: the pixels must still reach peers.
         syncCommittedNativeStroke(ev, strokeId, docId);
         return;
       }
 
-      const toPoint = (p: (typeof rawPts)[number]): Point => ({
-        x: p.x,
-        y: p.y,
-        pressure: p.pressure,
-        width: p.width,
-        tiltX: p.tiltX,
-        tiltY: p.tiltY,
-        twist: p.twist,
-        timestamp: p.timestampMs,
-        isCorner: p.isCorner,
-      });
-      const first = toPoint(rawPts[0]);
-      const last = toPoint(rawPts[rawPts.length - 1]);
+      const first = nativePointToPoint(rawPts[0]);
+      const last = nativePointToPoint(rawPts[rawPts.length - 1]);
       const bs = getBrushSettings();
       const tool = getTool();
-      // Native raster strokes sync authoritatively as pixel tiles. The intermediate points are NOT
-      // re-streamed (STROKE_CHUNK): peers never rasterize them, so sending thousands of points per
-      // stroke only burned bandwidth, relay op-log memory and main-thread time on both ends.
-      onStart(strokeId, layerId, bs, tool, first);
+      // Not announced live (e.g. a mask stroke, or collab points were off): announce it now; the
+      // pixels themselves travel as tiles, so peers draw no draft for it.
+      onStart(strokeId, layerId, bs, tool, first, { noDraft: true });
       // STROKE_FINISH is emitted only once the stroke's tiles are queued, so it is ordered after
       // them on the wire and carries the exact expected tile count.
       syncCommittedNativeStroke(ev, strokeId, docId, () => {
         paramsRef.current.onCollabStrokeFinishRef.current?.(strokeId, layerId, last, dirtyRect);
       });
     });
+    // Live strokes (collab sessions only): the engine streams the stabilized points while the
+    // pen is down, so peers draw a live draft at the right place in their layer stack.
+    const isOtherDoc = (docId?: string | null) => {
+      const curDocId = paramsRef.current.activeSessionId;
+      return Boolean(curDocId && docId && docId !== curDocId);
+    };
+    const unsubLiveStart = subscribeNativeCollabLiveStrokeStart((ev) => {
+      if (isOtherDoc(ev.docId) || !multiplayerService.isConnected()) return;
+      const onStart = paramsRef.current.onCollabStrokeStartRef.current;
+      if (!onStart || !ev.strokeId) return;
+      const first = nativePointToPoint(ev.firstPoint);
+      onStart(ev.strokeId, ev.layerId, getBrushSettings(), getTool(), first, {
+        symmetryRuler: ev.symmetryRuler ?? null,
+      });
+      liveStartedStrokeIdsRef.current.set(ev.strokeId, { layerId: ev.layerId, last: first });
+    });
+    const unsubLiveChunk = subscribeNativeCollabLiveStrokeChunk((ev) => {
+      const live = liveStartedStrokeIdsRef.current.get(ev.strokeId);
+      if (!live || !ev.points || ev.points.length === 0) return;
+      const pts = ev.points.map(nativePointToPoint);
+      live.last = pts[pts.length - 1];
+      paramsRef.current.onCollabStrokeChunkRef.current?.(ev.strokeId, pts);
+    });
+    const unsubLiveCancel = subscribeNativeCollabLiveStrokeCancel((ev) => {
+      const live = liveStartedStrokeIdsRef.current.get(ev.strokeId);
+      if (!live) return;
+      liveStartedStrokeIdsRef.current.delete(ev.strokeId);
+      paramsRef.current.onCollabStrokeFinishRef.current?.(
+        ev.strokeId,
+        live.layerId,
+        live.last,
+        undefined,
+        undefined,
+        { expectedTileCount: 0, cancelled: true }
+      );
+    });
     return () => {
       unsubCommitted();
+      unsubLiveStart();
+      unsubLiveChunk();
+      unsubLiveCancel();
     };
   }, [getBrushSettings, getTool]);
 
@@ -463,13 +563,25 @@ export function useBrushStrokeSession(
       recoveryService.setDrawingActive(true);
       uiStoreActions.setIsDrawing(true);
 
+      // Live vector stroke for peers (the vector eraser removes whole strokes: no live draft).
+      s.liveAnnounced = false;
+      s.liveLayerId = null;
+      s.livePending = [];
+      s.liveLastFlush = performance.now();
+      const onStart = p.onCollabStrokeStartRef.current;
+      if (tool !== 'eraser' && onStart && multiplayerService.isConnected()) {
+        onStart(s.strokeId, activeLayer.id, getBrushSettings(), tool, pt);
+        s.liveAnnounced = true;
+        s.liveLayerId = activeLayer.id;
+      }
+
       try {
         interactionRef.current?.setPointerCapture?.(e.pointerId);
       } catch {
         // Ignore pointer capture errors
       }
     },
-    [getCanvasPoint, getTool, interactionRef, isDrawingRef, viewportRef]
+    [getBrushSettings, getCanvasPoint, getTool, interactionRef, isDrawingRef, viewportRef]
   );
 
   const handlePointerMove = useCallback(
@@ -496,6 +608,16 @@ export function useBrushStrokeSession(
         s.minY = Math.min(s.minY, sample.y - sample.width);
         s.maxX = Math.max(s.maxX, sample.x + sample.width);
         s.maxY = Math.max(s.maxY, sample.y + sample.width);
+      }
+      if (s.liveAnnounced && s.strokeId) {
+        for (const sample of samples) s.livePending.push(sample);
+        const now = performance.now();
+        if (now - s.liveLastFlush >= VECTOR_LIVE_CHUNK_INTERVAL_MS && s.livePending.length > 0) {
+          const pts = s.livePending;
+          s.livePending = [];
+          s.liveLastFlush = now;
+          p.onCollabStrokeChunkRef.current?.(s.strokeId, pts);
+        }
       }
     },
     [dispatchPointerStat, getCanvasPoint, getTool, isDrawingRef]
@@ -558,15 +680,24 @@ export function useBrushStrokeSession(
             width: last.width,
             layerId: p.activeLayerIdRef.current,
           };
+          if (s.liveAnnounced && s.strokeId && s.livePending.length > 0) {
+            p.onCollabStrokeChunkRef.current?.(s.strokeId, s.livePending);
+          }
+          s.livePending = [];
           p.onCollabStrokeFinishRef.current?.(
             s.strokeId || `vec-${Date.now()}`,
             p.activeLayerIdRef.current,
             last,
             undefined,
-            vecStroke
+            vecStroke,
+            // Announced live but nothing was committed: peers drop the draft.
+            s.liveAnnounced && !vecStroke ? { expectedTileCount: 0, cancelled: true } : undefined
           );
         }
       } finally {
+        s.liveAnnounced = false;
+        s.liveLayerId = null;
+        s.livePending = [];
         s.activePointerId = null;
         s.strokeId = null;
         s.points = [];

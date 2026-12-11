@@ -1326,23 +1326,15 @@ fn test_phase6_collab_gpu_draft_handoff_wire_codec_and_webp() {
         render_doc(&mut renderer, &blank, &disp, &vp, &cam);
         let (_, _, before_px) = renderer.readback_headless_rgba8().unwrap();
 
-        renderer.remote_stroke_start(RemoteStrokeStartParams {
-            peer_id: "peer-alice".into(),
-            stroke_id: "stroke-1".into(),
-            layer_id: blid.clone(),
-            color: "#ff2244".into(),
-            size: 40.0,
-            opacity: 1.0,
-            hardness: 0.9,
-            is_eraser: false,
-            use_pressure_size: false,
-        });
+        let mut start = RemoteStrokeStartParams::basic("peer-alice", "stroke-1", &blid, "#ff2244", 40.0);
+        start.hardness = 0.9;
+        renderer.remote_stroke_start(start);
         renderer.remote_stroke_chunk(
             "peer-alice",
             "stroke-1",
             &[
-                RemoteStrokePoint { x: 160.0, y: 256.0, pressure: 1.0 },
-                RemoteStrokePoint { x: 350.0, y: 256.0, pressure: 1.0 },
+                RemoteStrokePoint::new(160.0, 256.0, 1.0),
+                RemoteStrokePoint::new(350.0, 256.0, 1.0),
             ],
         );
         assert!(renderer.remote_drafts().has_active_drafts());
@@ -1361,9 +1353,10 @@ fn test_phase6_collab_gpu_draft_handoff_wire_codec_and_webp() {
             .count();
         assert!(lit > 100, "Remote peer GPU draft stroke must composite live (lit={lit})");
 
-        renderer.remote_stroke_finish("peer-alice", "stroke-1", 1);
+        renderer.remote_stroke_finish("peer-alice", "stroke-1");
         assert_eq!(renderer.remote_drafts().active_session_count(), 1);
-        renderer.remote_notify_tile_delta(&blid);
+        // Handoff: the committed tiles landed -> the draft goes in the same step.
+        renderer.remote_strokes_handoff(&[("peer-alice".to_string(), "stroke-1".to_string())]);
         assert_eq!(renderer.remote_drafts().active_session_count(), 0);
     }
 

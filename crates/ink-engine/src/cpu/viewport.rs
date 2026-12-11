@@ -13,6 +13,7 @@
 //! Layer stack semantics follow `io::compositor_cpu::composite_document_full_rgba` (the export
 //! compositor), so what the user sees in compatibility mode is what gets exported.
 
+use crate::collab::CpuRemoteDraftManager;
 use crate::compositor::select_lod_for_zoom;
 use crate::document::{BlendMode, Document, LayerType};
 use crate::io::compositor_cpu::{apply_layer_color_tint_tile, blend_rgba8_over, CompiledAdjustment};
@@ -389,7 +390,7 @@ impl CpuViewportRenderer {
     }
 
     /// Builds the bottom-to-top stack of layers that can contribute pixels (export semantics).
-    fn build_stack(&mut self, doc: &Document) -> Vec<StackEntry> {
+    fn build_stack(&mut self, doc: &Document, drafts: Option<&CpuRemoteDraftManager>) -> Vec<StackEntry> {
         let mut entries: Vec<StackEntry> = Vec::with_capacity(doc.layers.len());
         let mut base_ok = false;
         for (idx, layer) in doc.layers.iter().enumerate().rev() {
@@ -423,7 +424,10 @@ impl CpuViewportRenderer {
                 });
                 continue;
             }
-            if !visible || opacity <= 0.001 || layer.grid.tiles.is_empty() {
+            // An empty layer still contributes while a collaborator's live stroke is on it.
+            let empty = layer.grid.tiles.is_empty()
+                && !drafts.is_some_and(|d| d.layer_has_drafts(&meta.id));
+            if !visible || opacity <= 0.001 || empty {
                 if !clipped {
                     base_ok = false;
                 }
@@ -511,6 +515,17 @@ impl CpuViewportRenderer {
         scratch: Option<&dyn ScratchBackend>,
         params: &CpuViewParams,
     ) -> CpuFrameStats {
+        self.render_with_drafts(doc, scratch, params, None)
+    }
+
+    /// [`Self::render`] plus collaborators' live strokes composited on their layers.
+    pub fn render_with_drafts(
+        &mut self,
+        doc: Option<&Document>,
+        scratch: Option<&dyn ScratchBackend>,
+        params: &CpuViewParams,
+        drafts: Option<&CpuRemoteDraftManager>,
+    ) -> CpuFrameStats {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame = self.frame_counter;
         let (w, h) = (params.width_px.max(1), params.height_px.max(1));
@@ -545,7 +560,7 @@ impl CpuViewportRenderer {
         self.last_lod = lod;
 
         let vis = visible_tiles(&mapping, w, h, doc_w, doc_h, lod);
-        let stack = self.build_stack(doc);
+        let stack = self.build_stack(doc, drafts);
         let sig = Self::stack_signature(doc, &stack);
 
         // --- 1. Coarse layer tiles (LOD >= 1): validate per LOD-0 child, rebuild changed quadrants.
@@ -603,7 +618,13 @@ impl CpuViewportRenderer {
         let mut to_build: Vec<(i32, i32, u64)> = Vec::new();
         for ty in vis.ty0..vis.ty0 + vis.rows {
             for tx in vis.tx0..vis.tx0 + vis.cols {
-                let key = self.flat_key(doc, &stack, sig, lod, tx, ty);
+                let mut key = self.flat_key(doc, &stack, sig, lod, tx, ty);
+                if let Some(d) = drafts {
+                    let v = d.region_version(lod, tx, ty);
+                    if v != 0 {
+                        key = key.wrapping_mul(0x0000_0100_0000_01b3) ^ v;
+                    }
+                }
                 match self.flat.get_mut(&(lod, tx, ty)) {
                     Some(ft) if ft.key == key => ft.last_used = frame,
                     _ => to_build.push((tx, ty, key)),
@@ -617,7 +638,7 @@ impl CpuViewportRenderer {
             let built: Vec<(i32, i32, u64, Option<Box<[u32]>>)> = to_build
                 .par_iter()
                 .map(|&(tx, ty, key)| {
-                    let data = build_flat_tile(doc, &stack, lod_tiles, lod, tx, ty, scratch);
+                    let data = build_flat_tile(doc, &stack, lod_tiles, lod, tx, ty, scratch, drafts);
                     (tx, ty, key, data)
                 })
                 .collect();
@@ -1026,8 +1047,10 @@ fn build_flat_tile(
     tx: i32,
     ty: i32,
     scratch: Option<&dyn ScratchBackend>,
+    drafts: Option<&CpuRemoteDraftManager>,
 ) -> Option<Box<[u32]>> {
     let coord = TileCoord::new(tx, ty);
+    let mut draft_buf: Vec<u8> = Vec::new();
     let mut acc: Vec<u8> = Vec::new();
     let mut layer_buf: Vec<u8> = Vec::new();
     let mut tmp: Vec<u8> = Vec::new();
@@ -1124,7 +1147,27 @@ fn build_flat_tile(
             };
             lod_tiles.get(&k).and_then(|t| t.data.as_deref())
         };
-        let Some(src) = src.filter(|s| s.len() >= BYTES_32BIT) else {
+        let src = src.filter(|s| s.len() >= BYTES_32BIT);
+        // Collaborators' live strokes on this layer, composited into a copy of its tile
+        // (over / atop when alpha-locked / destination-out for erasers) so the layer's mask,
+        // clipping, blend mode and opacity apply to them like to committed pixels.
+        let src: Option<&[u8]> = match drafts {
+            Some(d) if d.layer_has_drafts(&layer.meta.id) => {
+                draft_buf.clear();
+                match src {
+                    Some(s) => draft_buf.extend_from_slice(&s[..BYTES_32BIT]),
+                    None => draft_buf.resize(BYTES_32BIT, 0),
+                }
+                let alpha_locked = layer.meta.alpha_locked.unwrap_or(false);
+                if d.apply_to_layer_tile(&layer.meta.id, lod, tx, ty, alpha_locked, &mut draft_buf) {
+                    Some(&draft_buf[..])
+                } else {
+                    src
+                }
+            }
+            _ => src,
+        };
+        let Some(src) = src else {
             if !e.clipped && e.store_base_alpha {
                 base_valid = false;
             }

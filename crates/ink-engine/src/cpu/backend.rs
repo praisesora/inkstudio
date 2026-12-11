@@ -6,6 +6,7 @@ use super::present::{CpuPresenter, PresentResult};
 use super::selection::CpuSelectionOverlay;
 use super::stroke::{CpuStroke, CpuTipStore};
 use super::viewport::{CpuFrameStats, CpuViewParams, CpuViewportRenderer, PxRect};
+use crate::collab::CpuRemoteDraftManager;
 use crate::document::Document;
 use crate::memory::ScratchBackend;
 use crate::types::SurfaceTarget;
@@ -40,6 +41,8 @@ pub struct CpuBackend {
     /// Why the CPU backend is active (diagnostics / logs).
     pub reason: String,
     pub consecutive_present_failures: u32,
+    /// Collaborators' live strokes, composited per layer by `viewport`.
+    pub remote_drafts: CpuRemoteDraftManager,
 }
 
 impl CpuBackend {
@@ -60,6 +63,7 @@ impl CpuBackend {
             last_stats: CpuFrameStats::default(),
             reason,
             consecutive_present_failures: 0,
+            remote_drafts: CpuRemoteDraftManager::new(),
         }
     }
 
@@ -129,7 +133,9 @@ impl CpuBackend {
         );
 
         // 2. Canvas.
-        let stats = self.viewport.render(doc, scratch, params);
+        self.remote_drafts.expire_stale(Instant::now());
+        let drafts = self.remote_drafts.has_active_drafts().then_some(&self.remote_drafts);
+        let stats = self.viewport.render_with_drafts(doc, scratch, params, drafts);
         if stats.full_redraw {
             extra = None;
         }

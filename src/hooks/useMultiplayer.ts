@@ -100,6 +100,7 @@ import {
   NICKNAME_STORAGE_KEY as NICKNAME_KEY,
 } from '../types/settings';
 import { createPeerCursorStore, PeerCursorStore } from '../utils/peerCursorStore';
+import { NativeTileApplyPipeline, remoteDraftController } from '../utils/collabRemoteDrafts';
 import { listenForDeepLinks, takePendingDeepLinks } from '../utils/deepLink';
 import { t, td } from '../i18n';
 
@@ -625,38 +626,35 @@ export function useMultiplayer({
   showToastRef.current = showToast;
 
   // Ordered native tile-apply pipeline: packets are applied strictly in arrival order, one native
-  // batch call at a time (see `native_collab_apply_tile_deltas`).
-  const nativeTileApplyQueueRef = useRef<Array<{ layerId: string; packet: Uint8Array }>>([]);
-  const nativeTileApplyInFlightRef = useRef(false);
+  // batch call at a time (see `native_collab_apply_tile_deltas`), through the shared
+  // native-collab FIFO: tiles that land right behind DOC_SYNC_RESPONSE / LAYER_ADD / LAYER_CLEAR
+  // wait for those native ops instead of racing them (a tile applied before its document or
+  // layer exists was silently dropped). Drafts of finished strokes are dropped in the same
+  // native step that shows their tiles (no flash).
+  const nativeTileApplyRef = useRef<NativeTileApplyPipeline | null>(null);
+  if (nativeTileApplyRef.current === null) {
+    nativeTileApplyRef.current = new NativeTileApplyPipeline((batch, disposeStrokes) =>
+      runSerializedNativeCollabOp(() =>
+        nativeCollabApplyTileDeltas(batch, true, null, disposeStrokes)
+      )
+    );
+  }
+  const nativeTileApply = nativeTileApplyRef.current;
 
   const pumpNativeTileApplies = useCallback(() => {
-    if (nativeTileApplyInFlightRef.current) return;
-    const queue = nativeTileApplyQueueRef.current;
-    if (queue.length === 0) return;
-    const batch = queue.splice(0, queue.length);
-    nativeTileApplyInFlightRef.current = true;
-    // Through the shared native-collab FIFO: tiles that land right behind DOC_SYNC_RESPONSE /
-    // LAYER_ADD / LAYER_CLEAR wait for those native ops instead of racing them (a tile applied
-    // before its document or layer exists was silently dropped).
-    void runSerializedNativeCollabOp(() => nativeCollabApplyTileDeltas(batch, true))
-      .catch((err) => {
-        console.error('[Multiplayer] Failed to apply remote tile batch:', err);
-      })
-      .finally(() => {
-        nativeTileApplyInFlightRef.current = false;
-        if (nativeTileApplyQueueRef.current.length > 0) {
-          pumpNativeTileApplies();
-        }
-      });
-  }, []);
+    nativeTileApply.pump();
+  }, [nativeTileApply]);
 
-  const enqueueNativeTileApply = useCallback((layerId: string, packet: Uint8Array) => {
-    nativeTileApplyQueueRef.current.push({ layerId, packet });
-  }, []);
+  const enqueueNativeTileApply = useCallback(
+    (layerId: string, packet: Uint8Array) => {
+      nativeTileApply.enqueueTile(layerId, packet);
+    },
+    [nativeTileApply]
+  );
 
   const clearPendingTileBatch = useCallback(() => {
     tileBatchEpochRef.current++;
-    nativeTileApplyQueueRef.current.length = 0;
+    nativeTileApply.clearTiles();
     if (tileBatchRafRef.current !== null) {
       if (typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(tileBatchRafRef.current);
@@ -764,6 +762,23 @@ export function useMultiplayer({
       }
     }
   }, []);
+
+  /**
+   * STROKE_FINISH of a remote raster stroke: every tile of it arrived before this message
+   * (the author sends FINISH behind its tiles), so flush the coalescing batch now and queue the
+   * draft's disposal right behind those tiles in the native FIFO. A cancelled stroke has no
+   * tiles: its draft goes in the next native step.
+   */
+  const handoffRemoteDraft = useCallback(
+    (peerId: string, strokeId: string) => {
+      if (!remoteDraftController.finish(peerId, strokeId)) return;
+      flushPendingTileBatch();
+      nativeTileApply.enqueueHandoff(peerId, strokeId);
+      remoteDraftController.forget(peerId, strokeId);
+      pumpNativeTileApplies();
+    },
+    [flushPendingTileBatch, pumpNativeTileApplies]
+  );
 
   const scheduleTileBatchFlush = useCallback(() => {
     if (tileBatchRafRef.current !== null || tileBatchMicrotaskPendingRef.current) return;
@@ -1174,7 +1189,7 @@ export function useMultiplayer({
       // Never hash the whole document while the user is mid-stroke (native strokes don't set
       // `activeStrokeId`; they are only announced after commit).
       if (multiplayerService.hasActiveLocalStroke() || useUiStore.getState().isDrawing) return;
-      if (nativeTileApplyInFlightRef.current || nativeTileApplyQueueRef.current.length > 0) return;
+      if (nativeTileApply.isInFlight || nativeTileApply.pendingTileCount > 0) return;
       const lastActivity = Math.max(
         lastActivityAtRef.current,
         multiplayerService.getLastMutationTxAt()
@@ -1825,6 +1840,11 @@ export function useMultiplayer({
 
         case 'STROKE_FINISH': {
           const finishMsg = msg as StrokeFinishMessage;
+          // Vector strokes are rasterized by the receiver itself: `useCollabSync` drops their
+          // draft once that is done.
+          if (!finishMsg.vectorStroke && finishMsg.strokeId) {
+            handoffRemoteDraft(String(finishMsg.peerId), finishMsg.strokeId);
+          }
           onRemoteStrokeFinishRef.current?.(finishMsg);
           break;
         }
@@ -1996,8 +2016,8 @@ export function useMultiplayer({
           if (
             multiplayerService.hasActiveLocalStroke() ||
             useUiStore.getState().isDrawing ||
-            nativeTileApplyInFlightRef.current ||
-            nativeTileApplyQueueRef.current.length > 0 ||
+            nativeTileApply.isInFlight ||
+            nativeTileApply.pendingTileCount > 0 ||
             nowMs - lastActivity < idleThreshold ||
             multiplayerService.getActiveTileQueueDepth() > 0 ||
             pendingTileBatchRef.current.size > 0
@@ -2151,6 +2171,7 @@ export function useMultiplayer({
     clearPendingTileBatch,
     dropPendingTilesForLayer,
     flushPendingTileBatch,
+    handoffRemoteDraft,
     resetSessionState,
     scheduleTileBatchFlush,
     streamTilesPaced,

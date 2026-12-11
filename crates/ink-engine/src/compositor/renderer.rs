@@ -345,6 +345,7 @@ enum SurfaceId {
     StyleCompositeOut,
     ImpastoColorScratch,
     ImpastoLitScratch,
+    RemoteDraftLayer,
 }
 
 fn get_surface(targets: &CompositorTargets, id: SurfaceId) -> &SurfaceRgba16F {
@@ -410,6 +411,10 @@ fn get_surface(targets: &CompositorTargets, id: SurfaceId) -> &SurfaceRgba16F {
             .impasto_lit_scratch
             .as_ref()
             .expect("impasto_lit_scratch ensured"),
+        SurfaceId::RemoteDraftLayer => targets
+            .remote_draft_layer_surface
+            .as_ref()
+            .expect("remote_draft_layer_surface ensured"),
     }
 }
 
@@ -2342,7 +2347,6 @@ struct InStackOverlayState<'a> {
     transform_hidden_ids: HashSet<String>,
     transform_drawn: bool,
     tool_preview_drawn: bool,
-    remote_drafts_drawn: bool,
 }
 
 impl<'a> InStackOverlayState<'a> {
@@ -2358,7 +2362,6 @@ impl<'a> InStackOverlayState<'a> {
             transform_hidden_ids,
             transform_drawn: false,
             tool_preview_drawn: false,
-            remote_drafts_drawn: false,
         }
     }
 }
@@ -3075,6 +3078,11 @@ impl ViewportBindGroupCache {
         self.adjustment_bgs.retain(|k| k.0 != lut_view_id);
     }
 
+    /// Drops cached blit bind groups that sample or clip with `surface` (it was re-created).
+    fn invalidate_surface(&mut self, surface: SurfaceId) {
+        self.blit_bgs.retain(|k| k.0 != surface && k.2 != Some(surface));
+    }
+
     fn invalidate_doc_mask_view_id(&mut self, view_id: u64) {
         if view_id == 0 {
             return;
@@ -3144,6 +3152,10 @@ pub struct WgpuCompositor {
     camera_navigating: bool,
     last_camera_sig: Option<u64>,
     last_final_scene_sig: Option<u64>,
+    /// `RemotePeerDraftManager::revision` seen by the last viewport frame + the layers that
+    /// showed drafts then (a draft change invalidates the below/above stack caches).
+    last_remote_drafts_rev: u64,
+    last_remote_draft_layers: Vec<String>,
     last_composite_scissor: Option<ScissorRect>,
 }
 
@@ -3261,6 +3273,8 @@ impl WgpuCompositor {
             camera_navigating: false,
             last_camera_sig: None,
             last_final_scene_sig: None,
+            last_remote_drafts_rev: 0,
+            last_remote_draft_layers: Vec::new(),
             last_composite_scissor: None,
         }
     }
@@ -3720,11 +3734,9 @@ impl WgpuCompositor {
             .as_ref()
             .is_some_and(|t| t.is_active())
             || in_stack_overlays.tool_preview.is_some_and(|p| p.is_active());
-        let remote_drafts_active = in_stack_overlays
-            .remote_drafts
-            .as_ref()
-            .is_some_and(|r| r.has_active_drafts());
-        let mut in_stack_state = InStackOverlayState::new(in_stack_overlays);
+        let mut in_stack_overlays = in_stack_overlays;
+        let draft_mgr = in_stack_overlays.remote_drafts.take();
+        let in_stack_state = InStackOverlayState::new(in_stack_overlays);
         let view = FrameRenderView::new_scaled(
             doc,
             *camera,
@@ -3738,6 +3750,60 @@ impl WgpuCompositor {
             false,
         );
         let full_scissor = ScissorRect::full(vp_w, vp_h);
+
+        // Collaborators' live strokes: upload this frame's projection, then hand the manager to
+        // every pass as a shared reference (drafts are drawn at their own layer's position).
+        let all_drafts: Option<&crate::collab::RemotePeerDraftManager> = draft_mgr.map(|rd| {
+            rd.prepare_frame(
+                device,
+                queue,
+                &crate::collab::DraftProjection {
+                    viewport_w: view.viewport_w,
+                    viewport_h: view.viewport_h,
+                    doc_w: view.dimensions.width,
+                    doc_h: view.dimensions.height,
+                    pan_x: view.camera.pan_x,
+                    pan_y: view.camera.pan_y,
+                    zoom: view.camera.zoom,
+                    rotation_rad: view.rot_rad,
+                    flip: view.flip,
+                    dpr: view.dpr,
+                },
+            );
+            &*rd
+        });
+        let remote_drafts_active = all_drafts.is_some_and(|r| r.has_active_drafts());
+        let frame_drafts = if remote_drafts_active { all_drafts } else { None };
+        if let Some(rd) = all_drafts {
+            if rd.revision() != self.last_remote_drafts_rev {
+                let now_layers = if remote_drafts_active {
+                    rd.draft_layer_ids()
+                } else {
+                    Vec::new()
+                };
+                // While drafts are live the active unit is recomposited every frame (full
+                // scissor); cached slices only need a refresh when a draft sits on another
+                // layer, or once when the last draft disappears.
+                let active_id = doc.active_layer_id.as_deref();
+                let only_active = remote_drafts_active
+                    && now_layers
+                        .iter()
+                        .chain(self.last_remote_draft_layers.iter())
+                        .all(|id| Some(id.as_str()) == active_id);
+                if !only_active {
+                    self.stack_tracker.invalidate_below();
+                    self.stack_tracker.invalidate_above();
+                }
+                self.last_final_scene_sig = None;
+                self.last_remote_drafts_rev = rd.revision();
+                self.last_remote_draft_layers = now_layers;
+            }
+        }
+        if !remote_drafts_active && self.targets.release_remote_draft_layer() {
+            // Blit bind groups are cached per SurfaceId: drop the ones that still point at the
+            // freed texture, or the next draft would be blitted from the previous stroke's pixels.
+            self.bg_cache.invalidate_surface(SurfaceId::RemoteDraftLayer);
+        }
 
         let gpu_overlay_active = gpu_stroke_overlay
             .as_ref()
@@ -4096,6 +4162,8 @@ impl WgpuCompositor {
                         allow_style_cache: true,
                         liquify_engine: None,
                         in_stack_overlays: None,
+                        remote_drafts: frame_drafts,
+                        suppress_layer_mask: false,
                     };
                     render_compositing_unit(
                         &mut ctx,
@@ -4146,6 +4214,8 @@ impl WgpuCompositor {
                         allow_style_cache: true,
                         liquify_engine: None,
                         in_stack_overlays: None,
+                        remote_drafts: frame_drafts,
+                        suppress_layer_mask: false,
                     };
                     let onion_split_idx =
                         if onion_in_below_cache && partition.active_unit.is_none() {
@@ -4266,6 +4336,8 @@ impl WgpuCompositor {
                                 allow_style_cache: false,
                                 liquify_engine: None,
                                 in_stack_overlays: None,
+                                remote_drafts: frame_drafts,
+                                suppress_layer_mask: false,
                             };
                             render_layer_raw_tiles(
                                 &mut ctx,
@@ -4418,6 +4490,8 @@ impl WgpuCompositor {
                                 allow_style_cache: false,
                                 liquify_engine: None,
                                 in_stack_overlays: None,
+                                remote_drafts: frame_drafts,
+                                suppress_layer_mask: false,
                             };
                             for run in &base_runs {
                                 render_layer_raw_tiles(
@@ -4817,6 +4891,8 @@ impl WgpuCompositor {
                         allow_style_cache: use_live_layer_id.is_none(),
                         liquify_engine: None,
                         in_stack_overlays: None,
+                        remote_drafts: frame_drafts,
+                        suppress_layer_mask: false,
                     };
 
                     crate::gpu_timing::begin(encoder);
@@ -4845,27 +4921,8 @@ impl WgpuCompositor {
                         }
                     }
 
-                    // Render active multiplayer remote collaborator drafts in-stack (`Rgba16Float`)
-                    // right above the active unit and BEFORE upper layers / adjustments / display passes!
-                    if let Some(ref mut rd) = in_stack_state.overlays.remote_drafts {
-                        if rd.has_active_drafts() {
-                            let final_view =
-                                &get_surface(ctx.targets, SurfaceId::FinalScene).view;
-                            rd.encode_drafts(
-                                ctx.device,
-                                ctx.queue,
-                                encoder,
-                                doc.dimensions.width.max(1),
-                                doc.dimensions.height.max(1),
-                                &view.camera,
-                                vp_w,
-                                vp_h,
-                                view.dpr,
-                                final_view,
-                            );
-                            in_stack_state.remote_drafts_drawn = true;
-                        }
-                    }
+                    // Collaborators' live strokes are drawn at their own layer's position inside
+                    // `render_raster_layer_tiles` (see `render_raster_layer_with_drafts`).
 
                     crate::gpu_timing::end(encoder, "composite: active unit");
                     crate::gpu_timing::begin(encoder);
@@ -4975,6 +5032,8 @@ impl WgpuCompositor {
                 allow_style_cache: !liquify_active && !transform_or_tool_active,
                 liquify_engine,
                 in_stack_overlays: Some(in_stack_state),
+                remote_drafts: frame_drafts,
+                suppress_layer_mask: false,
             };
             let active_id_ref = doc.active_layer_id.as_deref();
             let active_unit_idx = active_id_ref.and_then(|aid| {
@@ -5031,31 +5090,6 @@ impl WgpuCompositor {
                     );
                     onion_drawn = true;
                 }
-                if is_active_unit {
-                    if let Some(ref mut ov_state) = ctx.in_stack_overlays {
-                        if !ov_state.remote_drafts_drawn {
-                            if let Some(ref mut rd) = ov_state.overlays.remote_drafts {
-                                if rd.has_active_drafts() {
-                                    let final_view =
-                                        &get_surface(ctx.targets, SurfaceId::FinalScene).view;
-                                    rd.encode_drafts(
-                                        ctx.device,
-                                        ctx.queue,
-                                        encoder,
-                                        doc.dimensions.width.max(1),
-                                        doc.dimensions.height.max(1),
-                                        &view.camera,
-                                        vp_w,
-                                        vp_h,
-                                        view.dpr,
-                                        final_view,
-                                    );
-                                    ov_state.remote_drafts_drawn = true;
-                                }
-                            }
-                        }
-                    }
-                }
             }
             if !onion_drawn {
                 render_onion_skins(
@@ -5103,25 +5137,6 @@ impl WgpuCompositor {
                                 final_view,
                             );
                             ov_state.tool_preview_drawn = true;
-                        }
-                    }
-                }
-                if !ov_state.remote_drafts_drawn {
-                    if let Some(ref mut rd) = ov_state.overlays.remote_drafts {
-                        if rd.has_active_drafts() {
-                            rd.encode_drafts(
-                                ctx.device,
-                                ctx.queue,
-                                encoder,
-                                doc.dimensions.width.max(1),
-                                doc.dimensions.height.max(1),
-                                &view.camera,
-                                vp_w,
-                                vp_h,
-                                view.dpr,
-                                final_view,
-                            );
-                            ov_state.remote_drafts_drawn = true;
                         }
                     }
                 }
@@ -5366,6 +5381,8 @@ impl WgpuCompositor {
                         allow_style_cache: false,
                         liquify_engine: None,
                         in_stack_overlays: None,
+                        remote_drafts: None,
+                        suppress_layer_mask: false,
                     };
                     // Render onion skins ABOVE background/paper layers (right before the active cel),
                     // matching the live viewport stacking order identically!
@@ -5632,6 +5649,8 @@ impl WgpuCompositor {
                 allow_style_cache: false,
                 liquify_engine: None,
                 in_stack_overlays: None,
+                remote_drafts: None,
+                suppress_layer_mask: false,
             };
             render_raster_layer_tiles(
                 &mut ctx,
@@ -6477,6 +6496,11 @@ struct PassCtx<'a> {
     allow_style_cache: bool,
     liquify_engine: Option<&'a crate::tools::GpuLiquifyEngine>,
     in_stack_overlays: Option<InStackOverlayState<'a>>,
+    /// Collaborators' live strokes, drawn at their layer's position (viewport frames only).
+    remote_drafts: Option<&'a crate::collab::RemotePeerDraftManager>,
+    /// Set while a layer is rendered into its remote-draft intermediate: the layer mask is
+    /// applied by the final blit instead (so it also masks the drafts).
+    suppress_layer_mask: bool,
 }
 
 fn clear_surface(
@@ -6884,6 +6908,41 @@ fn render_tree_node(
                     outer_clip,
                     source_atop,
                     is_live,
+                    scissor,
+                );
+            } else if is_live
+                && ctx
+                    .remote_drafts
+                    .is_some_and(|rd| rd.layer_has_drafts(&layer.meta.id))
+            {
+                // A collaborator draws on the layer the local user is stroking: copy the merged
+                // ActiveUnit, put the drafts on top, then blit it like the plain live path.
+                let rd = ctx.remote_drafts.unwrap();
+                ctx.targets.ensure_remote_draft_layer(ctx.device);
+                get_surface(ctx.targets, SurfaceId::ActiveUnit).copy_region_to(
+                    encoder,
+                    get_surface(ctx.targets, SurfaceId::RemoteDraftLayer),
+                    scissor,
+                );
+                rd.encode_layer_drafts(
+                    encoder,
+                    &layer.meta.id,
+                    &get_surface(ctx.targets, SurfaceId::RemoteDraftLayer).view,
+                    ctx.view.viewport_w,
+                    ctx.view.viewport_h,
+                    (scissor.x, scissor.y, scissor.width, scissor.height),
+                    layer.meta.alpha_locked.unwrap_or(false),
+                );
+                blit_surface_onto(
+                    ctx,
+                    encoder,
+                    SurfaceId::RemoteDraftLayer,
+                    dst,
+                    blend,
+                    inherited_opacity.clamp(0.0, 1.0),
+                    None,
+                    outer_clip,
+                    source_atop,
                     scissor,
                 );
             } else if is_live {
@@ -7481,7 +7540,11 @@ fn render_styled_layer(
         && scissor.height >= ctx.view.viewport_h;
 
     // Check LRU StyledLayerCache when full viewport & not actively streaming a live stroke
-    if ctx.allow_style_cache && !is_live && is_full {
+    // (a collaborator's live stroke on this layer changes it every chunk: no caching).
+    let has_drafts = ctx
+        .remote_drafts
+        .is_some_and(|rd| rd.layer_has_drafts(&layer.meta.id));
+    if ctx.allow_style_cache && !is_live && !has_drafts && is_full {
         let style_sig = compute_styled_layer_sig(layer, ctx.view);
         if let Some((cached, cached_view_id)) = ctx.styled_cache.get_hit(
             &ctx.doc.id,
@@ -8476,6 +8539,25 @@ fn render_raster_layer_tiles(
         }
     }
 
+    if tint_override.is_none()
+        && ctx
+            .remote_drafts
+            .is_some_and(|rd| rd.layer_has_drafts(&layer.meta.id))
+    {
+        render_raster_layer_with_drafts(
+            ctx,
+            encoder,
+            layer,
+            dst,
+            blend,
+            eff_opacity,
+            outer_clip,
+            source_atop,
+            scissor,
+        );
+        return;
+    }
+
     if layer.grid.tiles.is_empty() {
         return;
     }
@@ -8488,6 +8570,85 @@ fn render_raster_layer_tiles(
         blend,
         eff_opacity,
         tint_override,
+        outer_clip,
+        source_atop,
+        scissor,
+    );
+}
+
+/// A raster layer that shows collaborators' live strokes: its pixels are rendered (normal,
+/// opacity 1) into `RemoteDraftLayer`, the drafts are composited on top in creation order
+/// (source-over / source-atop when alpha-locked / destination-out for erasers), and the result
+/// is blitted with the layer's blend mode, opacity, mask, clipping and source-atop — exactly
+/// where the layer sits in the stack, so upper layers still cover the drafts.
+#[allow(clippy::too_many_arguments)]
+fn render_raster_layer_with_drafts(
+    ctx: &mut PassCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    layer: &LayerNode,
+    dst: SurfaceId,
+    blend: BlendMode,
+    eff_opacity: f32,
+    outer_clip: Option<SurfaceId>,
+    source_atop: bool,
+    scissor: ScissorRect,
+) {
+    let Some(rd) = ctx.remote_drafts else {
+        return;
+    };
+    // The layer mask can be applied by the blit only when its viewport projection is cached;
+    // otherwise it stays on the layer tiles (drafts unmasked).
+    let mask_on_blit = layer_has_active_mask(layer)
+        && ctx
+            .doc_mask_cache
+            .get_cached_view(&ctx.doc.id, &layer.meta.id)
+            .is_some();
+    ctx.targets.ensure_remote_draft_layer(ctx.device);
+    clear_surface(
+        ctx.pipelines,
+        ctx.targets,
+        encoder,
+        SurfaceId::RemoteDraftLayer,
+        scissor,
+    );
+    if !layer.grid.tiles.is_empty() {
+        let prev = ctx.suppress_layer_mask;
+        ctx.suppress_layer_mask = mask_on_blit;
+        render_raster_layer_tiles_inner(
+            ctx,
+            encoder,
+            layer,
+            SurfaceId::RemoteDraftLayer,
+            BlendMode::Normal,
+            1.0,
+            None,
+            None,
+            false,
+            scissor,
+        );
+        ctx.suppress_layer_mask = prev;
+    }
+    rd.encode_layer_drafts(
+        encoder,
+        &layer.meta.id,
+        &get_surface(ctx.targets, SurfaceId::RemoteDraftLayer).view,
+        ctx.view.viewport_w,
+        ctx.view.viewport_h,
+        (scissor.x, scissor.y, scissor.width, scissor.height),
+        layer.meta.alpha_locked.unwrap_or(false),
+    );
+    blit_surface_onto(
+        ctx,
+        encoder,
+        SurfaceId::RemoteDraftLayer,
+        dst,
+        blend,
+        eff_opacity,
+        if mask_on_blit {
+            Some(layer.meta.id.as_str())
+        } else {
+            None
+        },
         outer_clip,
         source_atop,
         scissor,
@@ -8620,7 +8781,7 @@ fn render_raster_layer_tiles_direct(
         return;
     }
 
-    let has_mask = layer_has_active_mask(layer);
+    let has_mask = layer_has_active_mask(layer) && !ctx.suppress_layer_mask;
     let use_sparse_mask = has_mask && ctx.view.lod == 0;
     let mask_mode = if !has_mask {
         0u32

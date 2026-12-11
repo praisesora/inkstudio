@@ -37,6 +37,7 @@ import {
   StrokeChunkMessage,
   StrokeFinishMessage,
   StrokeStartMessage,
+  WireSymmetryRuler,
   TileResyncRequestMessage,
   MaskCompactRequestMessage,
   TileStreamMessage,
@@ -1070,6 +1071,39 @@ function sanitizeRemoteBrushSettings(raw: unknown): BrushSettings | null {
     spacing,
     dynamics,
     spray,
+  };
+}
+
+const WIRE_SYMMETRY_MODES: ReadonlyArray<WireSymmetryRuler['mode']> = [
+  'off',
+  'vertical',
+  'horizontal',
+  'quadrant',
+  'radial',
+  'kaleidoscope',
+];
+
+/** Validates a peer-supplied symmetry ruler (document pixels); null when absent / off / bogus. */
+export function sanitizeWireSymmetryRuler(raw: unknown): WireSymmetryRuler | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const mode = r.mode as WireSymmetryRuler['mode'];
+  if (r.enabled !== true || !WIRE_SYMMETRY_MODES.includes(mode) || mode === 'off') return null;
+  const num = (v: unknown, lim: number): number | null =>
+    typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= lim ? v : null;
+  const centerX = num(r.centerX, 1e6);
+  const centerY = num(r.centerY, 1e6);
+  const angleDeg = num(r.angleDeg, 1e4) ?? 0;
+  const radial = num(r.radialCount, 1e3) ?? 2;
+  if (centerX === null || centerY === null) return null;
+  return {
+    enabled: true,
+    visible: r.visible !== false,
+    mode,
+    centerX,
+    centerY,
+    angleDeg,
+    radialCount: Math.max(2, Math.min(16, Math.round(radial))),
   };
 }
 
@@ -3147,6 +3181,7 @@ class MultiplayerService {
         const peerName = String(data.peerName || 'Peer').slice(0, 64);
         const peerColor = String(data.peerColor || '#38bdf8').slice(0, 32);
         this.recordPeerMeta(data.peerId, peerName, peerColor);
+        const symmetryRuler = sanitizeWireSymmetryRuler(data.symmetryRuler);
 
         return {
           type: 'STROKE_START',
@@ -3169,6 +3204,8 @@ class MultiplayerService {
               ? Math.max(0.1, Math.min(2000, data.startPoint.width))
               : safeSettings.size,
           },
+          ...(symmetryRuler ? { symmetryRuler } : {}),
+          ...(data.noDraft === true ? { noDraft: true } : {}),
         } as StrokeStartMessage;
       }
 
@@ -3338,6 +3375,7 @@ class MultiplayerService {
           vectorStroke: data.vectorStroke,
           ...(expectedTileCount !== undefined ? { expectedTileCount } : {}),
           ...(commitSeq !== undefined ? { commitSeq } : {}),
+          ...(data.cancelled === true ? { cancelled: true } : {}),
         } as StrokeFinishMessage;
       }
 
@@ -3995,8 +4033,11 @@ class MultiplayerService {
     layerId: string,
     brushSettings: BrushSettings,
     tool: ToolType,
-    startPoint: Point
+    startPoint: Point,
+    options?: { symmetryRuler?: WireSymmetryRuler | null; noDraft?: boolean }
   ) {
+    const symmetryRuler = sanitizeWireSymmetryRuler(options?.symmetryRuler);
+    const noDraft = options?.noDraft === true;
     if (!this.isConnected() || !this.currentPeer || !this.canSendMutation()) return;
 
     // NOTE: remote cursors are driven exclusively by the CURSOR_MOVE stream. Native raster strokes
@@ -4018,7 +4059,8 @@ class MultiplayerService {
     this.recordPeerMeta(this.currentPeer.id, this.currentPeer.name, this.currentPeer.color);
 
     // On subsequent strokes with an already-announced brush profile, emit slim ~60-78B binary STROKE_START
-    if (this.sentBrushProfileHashes.has(profileHash)) {
+    // (the slim packet has no room for a symmetry ruler: those strokes use the JSON form).
+    if (this.sentBrushProfileHashes.has(profileHash) && !symmetryRuler && !noDraft) {
       const slimPacket = this.encodeSlimStrokeStartPacket(
         strokeId,
         String(this.currentPeer.id),
@@ -4052,6 +4094,8 @@ class MultiplayerService {
       brushProfileHash: profileHash,
       tool,
       startPoint,
+      ...(symmetryRuler ? { symmetryRuler } : {}),
+      ...(noDraft ? { noDraft: true } : {}),
     });
     const payloadBytes = sharedTextEncoder.encode(payloadStr);
 
@@ -4154,7 +4198,7 @@ class MultiplayerService {
     endPoint: Point,
     dirtyRect?: DirtyRect,
     vectorStroke?: VectorStroke,
-    options?: { expectedTileCount?: number; commitSeq?: number }
+    options?: { expectedTileCount?: number; commitSeq?: number; cancelled?: boolean }
   ) {
     if (!this.isConnected() || !this.currentPeer || !this.canSendMutation()) return;
 
@@ -4172,9 +4216,11 @@ class MultiplayerService {
         ? options.expectedTileCount
         : meta?.expectedTileCount;
     const commitSeq = options?.commitSeq;
+    const cancelled = options?.cancelled === true;
 
     const mustDefer =
       !vectorStroke &&
+      !cancelled &&
       (meta !== undefined
         ? meta.pending || this.hasPendingOutgoingTilesForStroke(strokeId)
         : this.hasPendingOutgoingTilesForLayer(layerId));
@@ -4196,6 +4242,9 @@ class MultiplayerService {
       }
       if (commitSeq !== undefined) {
         payloadObj.commitSeq = commitSeq;
+      }
+      if (cancelled) {
+        payloadObj.cancelled = true;
       }
 
       const payloadBytes = sharedTextEncoder.encode(JSON.stringify(payloadObj));

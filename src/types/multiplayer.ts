@@ -364,6 +364,17 @@ export interface BrushShareMessage extends BaseMultiplayerMessage {
   explicit?: boolean;
 }
 
+/** Symmetry ruler of a live stroke, in document pixels (mirrors the native config). */
+export interface WireSymmetryRuler {
+  enabled: boolean;
+  visible: boolean;
+  mode: 'off' | 'vertical' | 'horizontal' | 'quadrant' | 'radial' | 'kaleidoscope';
+  centerX: number;
+  centerY: number;
+  angleDeg: number;
+  radialCount: number;
+}
+
 export interface StrokeStartMessage extends BaseMultiplayerMessage {
   type: 'STROKE_START';
   strokeId: string;
@@ -379,6 +390,10 @@ export interface StrokeStartMessage extends BaseMultiplayerMessage {
   brushProfileCacheMiss?: boolean;
   tool: ToolType;
   startPoint: Point;
+  /** Symmetry the author paints with, so the live draft mirrors like the final tiles. */
+  symmetryRuler?: WireSymmetryRuler;
+  /** Announced after commit (e.g. a mask stroke): no live points follow, draw no draft. */
+  noDraft?: boolean;
 }
 
 export interface BrushProfileDataMessage extends BaseMultiplayerMessage {
@@ -426,6 +441,8 @@ export interface StrokeFinishMessage extends BaseMultiplayerMessage {
   expectedTileCount?: number;
   /** Optional sender-side commit sequence tag for zero-flicker stroke-to-tile handoff. */
   commitSeq?: number;
+  /** The author cancelled the live stroke: no tiles follow, drop the draft. */
+  cancelled?: boolean;
 }
 
 export interface LayerActionMessage extends BaseMultiplayerMessage {

@@ -795,10 +795,10 @@ pub enum EngineCommand {
         stroke_id: String,
         points: Vec<crate::collab::RemoteStrokePoint>,
     },
+    /// The peer lifted the pen: the draft stays until its tiles land (or a 10 s timeout).
     RemoteStrokeFinish {
         peer_id: String,
         stroke_id: String,
-        expected_tiles: u32,
     },
     RemoteStrokeDispose {
         peer_id: String,
@@ -807,9 +807,18 @@ pub enum EngineCommand {
     RemotePeerDispose {
         peer_id: String,
     },
-    RemoteNotifyTileDelta {
+    /// Handoff: the committed tiles of these `(peer_id, stroke_id)` strokes were applied to the
+    /// document; drop their drafts and re-sync the document in the same engine step, so the
+    /// next frame shows the final tiles without the draft (no double-draw, no gap).
+    RemoteStrokesHandoff {
+        strokes: Vec<(String, String)>,
+    },
+    /// Drops all drafts on a layer (layer deleted / cleared by a peer).
+    RemoteLayerDispose {
         layer_id: String,
     },
+    /// Drops every remote draft (document replaced, disconnected).
+    RemoteDraftsClear,
     /// Toggles whether `EngineEvent::StrokeCommitted` includes the full `points` array
     /// (enabled only when multiplayer collaboration is connected, avoiding per-stroke cloning &
     /// JSON serialization overhead during solo sketching).
@@ -970,6 +979,29 @@ pub enum EngineEvent {
         /// Id of the CoW tile capture taken inside the commit (see
         /// `collab::store_tile_captures`), when a collaboration session is active.
         collab_capture_id: Option<u64>,
+    },
+    /// Collaboration (author side): a raster brush stroke started; peers render it live.
+    /// `stroke_id` is the `stroke-<seed>` id the later `StrokeCommitted` carries.
+    CollabLiveStrokeStart {
+        doc_id: String,
+        layer_id: String,
+        stroke_id: String,
+        first_point: crate::stroke::CommittedStrokePoint,
+        symmetry_ruler: Option<crate::stroke::SymmetryRulerConfig>,
+    },
+    /// Collaboration: stabilized / ruler-snapped points of the live stroke since the last chunk.
+    CollabLiveStrokeChunk {
+        doc_id: String,
+        layer_id: String,
+        stroke_id: String,
+        points: Vec<crate::stroke::CommittedStrokePoint>,
+    },
+    /// Collaboration: the live stroke was abandoned without a commit (abort, layer switch,
+    /// focus loss, Escape); peers drop its preview.
+    CollabLiveStrokeCancel {
+        doc_id: String,
+        layer_id: String,
+        stroke_id: String,
     },
     /// Emitted whenever a native selection mask changes (e.g. Select Pen / Select Eraser commit).
     SelectionChanged {

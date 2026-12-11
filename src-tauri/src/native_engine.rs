@@ -87,6 +87,21 @@ pub struct NativeStrokeCommittedEventPayload {
     pub collab_capture_id: Option<u64>,
 }
 
+/// Collaboration live stroke (author side) — start / chunk / cancel share one payload shape.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCollabLiveStrokePayload {
+    pub doc_id: String,
+    pub layer_id: String,
+    pub stroke_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_point: Option<CommittedStrokePoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_ruler: Option<ink_engine::stroke::SymmetryRulerConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<CommittedStrokePoint>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSelectionChangedPayload {
@@ -110,6 +125,9 @@ pub const EVENT_HISTORY: &str = "native-engine://history";
 pub const EVENT_THUMBNAILS: &str = "native-engine://thumbnails";
 pub const EVENT_STROKE_COMMITTED: &str = "native-engine://stroke-committed";
 pub const EVENT_SELECTION_CHANGED: &str = "native-engine://selection-changed";
+pub const EVENT_COLLAB_LIVE_STROKE_START: &str = "native-engine://collab-live-stroke-start";
+pub const EVENT_COLLAB_LIVE_STROKE_CHUNK: &str = "native-engine://collab-live-stroke-chunk";
+pub const EVENT_COLLAB_LIVE_STROKE_CANCEL: &str = "native-engine://collab-live-stroke-cancel";
 pub const EVENT_AUTO_CREATED_CEL: &str = "native-engine://auto-created-cel";
 pub const EVENT_VIEWPORT_INVALIDATED: &str = "native-engine://viewport-invalidated";
 pub const EVENT_DEVICE_RECOVERED: &str = "native-engine://device-recovered";
@@ -2023,6 +2041,60 @@ mod win_host {
                                                 },
                                             );
                                         }
+                                        EngineEvent::CollabLiveStrokeStart {
+                                            doc_id,
+                                            layer_id,
+                                            stroke_id,
+                                            first_point,
+                                            symmetry_ruler,
+                                        } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_COLLAB_LIVE_STROKE_START,
+                                                NativeCollabLiveStrokePayload {
+                                                    doc_id,
+                                                    layer_id,
+                                                    stroke_id,
+                                                    first_point: Some(first_point),
+                                                    symmetry_ruler,
+                                                    points: Vec::new(),
+                                                },
+                                            );
+                                        }
+                                        EngineEvent::CollabLiveStrokeChunk {
+                                            doc_id,
+                                            layer_id,
+                                            stroke_id,
+                                            points,
+                                        } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_COLLAB_LIVE_STROKE_CHUNK,
+                                                NativeCollabLiveStrokePayload {
+                                                    doc_id,
+                                                    layer_id,
+                                                    stroke_id,
+                                                    first_point: None,
+                                                    symmetry_ruler: None,
+                                                    points,
+                                                },
+                                            );
+                                        }
+                                        EngineEvent::CollabLiveStrokeCancel {
+                                            doc_id,
+                                            layer_id,
+                                            stroke_id,
+                                        } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_COLLAB_LIVE_STROKE_CANCEL,
+                                                NativeCollabLiveStrokePayload {
+                                                    doc_id,
+                                                    layer_id,
+                                                    stroke_id,
+                                                    first_point: None,
+                                                    symmetry_ruler: None,
+                                                    points: Vec::new(),
+                                                },
+                                            );
+                                        }
                                         EngineEvent::SelectionChanged { doc_id, selection } => {
                                             let _ = app_handle.emit(
                                                 EVENT_SELECTION_CHANGED,
@@ -3077,14 +3149,11 @@ mod win_host {
         }
     }
 
-    pub fn remote_stroke_finish(peer_id: String, stroke_id: String, expected_tiles: u32) {
+    pub fn remote_stroke_finish(peer_id: String, stroke_id: String) {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
-                rt.engine.send_command(EngineCommand::RemoteStrokeFinish {
-                    peer_id,
-                    stroke_id,
-                    expected_tiles,
-                });
+                rt.engine
+                    .send_command(EngineCommand::RemoteStrokeFinish { peer_id, stroke_id });
             }
         }
     }
@@ -3109,11 +3178,30 @@ mod win_host {
         }
     }
 
-    pub fn remote_notify_tile_delta(layer_id: String) {
+    /// Drops the drafts of strokes whose committed tiles were just applied and re-syncs the
+    /// document, in one engine step (replaces `sync_active_document` for that batch).
+    pub fn remote_strokes_handoff(strokes: Vec<(String, String)>) {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
-                    .send_command(EngineCommand::RemoteNotifyTileDelta { layer_id });
+                    .send_command(EngineCommand::RemoteStrokesHandoff { strokes });
+            }
+        }
+    }
+
+    pub fn remote_layer_dispose(layer_id: String) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine
+                    .send_command(EngineCommand::RemoteLayerDispose { layer_id });
+            }
+        }
+    }
+
+    pub fn remote_drafts_clear() {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine.send_command(EngineCommand::RemoteDraftsClear);
             }
         }
     }
@@ -3275,10 +3363,12 @@ mod win_host {
         _points: Vec<RemoteStrokePoint>,
     ) {
     }
-    pub fn remote_stroke_finish(_peer_id: String, _stroke_id: String, _expected_tiles: u32) {}
+    pub fn remote_stroke_finish(_peer_id: String, _stroke_id: String) {}
     pub fn remote_stroke_dispose(_peer_id: String, _stroke_id: String) {}
     pub fn remote_peer_dispose(_peer_id: String) {}
-    pub fn remote_notify_tile_delta(_layer_id: String) {}
+    pub fn remote_strokes_handoff(_strokes: Vec<(String, String)>) {}
+    pub fn remote_layer_dispose(_layer_id: String) {}
+    pub fn remote_drafts_clear() {}
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3288,7 +3378,7 @@ pub use win_host::{
     flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
     invalidate_compositor_cache, invalidate_document, is_active, is_stroke_active, liquify_begin, liquify_cancel,
     liquify_commit, liquify_step, notify_window_activated, notify_window_shown,
-    remote_notify_tile_delta,
+    remote_drafts_clear, remote_layer_dispose, remote_strokes_handoff,
     remote_peer_dispose,
     remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish, remote_stroke_start,
     render_brush_preview, render_document_flattened, render_layer_thumbnail_gpu,
@@ -3318,7 +3408,7 @@ pub use linux_host::{
     flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
     invalidate_compositor_cache, invalidate_document, is_active, is_stroke_active, liquify_begin, liquify_cancel,
     liquify_commit, liquify_step, notify_window_activated, notify_window_shown,
-    remote_notify_tile_delta,
+    remote_drafts_clear, remote_layer_dispose, remote_strokes_handoff,
     remote_peer_dispose,
     remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish, remote_stroke_start,
     render_brush_preview, render_document_flattened, render_layer_thumbnail_gpu,

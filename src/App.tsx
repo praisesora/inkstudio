@@ -722,10 +722,11 @@ export function App() {
       layerId: string,
       bs: import('./types/editor').BrushSettings,
       t: import('./types/editor').ToolType,
-      startPt: import('./types/editor').Point
+      startPt: import('./types/editor').Point,
+      extras?: import('./hooks/drawing/types').CollabStrokeStartExtras
     ) => {
       if (multiplayerService.isConnected()) {
-        multiplayerService.sendStrokeStart(strokeId, layerId, bs, t, startPt);
+        multiplayerService.sendStrokeStart(strokeId, layerId, bs, t, startPt, extras);
       }
     },
     []
@@ -746,10 +747,11 @@ export function App() {
       layerId: string,
       endPt: import('./types/editor').Point,
       dirty?: import('./types/editor').DirtyRect,
-      vectorStroke?: import('./types/editor').VectorStroke
+      vectorStroke?: import('./types/editor').VectorStroke,
+      options?: import('./hooks/drawing/types').CollabStrokeFinishOptions
     ) => {
       if (multiplayerService.isConnected()) {
-        multiplayerService.sendStrokeFinish(strokeId, layerId, endPt, dirty, vectorStroke);
+        multiplayerService.sendStrokeFinish(strokeId, layerId, endPt, dirty, vectorStroke, options);
       }
     },
     []

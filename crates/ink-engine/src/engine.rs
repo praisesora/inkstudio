@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod collab_live;
 mod cpu_mode;
 
 #[cfg(not(target_os = "linux"))]
@@ -1226,6 +1227,8 @@ struct EngineThreadState {
     memory_pager_tx: Option<Sender<()>>,
     memory_pager_worker: Option<JoinHandle<()>>,
     collab_points_enabled: bool,
+    /// Live stroke being streamed to collaborators (see `engine/collab_live.rs`).
+    collab_live: Option<collab_live::CollabLiveStroke>,
     deferred_readback_cmds: VecDeque<EngineCommand>,
     /// Ephemeral brush tip/paper CPU cache snapshot extracted from `TipTextureCache` ONLY while
     /// a lost DX12 device is being dropped and rebuilt (`None` during normal operation — zero
@@ -1414,6 +1417,7 @@ impl EngineThreadState {
             memory_pager_tx,
             memory_pager_worker,
             collab_points_enabled: false,
+            collab_live: None,
             deferred_readback_cmds: VecDeque::new(),
             pending_recovery_brush_cache: None,
             viewport: ViewportRect::default(),
@@ -1545,6 +1549,7 @@ impl EngineThreadState {
     }
 
     fn cancel_active_stroke(&mut self) {
+        self.cancel_collab_live_stroke();
         // CPU strokes are written into the layer live: put the original tiles back.
         self.cpu_revert_live_stroke();
         self.active_gpu_stroke = None;
@@ -2387,6 +2392,16 @@ impl EngineThreadState {
         self.active_stroke_dabs = 0;
         self.frame_dirty_doc_bounds = None;
 
+        self.begin_collab_live_stroke(
+            &active.doc_id,
+            &active.layer_id,
+            active.stroke_seed,
+            active.brush.size,
+            active.is_mask_stroke,
+            active.is_selection_stroke,
+            step.initial_point.as_ref(),
+            &step.sealed_segments,
+        );
         self.accumulate_stroke_step(&mut active, step.initial_point, &step.sealed_segments);
         self.active_gpu_stroke = Some(active);
         self.sync_stroke_active_flag();
@@ -2772,6 +2787,7 @@ impl EngineThreadState {
     fn flush_pending_stroke_batch(&mut self) {
         let t0 = std::time::Instant::now();
         self.flush_pending_stroke_batch_untimed();
+        self.tick_collab_live_stroke();
         add_elapsed_ns(&self.perf_counters.ns_stroke_flush, t0);
     }
 
@@ -2822,6 +2838,7 @@ impl EngineThreadState {
             return;
         }
 
+        self.capture_collab_live_points(step.initial_point.as_ref(), &step.sealed_segments);
         if let Some(mut active) = self.active_gpu_stroke.take() {
             self.accumulate_stroke_step(&mut active, step.initial_point, &step.sealed_segments);
             self.active_gpu_stroke = Some(active);
@@ -2859,6 +2876,8 @@ impl EngineThreadState {
         };
 
         let step = self.stroke_pipeline.end(lift_timestamp_ms);
+        self.capture_collab_live_points(None, &step.sealed_segments);
+        self.flush_collab_live_stroke();
         let finalized_points = step
             .finalized_points
             .unwrap_or_else(|| self.stroke_pipeline.committed_points().to_vec());
@@ -3666,6 +3685,7 @@ impl EngineThreadState {
                 Vec::new()
             };
             if let Some(eid) = work.entry_id {
+                self.end_collab_live_for_commit(&work.stroke_id);
                 self.send_reliable_event(EngineEvent::StrokeCommitted {
                     doc_id: work.doc_id,
                     layer_id: work.layer_id,
@@ -4580,13 +4600,8 @@ impl EngineThreadState {
                         .remote_stroke_chunk(&peer_id, &stroke_id, &points);
                     self.dirty = true;
                 }
-                EngineCommand::RemoteStrokeFinish {
-                    peer_id,
-                    stroke_id,
-                    expected_tiles,
-                } => {
-                    self.renderer
-                        .remote_stroke_finish(&peer_id, &stroke_id, expected_tiles);
+                EngineCommand::RemoteStrokeFinish { peer_id, stroke_id } => {
+                    self.renderer.remote_stroke_finish(&peer_id, &stroke_id);
                     self.dirty = true;
                 }
                 EngineCommand::RemoteStrokeDispose { peer_id, stroke_id } => {
@@ -4597,12 +4612,25 @@ impl EngineThreadState {
                     self.renderer.remote_peer_dispose(&peer_id);
                     self.dirty = true;
                 }
-                EngineCommand::RemoteNotifyTileDelta { layer_id } => {
-                    self.renderer.remote_notify_tile_delta(&layer_id);
+                EngineCommand::RemoteStrokesHandoff { strokes } => {
+                    self.renderer.remote_strokes_handoff(&strokes);
+                    self.pending_doc_sync = true;
+                    self.dirty = true;
+                }
+                EngineCommand::RemoteLayerDispose { layer_id } => {
+                    self.renderer.remote_layer_dispose(&layer_id);
+                    self.dirty = true;
+                }
+                EngineCommand::RemoteDraftsClear => {
+                    self.renderer.remote_drafts_clear_all();
                     self.dirty = true;
                 }
                 EngineCommand::SetCollabPointsEnabled(enabled) => {
                     self.collab_points_enabled = enabled;
+                    if !enabled {
+                        // Disconnected: nobody to tell, just stop streaming.
+                        self.collab_live = None;
+                    }
                 }
                 EngineCommand::Shutdown => {
                     return false;

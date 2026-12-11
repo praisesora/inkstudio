@@ -549,6 +549,32 @@ export interface NativeStrokeCommittedEvent {
   collabCaptureId?: number;
 }
 
+/**
+ * Author side of a live collab stroke (only while collab points are enabled). `strokeId` is the
+ * same `stroke-<seed>` the later `stroke-committed` event / history entry carries.
+ */
+export interface NativeCollabLiveStrokeStartEvent {
+  docId: string;
+  layerId: string;
+  strokeId: string;
+  firstPoint: NativeCommittedStrokePoint;
+  /** Symmetry ruler in document pixels, when one was active for this stroke. */
+  symmetryRuler?: NativeSymmetryRulerConfig | null;
+}
+
+export interface NativeCollabLiveStrokeChunkEvent {
+  docId: string;
+  layerId: string;
+  strokeId: string;
+  points: NativeCommittedStrokePoint[];
+}
+
+export interface NativeCollabLiveStrokeCancelEvent {
+  docId: string;
+  layerId: string;
+  strokeId: string;
+}
+
 export interface NativeAutoCreatedCelEvent {
   docId: string;
   frameIndex: number;
@@ -574,6 +600,9 @@ const EVENT_POINTER_STAT = 'native-engine://pointer-stat';
 const EVENT_HISTORY = 'native-engine://history';
 const EVENT_THUMBNAILS = 'native-engine://thumbnails';
 const EVENT_STROKE_COMMITTED = 'native-engine://stroke-committed';
+const EVENT_COLLAB_LIVE_STROKE_START = 'native-engine://collab-live-stroke-start';
+const EVENT_COLLAB_LIVE_STROKE_CHUNK = 'native-engine://collab-live-stroke-chunk';
+const EVENT_COLLAB_LIVE_STROKE_CANCEL = 'native-engine://collab-live-stroke-cancel';
 const EVENT_DOC_PIXELS_CHANGED = 'native-engine://doc-pixels-changed';
 const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
 const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
@@ -3117,6 +3146,24 @@ export function subscribeNativeStrokeCommitted(
   return subscribeTauriEvent<NativeStrokeCommittedEvent>(EVENT_STROKE_COMMITTED, cb);
 }
 
+export function subscribeNativeCollabLiveStrokeStart(
+  cb: (ev: NativeCollabLiveStrokeStartEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeCollabLiveStrokeStartEvent>(EVENT_COLLAB_LIVE_STROKE_START, cb);
+}
+
+export function subscribeNativeCollabLiveStrokeChunk(
+  cb: (ev: NativeCollabLiveStrokeChunkEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeCollabLiveStrokeChunkEvent>(EVENT_COLLAB_LIVE_STROKE_CHUNK, cb);
+}
+
+export function subscribeNativeCollabLiveStrokeCancel(
+  cb: (ev: NativeCollabLiveStrokeCancelEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeCollabLiveStrokeCancelEvent>(EVENT_COLLAB_LIVE_STROKE_CANCEL, cb);
+}
+
 /** Document pixels changed without a local stroke / history entry (e.g. collaborators' tiles). */
 export interface NativeDocPixelsChangedEvent {
   docId: string;
@@ -4208,7 +4255,8 @@ export async function nativeRasterizeBezier(
 
 // --- 9. Multiplayer Collab GPU Draft Fast-Path & Direct Binary Tile Delta Sync ---
 
-export function nativeCollabRemoteStrokeStart(params: {
+/** Live-draft brush of a collaborator's stroke (mirrors Rust `RemoteStrokeStartParams`). */
+export interface NativeRemoteStrokeStartParams {
   peerId: string;
   strokeId: string;
   layerId: string;
@@ -4218,14 +4266,40 @@ export function nativeCollabRemoteStrokeStart(params: {
   hardness: number;
   isEraser: boolean;
   usePressureSize: boolean;
-}): Promise<void> {
+  flow?: number;
+  /** Dab spacing as a fraction of the diameter (0.01..1). */
+  spacing?: number;
+  /** Minor / major tip axis ratio (1 = round). */
+  roundness?: number;
+  angleDeg?: number;
+  usePressureOpacity?: boolean;
+  minSizeFactor?: number;
+  /** Native tip key (`tip:<hash>`) already uploaded with `ensureNativeTextureUploaded`. */
+  tipHash?: string | null;
+  /** Symmetry ruler in document pixels. */
+  symmetry?: NativeSymmetryRulerConfig | null;
+}
+
+export interface NativeRemoteStrokePoint {
+  x: number;
+  y: number;
+  pressure: number;
+  /** Author's dab diameter; 0 = derive from size and pressure. */
+  width?: number;
+  tiltX?: number;
+  tiltY?: number;
+  twist?: number;
+  isCorner?: boolean;
+}
+
+export function nativeCollabRemoteStrokeStart(params: NativeRemoteStrokeStartParams): Promise<void> {
   return invokeFireAndForget('native_collab_remote_stroke_start', { params });
 }
 
 export function nativeCollabRemoteStrokeChunk(
   peerId: string,
   strokeId: string,
-  points: { x: number; y: number; pressure: number }[]
+  points: NativeRemoteStrokePoint[]
 ): Promise<void> {
   return invokeFireAndForget('native_collab_remote_stroke_chunk', {
     peerId,
@@ -4234,16 +4308,22 @@ export function nativeCollabRemoteStrokeChunk(
   });
 }
 
-export function nativeCollabRemoteStrokeFinish(
-  peerId: string,
-  strokeId: string,
-  expectedTiles: number = 0
-): Promise<void> {
-  return invokeFireAndForget('native_collab_remote_stroke_finish', {
-    peerId,
-    strokeId,
-    expectedTiles,
-  });
+/**
+ * The collaborator lifted the pen. The draft stays until the stroke's tiles are applied with
+ * `nativeCollabApplyTileDeltas(..., disposeStrokes)` (atomic handoff) or a 10 s timeout.
+ */
+export function nativeCollabRemoteStrokeFinish(peerId: string, strokeId: string): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_stroke_finish', { peerId, strokeId });
+}
+
+/** Drops every live draft painted on `layerId` (layer deleted / cleared). */
+export function nativeCollabRemoteLayerDispose(layerId: string): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_layer_dispose', { layerId });
+}
+
+/** Drops every live draft (document resynced / disconnected). */
+export function nativeCollabRemoteDraftsClear(): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_drafts_clear', {});
 }
 
 export function nativeCollabRemoteStrokeDispose(peerId: string, strokeId: string): Promise<void> {
@@ -4307,13 +4387,19 @@ export async function nativeCollabApplyTileDelta(
 /**
  * Applies an ordered batch of remote `CODE_TILE_DELTA` tile packets in a single native call
  * (one document write lock, one re-sync, strict arrival order). Resolves to the applied count.
+ *
+ * `disposeStrokes` (`[peerId, strokeId]`): live drafts of finished strokes whose tiles are in
+ * (or precede) this batch. They are dropped in the same engine step that shows the new tiles —
+ * no flash, no double-darkening. May be sent with an empty batch (cancelled stroke).
  */
 export async function nativeCollabApplyTileDeltas(
   entries: ReadonlyArray<{ layerId: string; packet: Uint8Array }>,
   bumpEpoch: boolean = true,
-  docId?: string | null
+  docId?: string | null,
+  disposeStrokes?: ReadonlyArray<readonly [string, string]> | null
 ): Promise<number> {
-  if (!isTauriDesktopRuntime() || entries.length === 0) return 0;
+  const hasDisposals = !!disposeStrokes && disposeStrokes.length > 0;
+  if (!isTauriDesktopRuntime() || (entries.length === 0 && !hasDisposals)) return 0;
   const encoded: Uint8Array[] = new Array(entries.length);
   let total = 4;
   for (let i = 0; i < entries.length; i++) {
@@ -4340,6 +4426,9 @@ export async function nativeCollabApplyTileDeltas(
   const invoke = await getTauriInvoke();
   const headers: Record<string, string> = { 'x-bump-epoch': bumpEpoch ? '1' : '0' };
   if (docId) headers['x-doc-id'] = encodeURIComponent(docId);
+  if (hasDisposals) {
+    headers['x-dispose-strokes'] = encodeURIComponent(JSON.stringify(disposeStrokes));
+  }
   const applied = await invoke<number>('native_collab_apply_tile_deltas', body, { headers });
   return typeof applied === 'number' ? applied : 0;
 }

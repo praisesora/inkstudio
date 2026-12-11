@@ -57,13 +57,12 @@ import {
   resolveShareableBrushTool,
   stepInterpolatedFollowCamera,
 } from '../utils/collabFeatures';
+import { remoteDraftController } from '../utils/collabRemoteDrafts';
 import { saveCustomBrush } from '../utils/brushStorage';
 import {
   NativeVectorStrokePath,
   clearNativeLayer,
   runSerializedNativeCollabOp,
-  nativeCollabRemotePeerDispose,
-  nativeCollabRemoteStrokeDispose,
   nativeRasterizeVectorLayer,
   setNativeCollabPointsEnabled,
 } from '../utils/nativeEngineBridge';
@@ -310,8 +309,8 @@ export function useCollabSync({
     return () => {
       clearFollowRaf();
       clearPendingBrushTimers();
-      for (const [strokeId, meta] of activeRemoteStrokesRef.current.entries()) {
-        void nativeCollabRemoteStrokeDispose(String(meta.peerId), strokeId);
+      if (activeRemoteStrokesRef.current.size > 0 || remoteDraftController.size > 0) {
+        remoteDraftController.clearAll();
       }
       activeRemoteStrokesRef.current.clear();
     };
@@ -530,16 +529,17 @@ export function useCollabSync({
         activeRemoteStrokesRef.current.delete(strokeId);
       }
     }
-    void nativeCollabRemotePeerDispose(peerKey);
+    remoteDraftController.disposePeer(peerKey);
   }, []);
 
+  /** Layer deleted / cleared: its live drafts must not survive it. */
   const disposeLayerAwaitingSessions = useCallback((layerId: string) => {
     for (const [strokeId, meta] of activeRemoteStrokesRef.current.entries()) {
       if (meta.layerId === layerId) {
-        void nativeCollabRemoteStrokeDispose(String(meta.peerId), strokeId);
         activeRemoteStrokesRef.current.delete(strokeId);
       }
     }
+    remoteDraftController.disposeLayer(layerId);
   }, []);
 
   const disposePeerSessions = useCallback(
@@ -565,20 +565,21 @@ export function useCollabSync({
     [clearFollowRaf, clearPendingBrushTimers, disposePeerStrokeSessions]
   );
 
-  // Raster strokes are synced authoritatively as pixel tiles (CODE_TILE_DELTA), sent right after
-  // the author's native engine commits the stroke. We deliberately do NOT rasterize a crude
-  // round-dab "ghost" preview from the stroke's points any more: it never matched the real brush
-  // (texture, opacity, blend, eraser drew white), flashed for a frame or two before the real tiles
-  // landed, and could get stuck on screen when its tile accounting went wrong.
+  // Live strokes: the author streams STROKE_START + STROKE_CHUNK while the pen is down; the
+  // native engine draws them as a "draft" with the author's brush (tip, spacing, opacity, real
+  // eraser, symmetry) at the stroke's own layer position. The committed tiles (CODE_TILE_DELTA)
+  // stay authoritative: on STROKE_FINISH `useMultiplayer` swaps the draft for them in one
+  // native step (`remoteDraftController` + `x-dispose-strokes`).
   const handleRemoteStrokeStart = useCallback((msg: StrokeStartMessage) => {
     activeRemoteStrokesRef.current.set(msg.strokeId, {
       peerId: msg.peerId,
       layerId: msg.layerId,
     });
+    remoteDraftController.start(msg);
   }, []);
 
-  const handleRemoteStrokeChunk = useCallback((_msg: StrokeChunkMessage) => {
-    // Points are informational only (see handleRemoteStrokeStart).
+  const handleRemoteStrokeChunk = useCallback((msg: StrokeChunkMessage) => {
+    remoteDraftController.chunk(msg);
   }, []);
 
   const handleRemoteStrokeFinish = useCallback(
@@ -619,9 +620,14 @@ export function useCollabSync({
               hardness: 0.9,
               closed: Boolean(s.closed),
             }));
-          void nativeRasterizeVectorLayer(targetLayerId, nativePaths, false).then(() => {
-            updateLayerThumbnail(targetLayerId, true);
-          });
+          void nativeRasterizeVectorLayer(targetLayerId, nativePaths, false)
+            .then(() => {
+              updateLayerThumbnail(targetLayerId, true);
+            })
+            .finally(() => {
+              // The rasterized vector stroke is on the layer now: its live draft goes.
+              remoteDraftController.disposeStroke(peerKey, msg.strokeId);
+            });
 
           const b = msg.vectorStroke.bounds;
           const vPad = Math.ceil(Math.max(16, msg.vectorStroke.baseWidth || 10));
@@ -646,9 +652,10 @@ export function useCollabSync({
             msg.peerId,
             msg.strokeId
           );
+        } else {
+          remoteDraftController.disposeStroke(peerKey, msg.strokeId);
         }
         activeRemoteStrokesRef.current.delete(msg.strokeId);
-        void nativeCollabRemoteStrokeDispose(peerKey, msg.strokeId);
         return;
       }
 
@@ -669,6 +676,9 @@ export function useCollabSync({
       syncAnimationTimeline: AnimationTimeline | null = null,
       isReconnect: boolean = false
     ) => {
+      // The document is replaced: no collaborator draft may survive into it.
+      activeRemoteStrokesRef.current.clear();
+      remoteDraftController.clearAll();
       const existingActiveDocId = useDocumentStore.getState().activeDocumentId;
       const newDocId =
         isReconnect && existingActiveDocId && existingActiveDocId.startsWith('doc-collab-')
@@ -1124,8 +1134,8 @@ export function useCollabSync({
   useEffect(() => {
     if (!mp.isConnected) {
       clearFollowRaf();
-      for (const [strokeId, meta] of activeRemoteStrokesRef.current.entries()) {
-        void nativeCollabRemoteStrokeDispose(String(meta.peerId), strokeId);
+      if (activeRemoteStrokesRef.current.size > 0 || remoteDraftController.size > 0) {
+        remoteDraftController.clearAll();
       }
       activeRemoteStrokesRef.current.clear();
       followTargetCamRef.current = null;

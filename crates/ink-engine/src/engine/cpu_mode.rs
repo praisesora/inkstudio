@@ -356,12 +356,58 @@ impl EngineThreadState {
                 self.dirty = true;
             }
             EngineCommand::SetToolPreviewRgba8 { .. } | EngineCommand::ClearToolPreview => {}
-            EngineCommand::RemoteStrokeStart(_)
-            | EngineCommand::RemoteStrokeChunk { .. }
-            | EngineCommand::RemoteStrokeFinish { .. }
-            | EngineCommand::RemoteStrokeDispose { .. }
-            | EngineCommand::RemotePeerDispose { .. } => {}
-            EngineCommand::RemoteNotifyTileDelta { .. } => {
+            EngineCommand::RemoteStrokeStart(params) => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.remote_drafts.start_stroke(params);
+                }
+                self.dirty = true;
+            }
+            EngineCommand::RemoteStrokeChunk {
+                peer_id,
+                stroke_id,
+                points,
+            } => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.remote_drafts.push_chunk(&peer_id, &stroke_id, &points);
+                }
+                self.dirty = true;
+            }
+            EngineCommand::RemoteStrokeFinish { peer_id, stroke_id } => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.remote_drafts.finish_stroke(&peer_id, &stroke_id);
+                }
+            }
+            EngineCommand::RemoteStrokeDispose { peer_id, stroke_id } => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.remote_drafts.dispose_stroke(&peer_id, &stroke_id);
+                }
+                self.dirty = true;
+            }
+            EngineCommand::RemotePeerDispose { peer_id } => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.remote_drafts.dispose_peer(&peer_id);
+                }
+                self.dirty = true;
+            }
+            EngineCommand::RemoteStrokesHandoff { strokes } => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    for (peer, stroke) in &strokes {
+                        cpu.remote_drafts.dispose_stroke(peer, stroke);
+                    }
+                }
+                self.pending_doc_sync = true;
+                self.dirty = true;
+            }
+            EngineCommand::RemoteLayerDispose { layer_id } => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.remote_drafts.dispose_layer(&layer_id);
+                }
+                self.dirty = true;
+            }
+            EngineCommand::RemoteDraftsClear => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.remote_drafts.clear_all();
+                }
                 self.dirty = true;
             }
             // The CPU frame is always current: hand over a copy of the last one.
@@ -780,6 +826,8 @@ impl EngineThreadState {
         };
 
         let step = self.stroke_pipeline.end(lift_timestamp_ms);
+        self.capture_collab_live_points(None, &step.sealed_segments);
+        self.flush_collab_live_stroke();
         let finalized_points = step
             .finalized_points
             .unwrap_or_else(|| self.stroke_pipeline.committed_points().to_vec());
@@ -1012,6 +1060,7 @@ impl EngineThreadState {
             Vec::new()
         };
         if let Some(eid) = work.entry_id {
+            self.end_collab_live_for_commit(&work.stroke_id);
             self.send_reliable_event(EngineEvent::StrokeCommitted {
                 doc_id: work.doc_id,
                 layer_id: work.layer_id,

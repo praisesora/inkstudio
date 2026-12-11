@@ -16,6 +16,21 @@ import {
 } from '../../types/editor';
 import { CanvasNavigationHandle } from '../useCanvasNavigation';
 import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/perspective';
+import type { WireSymmetryRuler } from '../../types/multiplayer';
+
+/** Extra data of a live collab STROKE_START. */
+export interface CollabStrokeStartExtras {
+  symmetryRuler?: WireSymmetryRuler | null;
+  /** Announced only after commit (no live points follow): peers must not draw a draft. */
+  noDraft?: boolean;
+}
+
+/** Extra data of a collab STROKE_FINISH. */
+export interface CollabStrokeFinishOptions {
+  expectedTileCount?: number;
+  /** The live stroke was cancelled: peers drop the draft, no tiles follow. */
+  cancelled?: boolean;
+}
 
 export interface ExtendedPointerEvent extends React.PointerEvent<HTMLElement> {
   coalescedEvents?: PointerEvent[];
@@ -93,7 +108,8 @@ export interface UseCanvasDrawingProps {
     layerId: string,
     brushSettings: BrushSettings,
     tool: ToolType,
-    startPoint: Point
+    startPoint: Point,
+    extras?: CollabStrokeStartExtras
   ) => void;
   onCollabStrokeChunk?: (strokeId: string, points: Point[]) => void;
   onCollabStrokeFinish?: (
@@ -101,7 +117,8 @@ export interface UseCanvasDrawingProps {
     layerId: string,
     endPoint: Point,
     dirtyRect?: DirtyRect,
-    vectorStroke?: VectorStroke
+    vectorStroke?: VectorStroke,
+    options?: CollabStrokeFinishOptions
   ) => void;
   onCollabCursorMove?: (x: number, y: number, isDrawing: boolean, tool: ToolType) => void;
   perspectiveRuler?: PerspectiveRuler | null;

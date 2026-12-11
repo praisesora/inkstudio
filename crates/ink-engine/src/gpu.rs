@@ -2898,13 +2898,31 @@ impl GpuRenderer {
         stroke_id: &str,
         points: &[RemoteStrokePoint],
     ) {
+        // Brush tip from the shared tip cache (uploaded by the frontend from the peer's
+        // brush assets); unknown keys fall back to the antialiased ellipse.
+        let tip_key = self.remote_drafts.session_tip_hash(peer_id, stroke_id);
+        let tip = match tip_key.as_deref() {
+            Some(key) => {
+                let (textured, arr) = self.brush_engine.tip_cache.resolve_tip_set(
+                    &self.device,
+                    &self.queue,
+                    Some(key),
+                    &[],
+                );
+                textured.then(|| crate::collab::DraftTip {
+                    view: &arr.view,
+                    mode: arr.tip_mode(),
+                    aspect_w_over_h: arr.aspect_w_over_h,
+                })
+            }
+            None => None,
+        };
         self.remote_drafts
-            .push_chunk(&self.device, &self.queue, peer_id, stroke_id, points);
+            .push_chunk(&self.device, &self.queue, peer_id, stroke_id, points, tip);
     }
 
-    pub fn remote_stroke_finish(&mut self, peer_id: &str, stroke_id: &str, expected_tiles: u32) {
-        self.remote_drafts
-            .finish_stroke(peer_id, stroke_id, expected_tiles);
+    pub fn remote_stroke_finish(&mut self, peer_id: &str, stroke_id: &str) {
+        self.remote_drafts.finish_stroke(peer_id, stroke_id);
     }
 
     pub fn remote_stroke_dispose(&mut self, peer_id: &str, stroke_id: &str) {
@@ -2915,8 +2933,20 @@ impl GpuRenderer {
         self.remote_drafts.dispose_peer(peer_id);
     }
 
-    pub fn remote_notify_tile_delta(&mut self, layer_id: &str) {
-        self.remote_drafts.notify_tile_delta_landed(layer_id);
+    /// Drops every draft painted on `layer_id` (layer deleted / cleared).
+    pub fn remote_layer_dispose(&mut self, layer_id: &str) {
+        self.remote_drafts.dispose_layer(layer_id);
+    }
+
+    /// Drops the drafts of strokes whose committed tiles were just applied (handoff).
+    pub fn remote_strokes_handoff(&mut self, strokes: &[(String, String)]) {
+        for (peer, stroke) in strokes {
+            self.remote_drafts.dispose_stroke(peer, stroke);
+        }
+    }
+
+    pub fn remote_drafts_clear_all(&mut self) {
+        self.remote_drafts.clear_all();
     }
 
     pub fn remote_drafts(&self) -> &RemotePeerDraftManager {
@@ -5506,11 +5536,9 @@ impl GpuRenderer {
             } else {
                 None
             },
-            remote_drafts: if self.remote_drafts.has_active_drafts() {
-                Some(&mut self.remote_drafts)
-            } else {
-                None
-            },
+            // Always handed over: the compositor also needs to see a draft disappear
+            // (revision change) to refresh its stack caches.
+            remote_drafts: Some(&mut self.remote_drafts),
         };
 
         let t_encode = std::time::Instant::now();

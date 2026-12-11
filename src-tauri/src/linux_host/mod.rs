@@ -753,11 +753,72 @@ fn spawn_event_bridge(
                     EngineEvent::ThumbnailsUpdated { doc_id, updates } => {
                         let _ = app_handle.emit(EVENT_THUMBNAILS, NativeThumbnailsEventPayload { doc_id, updates });
                     }
-                    EngineEvent::StrokeCommitted { doc_id, layer_id, entry_id, dirty_rect, history, points } => {
+                    EngineEvent::StrokeCommitted {
+                        doc_id,
+                        layer_id,
+                        entry_id,
+                        dirty_rect,
+                        history,
+                        points,
+                        stroke_id,
+                        is_mask,
+                        touched_coords,
+                        collab_capture_id,
+                    } => {
                         crate::raster_journal::notify_history_changed();
                         let _ = app_handle.emit(
                             EVENT_STROKE_COMMITTED,
-                            NativeStrokeCommittedEventPayload { doc_id, layer_id, entry_id, dirty_rect, history, points },
+                            NativeStrokeCommittedEventPayload {
+                                doc_id,
+                                layer_id,
+                                entry_id,
+                                dirty_rect,
+                                history,
+                                points,
+                                stroke_id,
+                                is_mask,
+                                touched_coords,
+                                collab_capture_id,
+                            },
+                        );
+                    }
+                    EngineEvent::CollabLiveStrokeStart { doc_id, layer_id, stroke_id, first_point, symmetry_ruler } => {
+                        let _ = app_handle.emit(
+                            EVENT_COLLAB_LIVE_STROKE_START,
+                            NativeCollabLiveStrokePayload {
+                                doc_id,
+                                layer_id,
+                                stroke_id,
+                                first_point: Some(first_point),
+                                symmetry_ruler,
+                                points: Vec::new(),
+                            },
+                        );
+                    }
+                    EngineEvent::CollabLiveStrokeChunk { doc_id, layer_id, stroke_id, points } => {
+                        let _ = app_handle.emit(
+                            EVENT_COLLAB_LIVE_STROKE_CHUNK,
+                            NativeCollabLiveStrokePayload {
+                                doc_id,
+                                layer_id,
+                                stroke_id,
+                                first_point: None,
+                                symmetry_ruler: None,
+                                points,
+                            },
+                        );
+                    }
+                    EngineEvent::CollabLiveStrokeCancel { doc_id, layer_id, stroke_id } => {
+                        let _ = app_handle.emit(
+                            EVENT_COLLAB_LIVE_STROKE_CANCEL,
+                            NativeCollabLiveStrokePayload {
+                                doc_id,
+                                layer_id,
+                                stroke_id,
+                                first_point: None,
+                                symmetry_ruler: None,
+                                points: Vec::new(),
+                            },
                         );
                     }
                     EngineEvent::SelectionChanged { doc_id, selection } => {
@@ -1278,8 +1339,8 @@ pub fn remote_stroke_chunk(peer_id: String, stroke_id: String, points: Vec<Remot
     send(EngineCommand::RemoteStrokeChunk { peer_id, stroke_id, points });
 }
 
-pub fn remote_stroke_finish(peer_id: String, stroke_id: String, expected_tiles: u32) {
-    send(EngineCommand::RemoteStrokeFinish { peer_id, stroke_id, expected_tiles });
+pub fn remote_stroke_finish(peer_id: String, stroke_id: String) {
+    send(EngineCommand::RemoteStrokeFinish { peer_id, stroke_id });
 }
 
 pub fn remote_stroke_dispose(peer_id: String, stroke_id: String) {
@@ -1290,8 +1351,16 @@ pub fn remote_peer_dispose(peer_id: String) {
     send(EngineCommand::RemotePeerDispose { peer_id });
 }
 
-pub fn remote_notify_tile_delta(layer_id: String) {
-    send(EngineCommand::RemoteNotifyTileDelta { layer_id });
+pub fn remote_strokes_handoff(strokes: Vec<(String, String)>) {
+    send(EngineCommand::RemoteStrokesHandoff { strokes });
+}
+
+pub fn remote_layer_dispose(layer_id: String) {
+    send(EngineCommand::RemoteLayerDispose { layer_id });
+}
+
+pub fn remote_drafts_clear() {
+    send(EngineCommand::RemoteDraftsClear);
 }
 
 #[cfg(test)]

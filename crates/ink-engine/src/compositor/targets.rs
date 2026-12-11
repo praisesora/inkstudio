@@ -816,6 +816,9 @@ pub struct CompositorTargets {
     pub below_active_cache: Option<SurfaceRgba16F>,
     pub above_active_cache: Option<SurfaceRgba16F>,
     pub active_unit_surface: Option<SurfaceRgba16F>,
+    /// Lazily-allocated intermediate for a layer that shows collaborators' live strokes
+    /// (layer pixels + drafts are combined here, then blitted with the layer's blend/opacity).
+    pub remote_draft_layer_surface: Option<SurfaceRgba16F>,
 
     // Lazily-allocated Live WYSIWYG Stroke targets
     pub active_layer_base_surface: Option<SurfaceRgba16F>,
@@ -911,6 +914,7 @@ impl CompositorTargets {
             below_active_cache: None,
             above_active_cache: None,
             active_unit_surface: None,
+            remote_draft_layer_surface: None,
             active_layer_base_surface: None,
             live_stroke_surface: None,
             folder_stack: Vec::new(),
@@ -1027,6 +1031,9 @@ impl CompositorTargets {
         if let Some(ref mut surf) = self.active_unit_surface {
             surf.ensure_size(device, "ink-comp-active-unit", aw, ah);
         }
+        if let Some(ref mut surf) = self.remote_draft_layer_surface {
+            surf.ensure_size(device, "ink-comp-remote-draft-layer", aw, ah);
+        }
         if let Some(ref mut surf) = self.active_layer_base_surface {
             surf.ensure_size(device, "ink-comp-active-base", aw, ah);
         }
@@ -1096,6 +1103,19 @@ impl CompositorTargets {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.active_unit_surface
             .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-active-unit", w, h))
+    }
+
+    pub fn ensure_remote_draft_layer(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
+        let (w, h) = (self.alloc_width, self.alloc_height);
+        self.remote_draft_layer_surface.get_or_insert_with(|| {
+            SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-remote-draft-layer", w, h)
+        })
+    }
+
+    /// Frees the remote-draft intermediate (no collaborator stroke is live). Returns true if
+    /// a texture was dropped.
+    pub fn release_remote_draft_layer(&mut self) -> bool {
+        self.remote_draft_layer_surface.take().is_some()
     }
 
     pub fn ensure_active_base(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
@@ -1229,6 +1249,9 @@ impl CompositorTargets {
             dropped = true;
         }
         if release_live_stroke {
+            if self.remote_draft_layer_surface.take().is_some() {
+                dropped = true;
+            }
             if self.active_layer_base_surface.take().is_some() {
                 dropped = true;
             }
@@ -1293,6 +1316,7 @@ impl CompositorTargets {
             &self.below_active_cache,
             &self.above_active_cache,
             &self.active_unit_surface,
+            &self.remote_draft_layer_surface,
             &self.active_layer_base_surface,
             &self.live_stroke_surface,
             &self.style_src,
@@ -1327,6 +1351,7 @@ impl CompositorTargets {
             &self.below_active_cache,
             &self.above_active_cache,
             &self.active_unit_surface,
+            &self.remote_draft_layer_surface,
             &self.active_layer_base_surface,
             &self.live_stroke_surface,
             &self.style_src,
