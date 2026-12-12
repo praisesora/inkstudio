@@ -70,6 +70,8 @@ mod cpu_engine_tests;
 mod collab_history_sync_tests;
 #[cfg(test)]
 mod collab_live_draft_tests;
+#[cfg(test)]
+mod collab_local_tools_sync_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_frame_tests;
 

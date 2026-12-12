@@ -137,6 +137,12 @@ pub const EVENT_BRUSH_TEXTURES_EVICTED: &str = "native-engine://brush-textures-e
 /// Document pixels changed outside local strokes / history (e.g. collaborators' tile deltas),
 /// so previews such as the Navigator must refresh. Payload: [`DocPixelsChangedPayload`].
 pub const EVENT_DOC_PIXELS_CHANGED: &str = "native-engine://doc-pixels-changed";
+/// A LOCAL non-brush tool (fill, shape, gradient, filter, liquify, transform, selection pixel
+/// op, merge, background colour, local dirty-rect ingest) changed pixels while a collaboration
+/// session is connected. Payload: `native_tools::CollabLocalPixelsPayload` (exact tile coords
+/// incl. emptied tiles, changed masks, CoW capture id). Never emitted for remote edits, brush
+/// strokes (`EVENT_STROKE_COMMITTED`) or history steps (synced from their command results).
+pub const EVENT_COLLAB_LOCAL_PIXELS: &str = "native-engine://collab-local-pixels";
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

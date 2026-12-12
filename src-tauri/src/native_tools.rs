@@ -47,7 +47,7 @@ pub struct LiquifyCommitDto {
     pub dirty_rect: RectI32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TileCoordDto {
     pub tx: i32,
@@ -86,6 +86,134 @@ fn emit_doc_pixels_changed(app: &tauri::AppHandle, doc_id: &str, layer_ids: Vec<
             layer_ids,
         },
     );
+}
+
+/// Exact pixel change of one LOCAL non-brush operation, for collaborators
+/// ([`native_engine::EVENT_COLLAB_LOCAL_PIXELS`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabLocalPixelsPayload {
+    pub doc_id: String,
+    /// Changed AND emptied tile coords per layer (emptied ones go out as tombstones). Layers the
+    /// operation created are not listed: their tiles follow the layer-tree sync.
+    pub changed_tiles: std::collections::HashMap<String, Vec<TileCoordDto>>,
+    pub changed_mask_layer_ids: Vec<String>,
+    /// CoW capture of `changed_tiles` taken under the operation's document lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_capture_id: Option<u64>,
+}
+
+/// Probes layers before a local mutation (`None` when no collaboration session is connected,
+/// so solo editing pays nothing). Call while holding the document lock.
+pub(crate) fn collab_probe(
+    doc: &ink_engine::document::Document,
+    layer_ids: Option<&[String]>,
+) -> Option<ink_engine::collab::LayerPixelProbe> {
+    ink_engine::collab::probe_layer_pixels_for_collab(doc, layer_ids)
+}
+
+/// Builds the wire payload of an exact local change and captures its tiles (CoW), still under
+/// the operation's document lock. `None` when there is nothing to mirror.
+pub(crate) fn collab_payload_from_change(
+    doc_id: &str,
+    doc: &ink_engine::document::Document,
+    change: ink_engine::collab::LocalPixelChange,
+) -> Option<CollabLocalPixelsPayload> {
+    if change.is_empty() {
+        return None;
+    }
+    let collab_capture_id = ink_engine::collab::capture_changed_tiles(doc, &change.changed_tiles);
+    Some(CollabLocalPixelsPayload {
+        doc_id: doc_id.to_string(),
+        changed_tiles: change
+            .changed_tiles
+            .into_iter()
+            .map(|(lid, coords)| {
+                (
+                    lid,
+                    coords
+                        .into_iter()
+                        .map(|c| TileCoordDto { tx: c.tx, ty: c.ty })
+                        .collect(),
+                )
+            })
+            .collect(),
+        changed_mask_layer_ids: change.changed_mask_layer_ids,
+        collab_capture_id,
+    })
+}
+
+/// Diffs the document against `probe` (optionally only the layers in `only`) and builds the
+/// payload. Call under the same document lock as the mutation.
+pub(crate) fn collab_finish(
+    doc_id: &str,
+    doc: &ink_engine::document::Document,
+    probe: Option<ink_engine::collab::LayerPixelProbe>,
+    only: Option<&[String]>,
+) -> Option<CollabLocalPixelsPayload> {
+    let probe = probe?;
+    let change = ink_engine::collab::diff_layer_pixels(doc, &probe, only);
+    collab_payload_from_change(doc_id, doc, change)
+}
+
+/// Emits [`native_engine::EVENT_COLLAB_LOCAL_PIXELS`] when there is something to mirror.
+pub(crate) fn emit_collab_local_pixels(
+    app: &tauri::AppHandle,
+    payload: Option<CollabLocalPixelsPayload>,
+) {
+    if let Some(p) = payload {
+        let _ = app.emit(native_engine::EVENT_COLLAB_LOCAL_PIXELS, p);
+    }
+}
+
+/// Probe of an interactive engine session (Transform / Liquify), taken BEFORE `begin`: transform
+/// begin already lifts the selected pixels off their layer, so a probe taken at commit time would
+/// miss the tiles the lift emptied and peers would keep the old pixels there.
+type SessionProbeSlot = std::sync::Mutex<Option<(String, ink_engine::collab::LayerPixelProbe)>>;
+static TRANSFORM_SESSION_PROBE: SessionProbeSlot = std::sync::Mutex::new(None);
+static LIQUIFY_SESSION_PROBE: SessionProbeSlot = std::sync::Mutex::new(None);
+
+/// Probes the active document before an engine session begins (collab sessions only). An
+/// already-stashed probe of the same document is kept: it predates every change of the session.
+fn stash_session_probe(slot: &SessionProbeSlot) {
+    let Ok(did) = resolve_doc_id(None) else {
+        return;
+    };
+    let Ok(mut guard) = slot.lock() else {
+        return;
+    };
+    if guard.as_ref().is_some_and(|(d, _)| *d == did) {
+        return;
+    }
+    let docs = documents_handle();
+    let mgr = docs.read();
+    *guard = mgr
+        .get_document(&did)
+        .and_then(|d| collab_probe(d, None))
+        .map(|p| (did, p));
+}
+
+fn drop_session_probe(slot: &SessionProbeSlot) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = None;
+    }
+}
+
+/// Diffs the document against the session's begin-time probe, restricted to the layers the
+/// commit wrote (so concurrent remote edits on other layers never echo back).
+fn finish_session_probe(
+    slot: &SessionProbeSlot,
+    did: &str,
+    written_layers: &[String],
+) -> Option<CollabLocalPixelsPayload> {
+    let (probe_doc, probe) = slot.lock().ok()?.take()?;
+    if probe_doc != did || written_layers.is_empty() {
+        return None;
+    }
+    let docs = documents_handle();
+    let mgr = docs.read();
+    let doc = mgr.get_document(did)?;
+    collab_finish(did, doc, Some(probe), Some(written_layers))
 }
 
 fn notify_after_doc_mutation(app: &tauri::AppHandle, doc_id: &str, dirty_layer_ids: Vec<String>) {
@@ -128,11 +256,14 @@ fn capture_doc_fingerprint(
 /// off `docs.write()` on a CoW document snapshot (using the configured CPU worker pool), then
 /// commits the modified layer grid + history entry under a microsecond write lock (falling back
 /// to an in-place run only if a concurrent edit changed the document mid-compute).
+///
+/// Returns the collaborator payload of the exact tiles the commit replaced (collab sessions
+/// only; computed under the same write lock as the commit).
 fn run_off_lock_single_layer_op<R, F, M>(
     did: &str,
     op: F,
     extract_modified_layer: M,
-) -> Result<R, String>
+) -> Result<(R, Option<CollabLocalPixelsPayload>), String>
 where
     R: Send,
     F: Fn(&mut ink_engine::document::Document, Option<&dyn ink_engine::memory::ScratchBackend>) -> Result<R, String>
@@ -154,15 +285,21 @@ where
 
     let res = crate::system_perf::run_on_worker_pool(|| op(&mut snap, Some(scratch.as_ref())))?;
     let Some(target_lid) = extract_modified_layer(&res) else {
-        return Ok(res);
+        return Ok((res, None));
     };
     let target_lid_owned = target_lid.to_string();
+    let target_only = [target_lid_owned.clone()];
 
     let mut mgr = docs.write();
     let doc = mgr
         .get_document_mut(did)
         .ok_or_else(|| format!("Document not found: {did}"))?;
     if capture_doc_fingerprint(doc) == before_fp {
+        let probe = if doc.layer(&target_lid_owned).is_some() {
+            collab_probe(doc, Some(&target_only))
+        } else {
+            None
+        };
         if let (Some(src_layer), Some(dst_layer)) = (
             snap.layers.into_iter().find(|l| l.meta.id == target_lid_owned),
             doc.layer_mut(&target_lid_owned),
@@ -179,11 +316,18 @@ where
                 doc.history.push(entry.clone());
             }
             doc.dirty_for_render = true;
-            return Ok(res);
+            let collab = collab_finish(did, doc, probe, None);
+            return Ok((res, collab));
         }
     }
     // Rare concurrent mutation while off-lock: re-run cleanly against the latest document state.
-    op(doc, Some(scratch.as_ref()))
+    let probe = collab_probe(doc, None);
+    let res = op(doc, Some(scratch.as_ref()))?;
+    let collab = match extract_modified_layer(&res) {
+        Some(lid) => collab_finish(did, doc, probe, Some(&[lid.to_string()])),
+        None => None,
+    };
+    Ok((res, collab))
 }
 
 // ============================================================================
@@ -443,6 +587,7 @@ pub async fn native_deselect(
         native_engine::barrier_flush_active_stroke(true);
         let did = resolve_doc_id(doc_id.as_deref())?;
         let mut dirty_layers = Vec::new();
+        let mut collab = None;
         {
             let docs = documents_handle();
             let mut mgr = docs.write();
@@ -456,12 +601,15 @@ pub async fn native_deselect(
                 }
             }
             if !dirty_layers.is_empty() {
+                let probe = collab_probe(doc, Some(&dirty_layers));
                 let _ = commit_floating_selection(doc, Some(scratch.as_ref()));
+                collab = collab_finish(&did, doc, probe, None);
             }
             doc.selection = None;
             doc.dirty_for_render = true;
         }
         notify_after_doc_mutation(&app_for_worker, &did, dirty_layers);
+        emit_collab_local_pixels(&app_for_worker, collab);
         Ok(did)
     })
     .await
@@ -638,7 +786,7 @@ pub async fn native_selection_clear_pixels(
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
         let did = resolve_doc_id(doc_id.as_deref())?;
-        let (res, lid) = {
+        let (res, lid, collab) = {
             let docs = documents_handle();
             let mut mgr = docs.write();
             let scratch = std::sync::Arc::clone(mgr.scratch_backend());
@@ -648,12 +796,15 @@ pub async fn native_selection_clear_pixels(
             let lid = layer_id
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
+            let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
             let r = clear_selection_pixels(doc, &lid, Some(scratch.as_ref()))?;
-            (r, lid)
+            let collab = collab_finish(&did, doc, probe, None);
+            (r, lid, collab)
         };
         if res.modified {
             notify_after_doc_mutation(&app, &did, vec![lid]);
         }
+        emit_collab_local_pixels(&app, collab);
         Ok(res)
     })
     .await
@@ -669,7 +820,7 @@ pub async fn native_selection_clear_outside(
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
         let did = resolve_doc_id(doc_id.as_deref())?;
-        let (res, lid) = {
+        let (res, lid, collab) = {
             let docs = documents_handle();
             let mut mgr = docs.write();
             let scratch = std::sync::Arc::clone(mgr.scratch_backend());
@@ -679,12 +830,15 @@ pub async fn native_selection_clear_outside(
             let lid = layer_id
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
+            let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
             let r = clear_outside_selection(doc, &lid, Some(scratch.as_ref()))?;
-            (r, lid)
+            let collab = collab_finish(&did, doc, probe, None);
+            (r, lid, collab)
         };
         if res.modified {
             notify_after_doc_mutation(&app, &did, vec![lid]);
         }
+        emit_collab_local_pixels(&app, collab);
         Ok(res)
     })
     .await
@@ -703,7 +857,7 @@ pub async fn native_selection_fill_color(
         native_engine::barrier_flush_active_stroke(true);
         let did = resolve_doc_id(doc_id.as_deref())?;
         let rgba8 = parse_hex_rgba8(&color).unwrap_or([0, 0, 0, 255]);
-        let (res, lid) = {
+        let (res, lid, collab) = {
             let docs = documents_handle();
             let mut mgr = docs.write();
             let scratch = std::sync::Arc::clone(mgr.scratch_backend());
@@ -713,6 +867,7 @@ pub async fn native_selection_fill_color(
             let lid = layer_id
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
+            let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
             let r = fill_selection_color(
                 doc,
                 &lid,
@@ -720,11 +875,13 @@ pub async fn native_selection_fill_color(
                 opacity.unwrap_or(1.0),
                 Some(scratch.as_ref()),
             )?;
-            (r, lid)
+            let collab = collab_finish(&did, doc, probe, None);
+            (r, lid, collab)
         };
         if res.modified {
             notify_after_doc_mutation(&app, &did, vec![lid]);
         }
+        emit_collab_local_pixels(&app, collab);
         Ok(res)
     })
     .await
@@ -771,29 +928,32 @@ pub async fn native_selection_cut(
     tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
         native_engine::barrier_flush_active_stroke(true);
         let did = resolve_doc_id(doc_id.as_deref())?;
-        let (ok, lid) = {
+        let (ok, lid, collab) = {
             let docs = documents_handle();
             let mut mgr = docs.write();
             let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-            let (clip, lid) = {
+            let (clip, lid, collab) = {
                 let doc = mgr
                     .get_document_mut(&did)
                     .ok_or_else(|| format!("Document not found: {did}"))?;
                 let lid = layer_id
                     .or_else(|| doc.active_layer_id.clone())
                     .ok_or_else(|| "No active layer".to_string())?;
+                let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
                 let c = cut_selection(doc, &lid, Some(scratch.as_ref()))?;
-                (c, lid)
+                let collab = collab_finish(&did, doc, probe, None);
+                (c, lid, collab)
             };
             let ok = clip.is_some();
             if let Some(c) = clip {
                 mgr.clipboard = Some(c);
             }
-            (ok, lid)
+            (ok, lid, collab)
         };
         if ok {
             notify_after_doc_mutation(&app, &did, vec![lid]);
         }
+        emit_collab_local_pixels(&app, collab);
         Ok(ok)
     })
     .await
@@ -844,7 +1004,7 @@ pub async fn native_selection_move_to_new_layer(
         move || -> Result<Option<DocumentMetaSnapshot>, String> {
             native_engine::barrier_flush_active_stroke(true);
             let did = resolve_doc_id(doc_id.as_deref())?;
-            let (snap, dirty) = {
+            let (snap, dirty, collab) = {
                 let docs = documents_handle();
                 let mut mgr = docs.write();
                 let scratch = std::sync::Arc::clone(mgr.scratch_backend());
@@ -854,17 +1014,22 @@ pub async fn native_selection_move_to_new_layer(
                 let src_id = src_layer_id
                     .or_else(|| doc.active_layer_id.clone())
                     .ok_or_else(|| "No active layer".to_string())?;
+                // Only the source layer is mirrored as tiles: the new layer is announced by the
+                // layer-tree sync, which then streams all of its tiles (no double send).
+                let probe = collab_probe(doc, Some(std::slice::from_ref(&src_id)));
                 let moved =
                     move_selection_to_new_layer(doc, &src_id, new_layer_id, Some(scratch.as_ref()))?;
                 if let Some(new_id) = moved {
-                    (Some(doc.snapshot_meta()), vec![src_id, new_id])
+                    let collab = collab_finish(&did, doc, probe, None);
+                    (Some(doc.snapshot_meta()), vec![src_id, new_id], collab)
                 } else {
-                    (None, Vec::new())
+                    (None, Vec::new(), None)
                 }
             };
             if !dirty.is_empty() {
                 notify_after_doc_mutation(&app, &did, dirty);
             }
+            emit_collab_local_pixels(&app, collab);
             Ok(snap)
         },
     )
@@ -879,7 +1044,7 @@ pub async fn native_selection_lift_floating(
     layer_id: Option<String>,
 ) -> Result<SelectionMetaSnapshot, String> {
     let (did, snap) = tauri::async_runtime::spawn_blocking(
-        move || -> Result<(String, SelectionMetaSnapshot), String> {
+        move || -> Result<(String, (SelectionMetaSnapshot, Option<CollabLocalPixelsPayload>)), String> {
             native_engine::barrier_flush_active_stroke(true);
             let did = resolve_doc_id(doc_id.as_deref())?;
             let snap = {
@@ -892,14 +1057,20 @@ pub async fn native_selection_lift_floating(
                 let lid = layer_id
                     .or_else(|| doc.active_layer_id.clone())
                     .ok_or_else(|| "No active layer".to_string())?;
-                lift_floating_selection(doc, &lid, Some(scratch.as_ref()))?
+                // Lifting cuts the selected pixels out of the layer; peers must see the hole
+                // too, or the tiles the commit does not cover would keep the old pixels.
+                let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
+                let s = lift_floating_selection(doc, &lid, Some(scratch.as_ref()))?;
+                (s, collab_finish(&did, doc, probe, None))
             };
             Ok((did, snap))
         },
     )
     .await
     .map_err(|e| format!("Selection lift floating worker failed: {e}"))??;
+    let (snap, collab) = snap;
     native_engine::sync_active_document();
+    emit_collab_local_pixels(&app, collab);
     emit_selection_event(&app, did, &snap);
     Ok(snap)
 }
@@ -943,7 +1114,7 @@ pub async fn native_selection_commit_floating(
         move || -> Result<(String, SelectionMetaSnapshot), String> {
             native_engine::barrier_flush_active_stroke(true);
             let did = resolve_doc_id(doc_id.as_deref())?;
-            let (snap, dirty) = {
+            let (snap, dirty, collab) = {
                 let docs = documents_handle();
                 let mut mgr = docs.write();
                 let scratch = std::sync::Arc::clone(mgr.scratch_backend());
@@ -954,10 +1125,14 @@ pub async fn native_selection_commit_floating(
                     .selection
                     .as_ref()
                     .and_then(|s| s.floating.as_ref().map(|f| f.layer_id.clone()));
+                let dirty = fl_layer.into_iter().collect::<Vec<_>>();
+                let probe = if dirty.is_empty() { None } else { collab_probe(doc, Some(&dirty)) };
                 let s = commit_floating_selection(doc, Some(scratch.as_ref()))?;
-                (s, fl_layer.into_iter().collect::<Vec<_>>())
+                let collab = collab_finish(&did, doc, probe, None);
+                (s, dirty, collab)
             };
             notify_after_doc_mutation(&app_for_worker, &did, dirty);
+            emit_collab_local_pixels(&app_for_worker, collab);
             Ok((did, snap))
         },
     )
@@ -999,7 +1174,12 @@ pub async fn native_liquify_begin(
 ) -> Result<Vec<String>, String> {
     tokio::task::spawn_blocking(move || {
         native_engine::barrier_flush_active_stroke(true);
-        native_engine::liquify_begin(multi_layer.unwrap_or(false), layer_ids)
+        stash_session_probe(&LIQUIFY_SESSION_PROBE);
+        let res = native_engine::liquify_begin(multi_layer.unwrap_or(false), layer_ids);
+        if res.is_err() {
+            drop_session_probe(&LIQUIFY_SESSION_PROBE);
+        }
+        res
     })
     .await
     .map_err(|e| format!("Liquify begin worker failed: {e}"))?
@@ -1018,12 +1198,18 @@ pub async fn native_liquify_commit(
     doc_id: Option<String>,
 ) -> Result<LiquifyCommitDto, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
-    let (layer_ids, dirty_rect) = tokio::task::spawn_blocking(native_engine::liquify_commit)
-        .await
-        .map_err(|e| format!("Liquify commit worker failed: {e}"))??;
+    let did_worker = did.clone();
+    let (layer_ids, dirty_rect, collab) = tokio::task::spawn_blocking(move || {
+        let (layer_ids, dirty_rect) = native_engine::liquify_commit()?;
+        let collab = finish_session_probe(&LIQUIFY_SESSION_PROBE, &did_worker, &layer_ids);
+        Ok::<_, String>((layer_ids, dirty_rect, collab))
+    })
+    .await
+    .map_err(|e| format!("Liquify commit worker failed: {e}"))??;
     if !layer_ids.is_empty() {
         notify_after_doc_mutation(&app, &did, layer_ids.clone());
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(LiquifyCommitDto {
         layer_ids,
         dirty_rect,
@@ -1033,6 +1219,7 @@ pub async fn native_liquify_commit(
 #[tauri::command]
 pub fn native_liquify_cancel() {
     native_engine::liquify_cancel();
+    drop_session_probe(&LIQUIFY_SESSION_PROBE);
 }
 
 // ============================================================================
@@ -1047,7 +1234,7 @@ pub async fn native_flood_fill_doc(
 ) -> Result<FillOutcome, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<FillOutcome, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(FillOutcome, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| flood_fill_document(doc, &params, scratch),
@@ -1059,6 +1246,7 @@ pub async fn native_flood_fill_doc(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -1070,7 +1258,7 @@ pub async fn native_lasso_fill_doc(
 ) -> Result<FillOutcome, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<FillOutcome, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(FillOutcome, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| lasso_fill_document(doc, &params, scratch),
@@ -1082,6 +1270,7 @@ pub async fn native_lasso_fill_doc(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -1093,7 +1282,7 @@ pub async fn native_enclose_fill_doc(
 ) -> Result<FillOutcome, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<FillOutcome, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(FillOutcome, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| enclose_and_fill_document(doc, &params, scratch),
@@ -1105,6 +1294,7 @@ pub async fn native_enclose_fill_doc(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -1116,7 +1306,7 @@ pub async fn native_paint_unfilled_doc(
 ) -> Result<FillOutcome, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<FillOutcome, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(FillOutcome, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| paint_unfilled_document(doc, &params, scratch),
@@ -1128,6 +1318,7 @@ pub async fn native_paint_unfilled_doc(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -1176,7 +1367,12 @@ pub async fn native_transform_begin(
     let ignore_sel = ignore_selection.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         native_engine::barrier_flush_active_stroke(true);
-        native_engine::transform_begin(mode, layer_ids, ignore_sel)
+        stash_session_probe(&TRANSFORM_SESSION_PROBE);
+        let res = native_engine::transform_begin(mode, layer_ids, ignore_sel);
+        if res.is_err() {
+            drop_session_probe(&TRANSFORM_SESSION_PROBE);
+        }
+        res
     })
     .await
     .map_err(|e| format!("Transform begin worker failed: {e}"))?
@@ -1206,18 +1402,30 @@ pub async fn native_transform_commit(
     doc_id: Option<String>,
 ) -> Result<TransformCommitResult, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
-    let res = tokio::task::spawn_blocking(native_engine::transform_commit)
-        .await
-        .map_err(|e| format!("Transform commit worker failed: {e}"))??;
+    let did_worker = did.clone();
+    let (res, collab) = tokio::task::spawn_blocking(move || {
+        let res = native_engine::transform_commit()?;
+        let collab = if res.modified {
+            finish_session_probe(&TRANSFORM_SESSION_PROBE, &did_worker, &res.layer_ids)
+        } else {
+            drop_session_probe(&TRANSFORM_SESSION_PROBE);
+            None
+        };
+        Ok::<_, String>((res, collab))
+    })
+    .await
+    .map_err(|e| format!("Transform commit worker failed: {e}"))??;
     if res.modified {
         notify_after_doc_mutation(&app, &did, res.layer_ids.clone());
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
 #[tauri::command]
 pub fn native_transform_cancel() {
     native_engine::transform_cancel();
+    drop_session_probe(&TRANSFORM_SESSION_PROBE);
 }
 
 // ============================================================================
@@ -1270,11 +1478,25 @@ pub async fn native_retouch_commit(
             let doc = mgr
                 .get_document_mut(&did)
                 .ok_or_else(|| format!("Document not found: {did}"))?;
-            sess.commit(doc)
+            let before_last = doc.history.entries().last().map(|e| e.meta.id.clone());
+            let res = sess.commit(doc);
+            let collab = if res.modified && ink_engine::collab::tile_capture_enabled() {
+                doc.history
+                    .entries()
+                    .last()
+                    .filter(|e| Some(&e.meta.id) != before_last.as_ref())
+                    .map(|e| ink_engine::collab::local_change_from_history_entry(doc, e))
+                    .and_then(|change| collab_payload_from_change(&did, doc, change))
+            } else {
+                None
+            };
+            (res, collab)
         };
+        let (res, collab) = res;
         if res.modified {
             notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
         }
+        emit_collab_local_pixels(&app, collab);
         Ok(res)
     })
     .await
@@ -1355,7 +1577,7 @@ pub async fn native_gradient_commit(
 ) -> Result<GradientCommitResult, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<GradientCommitResult, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(GradientCommitResult, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| commit_gradient_to_document(doc, &params, scratch),
@@ -1368,6 +1590,7 @@ pub async fn native_gradient_commit(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -1411,7 +1634,7 @@ pub async fn native_shape_commit(
 ) -> Result<ShapeCommitResult, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<ShapeCommitResult, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(ShapeCommitResult, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| commit_shape_to_document(doc, &params, scratch),
@@ -1424,6 +1647,7 @@ pub async fn native_shape_commit(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -1490,7 +1714,7 @@ pub async fn native_image_op_apply(
 ) -> Result<FilterApplyResult, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<FilterApplyResult, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(FilterApplyResult, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| apply_image_op_to_document(doc, layer_id.as_deref(), &op, scratch),
@@ -1503,6 +1727,7 @@ pub async fn native_image_op_apply(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -1543,7 +1768,7 @@ pub async fn native_rasterize_vector_layer(
 ) -> Result<VectorRasterResult, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<VectorRasterResult, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(VectorRasterResult, Option<CollabLocalPixelsPayload>), String> {
         let rec = record_history.unwrap_or(true);
         run_off_lock_single_layer_op(
             &did_clone,
@@ -1556,6 +1781,11 @@ pub async fn native_rasterize_vector_layer(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    // Vector layers reach peers as `vectorStrokes` metadata and every peer rasterizes them
+    // itself (this command also runs for remote vector strokes), so no tiles are mirrored.
+    if let Some(id) = collab.and_then(|c| c.collab_capture_id) {
+        ink_engine::collab::discard_tile_capture(id);
+    }
     Ok(res)
 }
 
@@ -1567,7 +1797,7 @@ pub async fn native_rasterize_bezier(
 ) -> Result<VectorRasterResult, String> {
     let did = resolve_doc_id(doc_id.as_deref())?;
     let did_clone = did.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<VectorRasterResult, String> {
+    let (res, collab) = tokio::task::spawn_blocking(move || -> Result<(VectorRasterResult, Option<CollabLocalPixelsPayload>), String> {
         run_off_lock_single_layer_op(
             &did_clone,
             |doc, scratch| rasterize_bezier_path(doc, &params, scratch),
@@ -1579,6 +1809,7 @@ pub async fn native_rasterize_bezier(
     if res.modified {
         notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(res)
 }
 
@@ -2047,7 +2278,7 @@ pub async fn native_engine_import_image_layer(
     };
     let did = resolve_doc_id(doc_id_hdr.as_deref())?;
     let did_for_emit = did.clone();
-    let snap = tokio::task::spawn_blocking(move || {
+    let (snap, collab) = tokio::task::spawn_blocking(move || {
         native_docs::import_image_as_layer(
             &did,
             layer_id,
@@ -2069,6 +2300,7 @@ pub async fn native_engine_import_image_layer(
             },
         );
     }
+    emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 

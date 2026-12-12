@@ -29,6 +29,7 @@ import {
 import { interactiveToolBridge, toolStoreActions, useToolStore } from '../../stores';
 import { t } from '../../i18n';
 import type { PushHistoryStepFn } from './types';
+import { guardCollabEdit } from '../../utils/collabEditGuard';
 
 export interface GradientMeshMarqueeRect {
   x: number;
@@ -182,7 +183,8 @@ export function useGradientTool({
       showToast?.(t('Select an unlocked, visible raster layer to apply gradients'));
       return false;
     }
-    return true;
+    // Collab: viewers and layers reserved by another participant are read-only.
+    return guardCollabEdit(activeLayer.id);
   }, [activeLayer, isLayerEffectivelyVisible, showToast]);
 
   const handleInitGradientMesh = useCallback(() => {

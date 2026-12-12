@@ -604,6 +604,7 @@ const EVENT_COLLAB_LIVE_STROKE_START = 'native-engine://collab-live-stroke-start
 const EVENT_COLLAB_LIVE_STROKE_CHUNK = 'native-engine://collab-live-stroke-chunk';
 const EVENT_COLLAB_LIVE_STROKE_CANCEL = 'native-engine://collab-live-stroke-cancel';
 const EVENT_DOC_PIXELS_CHANGED = 'native-engine://doc-pixels-changed';
+const EVENT_COLLAB_LOCAL_PIXELS = 'native-engine://collab-local-pixels';
 const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
 const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
 const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
@@ -3174,6 +3175,28 @@ export function subscribeNativeDocPixelsChanged(
   cb: (ev: NativeDocPixelsChangedEvent) => void
 ): () => void {
   return subscribeTauriEvent<NativeDocPixelsChangedEvent>(EVENT_DOC_PIXELS_CHANGED, cb);
+}
+
+/**
+ * A LOCAL non-brush tool (fill, shape, gradient, filter / tonal correction, liquify, transform,
+ * selection pixel op, merge, background colour, local dirty-rect ingest) changed pixels while a
+ * collaboration session is connected. Never emitted for remote edits, brush strokes
+ * (`stroke-committed`) or undo / redo (mirrored from their command results).
+ */
+export interface NativeCollabLocalPixelsEvent {
+  docId: string;
+  /** Changed AND emptied tile coords per layer (emptied tiles go out as tombstones). */
+  changedTiles: Record<string, { tx: number; ty: number }[]>;
+  /** Layers whose mask changed (and still have one). */
+  changedMaskLayerIds: string[];
+  /** Rust CoW capture of `changedTiles` taken under the operation's document lock. */
+  collabCaptureId?: number;
+}
+
+export function subscribeNativeCollabLocalPixels(
+  cb: (ev: NativeCollabLocalPixelsEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeCollabLocalPixelsEvent>(EVENT_COLLAB_LOCAL_PIXELS, cb);
 }
 
 export function subscribeNativeAutoCreatedCel(

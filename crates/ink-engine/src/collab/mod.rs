@@ -312,6 +312,13 @@ pub fn take_captured_layer(capture_id: u64, layer_id: &str) -> Option<CollabTile
     Some(cap)
 }
 
+/// Drops a capture nobody will encode (keeps its tiles from being pinned until eviction).
+pub fn discard_tile_capture(capture_id: u64) {
+    if let Ok(mut store) = CAPTURES.lock() {
+        store.entries.retain(|(id, _)| *id != capture_id);
+    }
+}
+
 /// Encodes a capture (optionally only `coords` of it) into wire tile packets.
 pub fn encode_captured_tile_packets(
     capture: &CollabTileCapture,
@@ -326,6 +333,195 @@ pub fn encode_captured_tile_packets(
         .filter(|(c, _)| wanted.as_ref().is_none_or(|w| w.contains(c)))
         .map(|(c, t)| encode_tile_packet_for(*c, t.as_deref(), capture.format, scratch))
         .collect()
+}
+
+// ============================================================================
+// Local non-brush mutation probe (fill, shape, gradient, filters, liquify, transform,
+// selection pixel ops, merges, background colour, local dirty-rect ingest)
+// ============================================================================
+//
+// Brush strokes and history steps already know exactly which tiles they touched. Every other
+// local tool mutates the document through its own code path, so instead of teaching each one to
+// report coordinates, the caller takes a cheap `Arc` probe of the layers before the mutation
+// (O(tiles) pointer clones, only while a collaboration session is connected) and diffs it after
+// the mutation under the same document lock. Tiles are compared by `Arc` identity: the probe
+// keeps every old tile alive, so a mutated tile always gets a new allocation (copy-on-write) and
+// the diff is exact, including tiles the operation emptied (they must reach peers as
+// `TILE_CODEC_EMPTY` tombstones).
+
+#[derive(Debug, Clone)]
+struct ProbedLayer {
+    id: LayerId,
+    tiles: HashMap<TileCoord, Arc<TileData>>,
+    has_mask: bool,
+    mask_default_value: u8,
+    mask_tiles: HashMap<TileCoord, Arc<TileData>>,
+}
+
+/// `Arc` snapshot of layer raster/mask tile maps taken before a local mutation.
+#[derive(Debug, Clone)]
+pub struct LayerPixelProbe {
+    layers: Vec<ProbedLayer>,
+    /// The probe covers every layer of the document, so layers missing from it were created by
+    /// the probed operation (their content reaches peers through the layer-tree sync instead).
+    all_layers: bool,
+}
+
+/// Exact pixel change of one local operation, ready for the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalPixelChange {
+    /// Raster tiles per existing layer that changed or became empty (sorted by `(ty, tx)`).
+    pub changed_tiles: HashMap<LayerId, Vec<TileCoord>>,
+    /// Layers whose mask changed and that still have a mask (sorted).
+    pub changed_mask_layer_ids: Vec<LayerId>,
+    /// Layers the operation created (only known for whole-document probes; sorted).
+    pub created_layer_ids: Vec<LayerId>,
+    /// Probed layers the operation removed (sorted).
+    pub removed_layer_ids: Vec<LayerId>,
+}
+
+impl LocalPixelChange {
+    /// True when nothing has to be mirrored as tiles or masks.
+    pub fn is_empty(&self) -> bool {
+        self.changed_tiles.is_empty() && self.changed_mask_layer_ids.is_empty()
+    }
+}
+
+/// Probes `layer_ids` (or every layer when `None`) of `doc`, regardless of the capture switch.
+pub fn probe_layer_pixels(doc: &Document, layer_ids: Option<&[LayerId]>) -> LayerPixelProbe {
+    let wanted: Option<std::collections::HashSet<&str>> =
+        layer_ids.map(|ids| ids.iter().map(|s| s.as_str()).collect());
+    let layers = doc
+        .layers
+        .iter()
+        .filter(|l| wanted.as_ref().is_none_or(|w| w.contains(l.meta.id.as_str())))
+        .map(|l| ProbedLayer {
+            id: l.meta.id.clone(),
+            tiles: l.grid.tiles.clone(),
+            has_mask: l.grid.has_mask,
+            mask_default_value: l.grid.mask_default_value,
+            mask_tiles: if l.grid.has_mask {
+                l.grid.mask_tiles.clone()
+            } else {
+                HashMap::new()
+            },
+        })
+        .collect();
+    LayerPixelProbe {
+        layers,
+        all_layers: layer_ids.is_none(),
+    }
+}
+
+/// Like [`probe_layer_pixels`] but only while a collaboration session is connected, so solo
+/// editing pays nothing.
+pub fn probe_layer_pixels_for_collab(
+    doc: &Document,
+    layer_ids: Option<&[LayerId]>,
+) -> Option<LayerPixelProbe> {
+    tile_capture_enabled().then(|| probe_layer_pixels(doc, layer_ids))
+}
+
+fn diff_tile_maps(
+    before: &HashMap<TileCoord, Arc<TileData>>,
+    after: &HashMap<TileCoord, Arc<TileData>>,
+) -> Vec<TileCoord> {
+    let mut out: Vec<TileCoord> = before
+        .iter()
+        .filter(|(c, tb)| after.get(c).is_none_or(|ta| !Arc::ptr_eq(tb, ta)))
+        .map(|(c, _)| *c)
+        .collect();
+    out.extend(after.keys().filter(|c| !before.contains_key(c)).copied());
+    out.sort_unstable_by_key(|c| (c.ty, c.tx));
+    out.dedup();
+    out
+}
+
+/// Diffs `doc` against `probe`. With `only`, layers outside that list are ignored (used when the
+/// operation reports which layers it wrote, so concurrent remote edits elsewhere never echo).
+pub fn diff_layer_pixels(
+    doc: &Document,
+    probe: &LayerPixelProbe,
+    only: Option<&[LayerId]>,
+) -> LocalPixelChange {
+    let only_set: Option<std::collections::HashSet<&str>> =
+        only.map(|ids| ids.iter().map(|s| s.as_str()).collect());
+    let in_scope = |id: &str| only_set.as_ref().is_none_or(|s| s.contains(id));
+    let mut change = LocalPixelChange::default();
+    let probed: HashMap<&str, &ProbedLayer> =
+        probe.layers.iter().map(|l| (l.id.as_str(), l)).collect();
+
+    for layer in &doc.layers {
+        let id = layer.meta.id.as_str();
+        if !in_scope(id) {
+            continue;
+        }
+        let Some(before) = probed.get(id) else {
+            if probe.all_layers {
+                change.created_layer_ids.push(layer.meta.id.clone());
+            }
+            continue;
+        };
+        let coords = diff_tile_maps(&before.tiles, &layer.grid.tiles);
+        if !coords.is_empty() {
+            change.changed_tiles.insert(layer.meta.id.clone(), coords);
+        }
+        // A removed mask syncs through the layer tree (`hasMask`); re-sending it would make peers
+        // grow a full opaque mask, so only layers that still have one are listed.
+        let grid = &layer.grid;
+        let mask_changed = grid.has_mask
+            && (!before.has_mask
+                || before.mask_default_value != grid.mask_default_value
+                || !diff_tile_maps(&before.mask_tiles, &grid.mask_tiles).is_empty());
+        if mask_changed {
+            change.changed_mask_layer_ids.push(layer.meta.id.clone());
+        }
+    }
+    let live: std::collections::HashSet<&str> =
+        doc.layers.iter().map(|l| l.meta.id.as_str()).collect();
+    change.removed_layer_ids = probe
+        .layers
+        .iter()
+        .filter(|l| in_scope(&l.id) && !live.contains(l.id.as_str()))
+        .map(|l| l.id.clone())
+        .collect();
+    change.changed_mask_layer_ids.sort();
+    change.created_layer_ids.sort();
+    change.removed_layer_ids.sort();
+    change
+}
+
+/// Exact pixel change recorded by one history entry (raster deltas -> tiles, mask deltas ->
+/// mask layers). Used for operations that mutate the document progressively and only record
+/// their history entry at commit time (retouch).
+pub fn local_change_from_history_entry(
+    doc: &Document,
+    entry: &crate::history::HistoryEntry,
+) -> LocalPixelChange {
+    let mut change = LocalPixelChange::default();
+    let mut mask_ids: std::collections::BTreeSet<LayerId> = std::collections::BTreeSet::new();
+    for delta in &entry.tile_deltas {
+        match delta.kind {
+            TileKind::Raster => change
+                .changed_tiles
+                .entry(delta.layer_id.clone())
+                .or_default()
+                .push(delta.coord),
+            TileKind::Mask => {
+                if doc.layer(&delta.layer_id).is_some_and(|l| l.grid.has_mask) {
+                    mask_ids.insert(delta.layer_id.clone());
+                }
+            }
+            TileKind::ImpastoHeight => {}
+        }
+    }
+    change.changed_tiles.retain(|lid, coords| {
+        coords.sort_unstable_by_key(|c| (c.ty, c.tx));
+        coords.dedup();
+        !coords.is_empty() && doc.layer(lid).is_some()
+    });
+    change.changed_mask_layer_ids = mask_ids.into_iter().collect();
+    change
 }
 
 // ============================================================================

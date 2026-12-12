@@ -57,6 +57,7 @@ import { multiplayerService } from '../../services/multiplayerService';
 import { t } from '../../i18n';
 import { meshWarpNeedsGpuMessage } from '../../utils/nativeGpuApi';
 import { PushHistoryStepFn } from './types';
+import { guardCollabEdit } from '../../utils/collabEditGuard';
 
 export function nativeTransformSnapshotToSession(
   snap: NativeTransformSessionSnapshot,
@@ -403,6 +404,7 @@ export function useSelectionTools({
       showToast(t('Select an unlocked raster layer'));
       return;
     }
+    if (!guardCollabEdit(activeLayerId)) return;
     flushPendingHistoryTasks?.();
     const docId = documentStore.getActiveDocumentId();
     const lid = activeLayerId;
@@ -419,6 +421,7 @@ export function useSelectionTools({
       showToast(t('Select an unlocked raster layer'));
       return;
     }
+    if (!guardCollabEdit(activeLayerId)) return;
     flushPendingHistoryTasks?.();
     const docId = documentStore.getActiveDocumentId();
     const lid = activeLayerId;
@@ -451,6 +454,7 @@ export function useSelectionTools({
       showToast(t('Select an unlocked raster layer to cut'));
       return;
     }
+    if (!guardCollabEdit(activeLayerId)) return;
     flushPendingHistoryTasks?.();
     const docId = documentStore.getActiveDocumentId();
     const lid = activeLayerId;
@@ -480,6 +484,7 @@ export function useSelectionTools({
       showToast(t('Select an unlocked raster layer'));
       return;
     }
+    if (!guardCollabEdit(activeLayerId)) return;
     flushPendingHistoryTasks?.();
     const docId = documentStore.getActiveDocumentId();
     const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -511,6 +516,8 @@ export function useSelectionTools({
   const handleCopySelectionToNewLayer = useCallback(() => {
     if (!selection) return;
     if (!activeLayer || activeLayer.type !== 'raster') return;
+    // Creates a new layer: only the role matters (the source layer is just read).
+    if (!guardCollabEdit([])) return;
     flushPendingHistoryTasks?.();
     const docId = documentStore.getActiveDocumentId();
     const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -548,6 +555,7 @@ export function useSelectionTools({
       showToast(t('Select an unlocked raster layer'));
       return;
     }
+    if (!guardCollabEdit(activeLayerId)) return;
     flushPendingHistoryTasks?.();
     const { primaryColor } = useToolStore.getState();
     const docId = documentStore.getActiveDocumentId();
@@ -642,6 +650,7 @@ export function useSelectionTools({
             : [activeLayerId];
       const hasSel = Boolean(selection);
       const fallbackId = activeLayerId;
+      if (!guardCollabEdit(targets)) return;
 
       void nativeTransformBegin(mode, targets)
         .then((snap) => {
@@ -670,6 +679,7 @@ export function useSelectionTools({
       opts?: { ignoreSelection?: boolean }
     ) => {
       if (!layerId) return;
+      if (!guardCollabEdit(layerId)) return;
       flushPendingHistoryTasks?.();
       const mode = normalizeTransformMode(initialMode);
       const ignoreSelection = opts?.ignoreSelection ?? true;
@@ -714,6 +724,7 @@ export function useSelectionTools({
           : activeLayer.type === 'folder'
             ? [activeLayer.id]
             : [activeLayerId];
+      if (!guardCollabEdit(targets)) return;
       const docId = documentStore.getActiveDocumentId();
       quickTransformInFlightRef.current = true;
       let began = false;
@@ -772,6 +783,12 @@ export function useSelectionTools({
     const docId = documentStore.getActiveDocumentId();
     const fallbackIds = transformSession.layerIds ?? [transformSession.layerId];
     setTransformSession(null);
+    // Another participant may have locked a layer while the transform was open: committing
+    // would desync this peer, so the transform is rolled back instead.
+    if (!guardCollabEdit(fallbackIds)) {
+      void nativeTransformCancel();
+      return;
+    }
 
     try {
       const res = await nativeTransformCommit(docId);
@@ -825,6 +842,7 @@ export function useSelectionTools({
         if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {
           return true;
         }
+        if (!selection.floating && !guardCollabEdit(activeLayerId)) return true;
         try {
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
         } catch {

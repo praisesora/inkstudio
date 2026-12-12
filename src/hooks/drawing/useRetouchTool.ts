@@ -15,6 +15,7 @@ import {
 import { toolStoreActions, useToolStore } from '../../stores';
 import { t } from '../../i18n';
 import type { PushHistoryStepFn } from './types';
+import { guardCollabEdit } from '../../utils/collabEditGuard';
 
 export interface CloneSourceIndicator {
   anchor: Point2D;
@@ -170,6 +171,7 @@ export function useRetouchTool({
         showToast?.(t('Select an unlocked, visible raster layer to use Retouch tools'));
         return true;
       }
+      if (!guardCollabEdit(activeLayer.id)) return true;
 
       let sourceOrigin: [number, number] | null = null;
       activeOffsetRef.current = null;

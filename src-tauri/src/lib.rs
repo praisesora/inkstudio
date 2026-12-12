@@ -2327,7 +2327,7 @@ async fn native_engine_set_background_color(
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     let rec = record_history.unwrap_or(true);
     let doc_id_emit = doc_id.clone();
-    let snap = tauri::async_runtime::spawn_blocking(move || {
+    let (snap, collab) = tauri::async_runtime::spawn_blocking(move || {
         native_docs::set_background_color(&doc_id, &layer_id, &hex, rec)
     })
     .await
@@ -2335,6 +2335,7 @@ async fn native_engine_set_background_color(
     if rec {
         emit_doc_history(&app, &doc_id_emit, &snap.history);
     }
+    native_tools::emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 
@@ -2345,12 +2346,13 @@ async fn native_engine_merge_down(
     src_layer_id: String,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     let doc_id_emit = doc_id.clone();
-    let snap = tauri::async_runtime::spawn_blocking(move || {
+    let (snap, collab) = tauri::async_runtime::spawn_blocking(move || {
         native_docs::merge_down(&doc_id, &src_layer_id)
     })
     .await
     .map_err(|e| format!("Merge down worker failed: {e}"))??;
     emit_doc_history(&app, &doc_id_emit, &snap.history);
+    native_tools::emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 
@@ -2362,12 +2364,13 @@ async fn native_engine_merge_folder(
     new_layer_id: String,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     let doc_id_emit = doc_id.clone();
-    let snap = tauri::async_runtime::spawn_blocking(move || {
+    let (snap, collab) = tauri::async_runtime::spawn_blocking(move || {
         native_docs::merge_folder(&doc_id, &folder_id, new_layer_id)
     })
     .await
     .map_err(|e| format!("Merge folder worker failed: {e}"))??;
     emit_doc_history(&app, &doc_id_emit, &snap.history);
+    native_tools::emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 
@@ -2379,7 +2382,7 @@ async fn native_engine_merge_visible_to_new_layer(
     name: String,
 ) -> Result<Option<ink_engine::DocumentMetaSnapshot>, String> {
     let doc_id_emit = doc_id.clone();
-    let snap = tauri::async_runtime::spawn_blocking(move || {
+    let (snap, collab) = tauri::async_runtime::spawn_blocking(move || {
         native_docs::merge_visible_to_new_layer(&doc_id, new_layer_id, name)
     })
     .await
@@ -2387,6 +2390,7 @@ async fn native_engine_merge_visible_to_new_layer(
     if let Some(ref meta) = snap {
         emit_doc_history(&app, &doc_id_emit, &meta.history);
     }
+    native_tools::emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 
@@ -2421,7 +2425,7 @@ async fn native_engine_remove_mask(
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     let rec = record_history.unwrap_or(true);
     let doc_id_emit = doc_id.clone();
-    let snap = tauri::async_runtime::spawn_blocking(move || {
+    let (snap, collab) = tauri::async_runtime::spawn_blocking(move || {
         native_docs::remove_mask(&doc_id, &layer_id, apply_to_raster.unwrap_or(false), rec)
     })
     .await
@@ -2429,6 +2433,7 @@ async fn native_engine_remove_mask(
     if rec {
         emit_doc_history(&app, &doc_id_emit, &snap.history);
     }
+    native_tools::emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 
@@ -2485,7 +2490,7 @@ async fn native_engine_ingest_dirty_rect(
     let body = raw_body(&request)?.to_vec();
 
     let doc_id_for_emit = doc_id.clone();
-    let snap = tokio::task::spawn_blocking(move || {
+    let (snap, collab) = tokio::task::spawn_blocking(move || {
         native_docs::ingest_dirty_rect(
             &doc_id,
             &layer_id,
@@ -2504,6 +2509,7 @@ async fn native_engine_ingest_dirty_rect(
     if record_history {
         emit_doc_history(&app, &doc_id_for_emit, &snap.history);
     }
+    native_tools::emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 

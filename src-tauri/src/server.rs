@@ -5417,10 +5417,16 @@ fn parse_incoming_binary_frame(bin: Vec<u8>) -> Option<ValidatedBinaryFrame> {
                             .get("layerId")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
-                        let vs = val
-                            .get_mut("vectorStroke")
-                            .filter(|v| v.is_object())
-                            .map(serde_json::Value::take);
+                        // A cancelled stroke (`cancelled: true`, `expectedTileCount: 0`) left
+                        // no committed result on its author: never store its vector stroke.
+                        let cancelled = val.get("cancelled").and_then(|v| v.as_bool()) == Some(true);
+                        let vs = if cancelled {
+                            None
+                        } else {
+                            val.get_mut("vectorStroke")
+                                .filter(|v| v.is_object())
+                                .map(serde_json::Value::take)
+                        };
                         (lid, vs)
                     }
                     Err(_) => (None, None),
@@ -7710,6 +7716,116 @@ mod tests {
             room.doc.layers[0]["vectorStrokes"][0]["deleted"].as_bool(),
             Some(true)
         );
+    }
+
+    /// Phase 3 parity: STROKE_START carrying a `symmetryRuler` is relayed byte-for-byte (the
+    /// ruler reaches the peer), and a cancelled STROKE_FINISH (`cancelled: true`,
+    /// `expectedTileCount: 0`) is relayed but never stores its vector stroke on the server.
+    #[test]
+    fn test_stroke_start_symmetry_ruler_and_cancelled_stroke_finish_parity() {
+        let mut room = RoomState::new("SymRoom".to_string());
+        let mut rx_host = register_test_client(&mut room, 1);
+        let _rx_guest = register_test_client(&mut room, 2);
+        for (cid, peer) in [
+            (1usize, serde_json::json!({ "id": "host-1", "name": "Host", "color": "#fff", "isHost": true })),
+            (2usize, serde_json::json!({ "id": "guest-1", "name": "Guest", "color": "#0ff" })),
+        ] {
+            room.handle_text_object(
+                cid,
+                serde_json::json!({ "type": "JOIN_REQUEST", "peer": peer })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+        }
+        room.handle_text_object(
+            1,
+            serde_json::json!({
+                "type": "DOC_SYNC_RESPONSE",
+                "targetPeerId": "__server__",
+                "dimensions": { "width": 512, "height": 512 },
+                "colorMode": "color",
+                "layers": [
+                    { "id": "vec-1", "name": "Vector", "type": "vector", "visible": true, "opacity": 1.0, "blendMode": "normal", "locked": false, "parentId": null },
+                    { "id": "ras-1", "name": "Raster", "type": "raster", "visible": true, "opacity": 1.0, "blendMode": "normal", "locked": false, "parentId": null }
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        while rx_host.try_recv().is_ok() {}
+
+        let next_binary = |rx: &mut mpsc::Receiver<OutboundFrame>, code: u8| -> Option<Vec<u8>> {
+            while let Ok(frame) = rx.try_recv() {
+                if let OutboundFrame::Binary(b) = frame {
+                    if b.len() >= BINARY_HEADER_BYTES && b[2] == code {
+                        return Some(b.to_vec());
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Guest STROKE_START with a symmetry ruler: relayed to the host with the ruler intact.
+        let start_json = serde_json::json!({
+            "strokeId": "sym-1",
+            "peerId": "guest-1",
+            "layerId": "ras-1",
+            "tool": "brush",
+            "brushSettings": { "size": 8, "opacity": 1, "color": "#000000" },
+            "startPoint": { "x": 10, "y": 20, "pressure": 0.5, "width": 8 },
+            "symmetryRuler": { "enabled": true, "centerX": 256, "centerY": 256, "angle": 0, "segments": 2, "mirror": true }
+        })
+        .to_string();
+        let start_pkt = make_simple_binary_packet(CODE_STROKE_START, start_json.as_bytes());
+        room.handle_binary_frame(2, start_pkt);
+        let relayed_start =
+            next_binary(&mut rx_host, CODE_STROKE_START).expect("STROKE_START relayed to host");
+        assert_eq!(&relayed_start[BINARY_HEADER_BYTES..], start_json.as_bytes());
+        let relayed_val: serde_json::Value =
+            serde_json::from_slice(&relayed_start[BINARY_HEADER_BYTES..]).unwrap();
+        assert_eq!(relayed_val["symmetryRuler"]["segments"], 2);
+        assert_eq!(relayed_val["symmetryRuler"]["mirror"], true);
+
+        // 2. Cancelled STROKE_FINISH on the vector layer: relayed, vector stroke NOT stored.
+        let finish_json = serde_json::json!({
+            "strokeId": "vs-cancel",
+            "peerId": "guest-1",
+            "layerId": "vec-1",
+            "cancelled": true,
+            "expectedTileCount": 0,
+            "vectorStroke": { "id": "vs-cancel", "points": [{ "x": 1, "y": 2 }] }
+        })
+        .to_string();
+        let finish_pkt = make_simple_binary_packet(CODE_STROKE_FINISH, finish_json.as_bytes());
+        room.handle_binary_frame(2, finish_pkt);
+        let relayed_finish =
+            next_binary(&mut rx_host, CODE_STROKE_FINISH).expect("STROKE_FINISH relayed to host");
+        let finish_val: serde_json::Value =
+            serde_json::from_slice(&relayed_finish[BINARY_HEADER_BYTES..]).unwrap();
+        assert_eq!(finish_val["cancelled"], true);
+        assert_eq!(finish_val["expectedTileCount"], 0);
+        let vec_layer = room
+            .doc
+            .layers
+            .iter()
+            .find(|l| l["id"] == "vec-1")
+            .expect("vector layer");
+        let stored = vec_layer.get("vectorStrokes").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+        assert_eq!(stored, 0, "cancelled stroke must not be stored");
+
+        // 3. The same stroke NOT cancelled is stored (control).
+        let ok_json = serde_json::json!({
+            "strokeId": "vs-ok",
+            "peerId": "guest-1",
+            "layerId": "vec-1",
+            "vectorStroke": { "id": "vs-ok", "points": [{ "x": 1, "y": 2 }] }
+        })
+        .to_string();
+        room.handle_binary_frame(2, make_simple_binary_packet(CODE_STROKE_FINISH, ok_json.as_bytes()));
+        let vec_layer = room.doc.layers.iter().find(|l| l.get("id").and_then(|v| v.as_str()) == Some("vec-1")).unwrap();
+        assert_eq!(vec_layer.get("vectorStrokes").and_then(|v| v.as_array()).map_or(0, |a| a.len()), 1);
     }
 
     #[tokio::test]

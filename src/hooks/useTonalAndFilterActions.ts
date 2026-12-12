@@ -12,6 +12,7 @@ import {
   TileDelta,
 } from '../types/editor';
 import { documentStore } from '../utils/documentStore';
+import { guardCollabEdit } from '../utils/collabEditGuard';
 import {
   FilmGrainParams,
   GaussianBlurParams,
@@ -145,6 +146,7 @@ export function useTonalAndFilterActions({
   const handleApplyAdjustment = useCallback(
     (type: 'curves' | 'gradient-map' | 'levels' | 'color-balance', data: AdjustmentLayerData) => {
       const targetId = useUiStore.getState().adjustmentModalState.layerId;
+      if (!guardCollabEdit(targetId ? [targetId] : [])) return;
       const adjTypeLabel = tc('adjustmentType', data.type);
       if (targetId) {
         updateAdjustmentData(targetId, data);
@@ -174,6 +176,7 @@ export function useTonalAndFilterActions({
   const handleApplyLayerStyles = useCallback(
     (styles: LayerStyles) => {
       const targetId = useUiStore.getState().layerStylesModalState.layerId;
+      if (targetId && !guardCollabEdit(targetId)) return;
       if (targetId) {
         updateLayerStyles(targetId, styles);
         showToast(t('Updated Layer Styles'));
@@ -195,6 +198,7 @@ export function useTonalAndFilterActions({
         return;
       }
       if (dimensions.width <= 0 || dimensions.height <= 0) return;
+      if (!guardCollabEdit(activeLayerId)) return;
 
       const targetLayerId = activeLayerId;
       const docId = documentStore.getActiveDocumentId();
@@ -245,6 +249,7 @@ export function useTonalAndFilterActions({
       ) {
         return;
       }
+      if (!guardCollabEdit(activeLayerId)) return;
       if (selection?.floating) {
         handleCommitFloatingSelection();
       }
@@ -321,6 +326,8 @@ export function useTonalAndFilterActions({
       const state = useUiStore.getState().tonalModalState;
       if (!state.isOpen || !state.targetLayerId) return;
       const targetLayerId = state.targetLayerId;
+      // The lock may have changed while the dialog was open.
+      if (!guardCollabEdit(targetLayerId)) return;
       const docId = documentStore.getActiveDocumentId();
       const tonal = toNativeTonalSpec(type, (params ?? {}) as Record<string, unknown>);
       const label = getTonalLabel(type);
@@ -374,6 +381,7 @@ export function useTonalAndFilterActions({
     ) {
       return;
     }
+    if (!guardCollabEdit(activeLayerId)) return;
     if (selection?.floating) {
       handleCommitFloatingSelection();
     }
@@ -420,6 +428,8 @@ export function useTonalAndFilterActions({
   const handleConfirmTone = useCallback(
     (settings: SimpleToneSettings) => {
       uiStoreActions.setToneModalOpen(false);
+      // Creates a new screentone layer: only the role matters.
+      if (!guardCollabEdit([])) return;
       if (selection?.floating) {
         handleCommitFloatingSelection();
       }
@@ -455,6 +465,7 @@ export function useTonalAndFilterActions({
 
   const handleApplyExpressionColor = useCallback(
     (layerId: string) => {
+      if (!guardCollabEdit(layerId)) return;
       const result = applyExpressionColorOfPreview(layerId);
       if (result) {
         if (result.tileDeltas.length > 0) {
@@ -476,6 +487,7 @@ export function useTonalAndFilterActions({
 
   const handleApplyLayerColor = useCallback(
     (layerId: string) => {
+      if (!guardCollabEdit(layerId)) return;
       const result = applyLayerColorPermanently(layerId);
       if (result && (result.tileDeltas.length > 0 || result.layerTreeDelta)) {
         pushHistoryStepRef.current?.(
@@ -504,6 +516,7 @@ export function useTonalAndFilterActions({
       targetMode: ExpressionColor,
       options?: { threshold?: number; expressBlack?: boolean; expressWhite?: boolean }
     ) => {
+      if (!guardCollabEdit(layerId)) return;
       const result = convertLayer(layerId, targetMode, options);
       if (result && (result.tileDeltas.length > 0 || result.layerTreeDelta)) {
         pushHistoryStepRef.current?.(

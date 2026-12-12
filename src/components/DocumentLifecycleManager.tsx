@@ -114,6 +114,7 @@ import {
   vramBudgetMbFromPreset,
 } from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
+import { guardCollabEdit } from '../utils/collabEditGuard';
 
 function hasMeaningfulLayerEdit(prev: LayerItem[], next: LayerItem[]): boolean {
   if (prev === next) return false;
@@ -631,6 +632,8 @@ export function useDocumentLifecycle({
   }, [activeLayer, activeLayerId, copyLayer, showToast]);
 
   const handlePasteSelectedLayer = useCallback(async () => {
+    // Collab: a paste creates a layer, which viewers may not do.
+    if (!guardCollabEdit([])) return;
     const res = await pasteLayer();
     if (res.success && res.layerName) {
       if (res.layerId && ((res.tileDeltas && res.tileDeltas.length > 0) || res.layerTreeDelta)) {
@@ -677,6 +680,10 @@ export function useDocumentLifecycle({
   const handlePasteFileInputChange = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
+      if (file && !guardCollabEdit([])) {
+        if (pasteFileInputRef.current) pasteFileInputRef.current.value = '';
+        return;
+      }
       if (file) {
         try {
           let layerName: string;

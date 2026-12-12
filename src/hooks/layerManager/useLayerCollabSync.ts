@@ -343,6 +343,9 @@ export function useLayerCollabSync(
           recordHistory: false,
           actionType: 'mask',
           label: 'Remote Mask',
+          // A non-local peer id keeps Rust from mirroring this remote mask back to the room
+          // as a local edit (native-engine://collab-local-pixels).
+          peerId: msg.senderId != null ? String(msg.senderId) : 'remote',
         });
       })
         .then(() => requestNativeThumbnails(docId, [msg.layerId]))

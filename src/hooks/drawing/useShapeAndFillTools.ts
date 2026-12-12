@@ -53,6 +53,7 @@ import { useToolStore, toolStoreActions } from '../../stores';
 import { t } from '../../i18n';
 import { liquifyNeedsGpuMessage } from '../../utils/nativeGpuApi';
 import { PushHistoryStepFn } from './types';
+import { guardCollabEdit } from '../../utils/collabEditGuard';
 
 export type EyedropperSampleRadius = 0 | 1 | 2 | 5;
 
@@ -932,6 +933,7 @@ export function useShapeAndFillTools({
           showToast?.(t('Select an unlocked, visible raster layer to draw shapes'));
           return true;
         }
+        if (!guardCollabEdit(activeLayerId)) return true;
         try {
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
         } catch {
@@ -985,9 +987,25 @@ export function useShapeAndFillTools({
             return true;
           }
         }
-        flushPendingHistoryTasks?.();
         const isMulti = resolved.multiLayer;
         const targetIds = resolved.layerIds;
+        // Collab: every layer Liquify will rewrite must be editable by this peer.
+        const liquifyGuardIds =
+          targetIds && targetIds.length > 0
+            ? targetIds
+            : layers
+                .filter(
+                  (l) =>
+                    l.type === 'raster' &&
+                    !l.locked &&
+                    !isBackgroundLayerId(l.id) &&
+                    isLayerEffectivelyVisible(l)
+                )
+                .map((l) => l.id);
+        if (!guardCollabEdit(liquifyGuardIds.length > 0 ? liquifyGuardIds : activeLayerId)) {
+          return true;
+        }
+        flushPendingHistoryTasks?.();
 
         liquifyPendingStepRef.current = null;
         isLiquifyingRef.current = true;
@@ -1055,6 +1073,7 @@ export function useShapeAndFillTools({
           showToast?.(t('Active layer is hidden'));
           return true;
         }
+        if (!guardCollabEdit(activeLayerId)) return true;
 
         if (
           fillSettings.method === 'lasso' ||
@@ -1419,6 +1438,10 @@ export function useShapeAndFillTools({
         };
         const docId = documentStore.getActiveDocumentId();
         const targetLayerId = activeLayerId;
+        if (!guardCollabEdit(targetLayerId)) {
+          void nativeClearToolPreview();
+          return true;
+        }
 
         void nativeShapeCommit(
           buildNativeShapeParams(finalPreview, primaryColor, fillColor, targetLayerId),
@@ -1510,6 +1533,7 @@ export function useShapeAndFillTools({
         const fillColor = isTransparentInk ? '#00000000' : primaryColor;
         const fillOpacity = Math.max(0, Math.min(1, fillSettings.opacity ?? 1));
         const targetLayerId = activeLayerId;
+        if (!guardCollabEdit(targetLayerId)) return true;
 
         const opPromise =
           activeMethod === 'enclose-and-fill'

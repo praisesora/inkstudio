@@ -34,6 +34,7 @@ import {
   subscribeNativeStrokeCommitted,
 } from '../../utils/nativeEngineBridge';
 import { recoveryService } from '../../services/recoveryService';
+import { flushLayerTreeDiffNow } from '../../utils/collabLayerTreeFlush';
 import { documentStoreActions, useUiStore } from '../../stores';
 import {
   ApplyDocumentStateDeltaFn,
@@ -86,10 +87,16 @@ export interface HistoryPeerSyncOutcome {
  * step emptied go out as `TILE_CODEC_EMPTY` tombstones. Streaming a layer with no coords would
  * only encode the tiles that still exist, so an undo on a previously empty area sent zero packets
  * and the stroke stayed on every other screen. Masks travel separately as mask packets.
+ *
+ * When the step changed the layer tree (undo of a layer delete / add, merges), the new tree is
+ * flushed to peers FIRST (`LAYER_ADD` / `LAYER_TREE_SYNC`), so no tile of a restored layer can
+ * reach a peer before the layer exists there. Pass `nextLayers` (the list React is about to
+ * render) so the later reactive diff finds nothing left to send.
  */
 export function syncNativeHistoryResultToPeers(
   res: NativeHistoryMutationResult | null | undefined,
-  docId?: string | null
+  docId?: string | null,
+  nextLayers?: LayerItem[] | null
 ): HistoryPeerSyncOutcome {
   if (!res) return { synced: false };
   const contested = res.contestedTileCount ?? res.selectiveOutcome?.contestedTileCount ?? 0;
@@ -103,6 +110,16 @@ export function syncNativeHistoryResultToPeers(
     return { synced: false, conflictNotice };
   }
   const captureId = typeof res.collabCaptureId === 'number' ? res.collabCaptureId : undefined;
+  if (res.layersChanged) {
+    const layersForPeers =
+      nextLayers && nextLayers.length > 0
+        ? nextLayers
+        : (res.doc?.layers ?? []).map(fromNativeLayerNodeMeta);
+    // Restored layers' tiles follow below from the exact capture; the flush must not
+    // full-stream them a second time.
+    const tileLayers = res.changedTiles ? Object.keys(res.changedTiles) : res.changedLayerIds;
+    flushLayerTreeDiffNow(layersForPeers, { skipTileStreamLayerIds: tileLayers });
+  }
   if (res.changedTiles) {
     for (const [lid, coords] of Object.entries(res.changedTiles)) {
       if (!lid || !Array.isArray(coords) || coords.length === 0) continue;
@@ -526,7 +543,7 @@ export function useDrawingHistory({
         const res = await nativeJumpHistory(docId, targetIndex);
         if (res && applyNativeMutationResult(res, direction, { opSeq, docGen })) {
           emitHistoryActionToast(direction, prevIndex, candidateLabel, res);
-          const sync = syncNativeHistoryResultToPeers(res, docId);
+          const sync = syncNativeHistoryResultToPeers(res, docId, layersRef.current);
           if (sync.conflictNotice) dispatchActionToast(sync.conflictNotice, 'history');
         }
         return res;
@@ -545,7 +562,7 @@ export function useDrawingHistory({
       const res = await nativeUndo(docId);
       if (res && applyNativeMutationResult(res, 'undo', { opSeq, docGen })) {
         emitHistoryActionToast('undo', prevIndex, candidateLabel, res);
-        syncNativeHistoryResultToPeers(res, docId);
+        syncNativeHistoryResultToPeers(res, docId, layersRef.current);
       }
       return res;
     });
@@ -563,7 +580,7 @@ export function useDrawingHistory({
       const res = await nativeRedo(docId);
       if (res && applyNativeMutationResult(res, 'redo', { opSeq, docGen })) {
         emitHistoryActionToast('redo', prevIndex, candidateLabel, res);
-        syncNativeHistoryResultToPeers(res, docId);
+        syncNativeHistoryResultToPeers(res, docId, layersRef.current);
       }
       return res;
     });
@@ -588,7 +605,7 @@ export function useDrawingHistory({
         // Only the peer who undid its own stroke broadcasts the result; a remote-requested
         // undo arrives here already mirrored by that peer's tiles.
         const sync: HistoryPeerSyncOutcome = isLocal
-          ? syncNativeHistoryResultToPeers(res, docId)
+          ? syncNativeHistoryResultToPeers(res, docId, layersRef.current)
           : { synced: false };
         const preserved = Boolean(res.preservedPeerEdits ?? res.selectiveOutcome?.preservedPeerEdits);
         return {
@@ -618,7 +635,7 @@ export function useDrawingHistory({
         emitHistoryActionToast('redo', prevIndex, '', res);
         const isLocal = !peerIdToRedo || peerIdToRedo === 'local';
         const sync: HistoryPeerSyncOutcome = isLocal
-          ? syncNativeHistoryResultToPeers(res, docId)
+          ? syncNativeHistoryResultToPeers(res, docId, layersRef.current)
           : { synced: false };
         const preserved = Boolean(res.preservedPeerEdits ?? res.selectiveOutcome?.preservedPeerEdits);
         return {

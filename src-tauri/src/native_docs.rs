@@ -156,6 +156,19 @@ pub struct SaveNativeInkResult {
     pub mask_count: usize,
 }
 
+/// Exact tiles a LOCAL layer operation changed, for collaborators (`None` outside collab
+/// sessions or when nothing has to be mirrored). See `native_tools::CollabLocalPixelsPayload`.
+pub type CollabLocalPixels = Option<crate::native_tools::CollabLocalPixelsPayload>;
+
+/// Whether a dirty-rect ingest is the local user's own edit (remote edits carry the sender's
+/// peer id and must never be mirrored back).
+pub fn is_local_peer(peer_id: Option<&str>) -> bool {
+    match peer_id {
+        None => true,
+        Some(p) => p.is_empty() || p == "local",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeHistoryMutationResult {
@@ -918,55 +931,69 @@ pub fn set_background_color(
     layer_id: &str,
     hex: &str,
     record_history: bool,
-) -> Result<DocumentMetaSnapshot, String> {
+) -> Result<(DocumentMetaSnapshot, CollabLocalPixels), String> {
     native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
-    let snap = {
+    let res = {
         let mut mgr = docs.write();
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let only = [layer_id.to_string()];
+        let probe = crate::native_tools::collab_probe(doc, Some(&only));
         doc.set_background_color(layer_id, hex, record_history)?;
-        doc.snapshot_meta()
+        let collab = crate::native_tools::collab_finish(doc_id, doc, probe, None);
+        (doc.snapshot_meta(), collab)
     };
     native_engine::sync_active_document();
-    Ok(snap)
+    Ok(res)
 }
 
-pub fn merge_down(doc_id: &str, src_layer_id: &str) -> Result<DocumentMetaSnapshot, String> {
+/// Merges `src_layer_id` into the layer below. The collab payload lists the target layer's
+/// changed tiles; the source layer's removal syncs through the layer tree.
+pub fn merge_down(
+    doc_id: &str,
+    src_layer_id: &str,
+) -> Result<(DocumentMetaSnapshot, CollabLocalPixels), String> {
     native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
-    let snap = {
+    let res = {
         let mut mgr = docs.write();
         let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let probe = crate::native_tools::collab_probe(doc, None);
         doc.merge_down(src_layer_id, Some(scratch.as_ref()))?;
-        doc.snapshot_meta()
+        let collab = crate::native_tools::collab_finish(doc_id, doc, probe, None);
+        (doc.snapshot_meta(), collab)
     };
     native_engine::sync_active_document();
-    Ok(snap)
+    Ok(res)
 }
 
 pub fn merge_folder(
     doc_id: &str,
     folder_id: &str,
     new_layer_id: String,
-) -> Result<DocumentMetaSnapshot, String> {
+) -> Result<(DocumentMetaSnapshot, CollabLocalPixels), String> {
     native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
-    let snap = {
+    let res = {
         let mut mgr = docs.write();
         let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        // Whole-document probe: the merged layer is CREATED (its tiles follow the layer-tree
+        // sync), so only pre-existing layers whose pixels changed end up in the payload.
+        let probe = crate::native_tools::collab_probe(doc, None);
         doc.merge_folder(folder_id, new_layer_id, Some(scratch.as_ref()))?;
-        doc.snapshot_meta()
+        let collab = crate::native_tools::collab_finish(doc_id, doc, probe, None);
+        (doc.snapshot_meta(), collab)
     };
     native_engine::sync_active_document();
-    Ok(snap)
+    Ok(res)
 }
 
 /// Flattens all visible layers purely inside Rust (GPU when active, CPU fallback otherwise)
@@ -978,7 +1005,7 @@ pub fn merge_visible_to_new_layer(
     doc_id: &str,
     new_layer_id: String,
     name: String,
-) -> Result<Option<DocumentMetaSnapshot>, String> {
+) -> Result<(Option<DocumentMetaSnapshot>, CollabLocalPixels), String> {
     native_engine::barrier_flush_active_stroke(true);
     let (w, h, rgba) = flatten_document_rgba(
         Some(doc_id.to_string()),
@@ -988,7 +1015,7 @@ pub fn merge_visible_to_new_layer(
         },
     )?;
     if w == 0 || h == 0 || !rgba.chunks_exact(4).any(|px| px[3] > 0) {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     // Build sparse tile grid and 64x64 thumbnail off-lock so the render thread is never stalled.
@@ -1003,11 +1030,12 @@ pub fn merge_visible_to_new_layer(
     let ready_grid = temp_node.grid;
 
     let docs = documents_handle();
-    let snap = {
+    let (snap, collab) = {
         let mut mgr = docs.write();
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let probe = crate::native_tools::collab_probe(doc, None);
         let before_layers: Vec<LayerNodeMeta> =
             doc.layers.iter().map(|l| l.meta.clone()).collect();
         let before_active = doc.active_layer_id.clone();
@@ -1028,13 +1056,16 @@ pub fn merge_visible_to_new_layer(
             Vec::new(),
             None,
         );
+        let collab = crate::native_tools::collab_finish(doc_id, doc, probe, None);
         let _ = mgr.enforce_memory_budget();
-        mgr.get_document(doc_id)
+        let snap = mgr
+            .get_document(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?
-            .snapshot_meta()
+            .snapshot_meta();
+        (snap, collab)
     };
     native_engine::sync_active_document();
-    Ok(Some(snap))
+    Ok((Some(snap), collab))
 }
 
 pub fn add_mask(
@@ -1062,20 +1093,29 @@ pub fn remove_mask(
     layer_id: &str,
     apply_to_raster: bool,
     record_history: bool,
-) -> Result<DocumentMetaSnapshot, String> {
+) -> Result<(DocumentMetaSnapshot, CollabLocalPixels), String> {
     native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
-    let snap = {
+    let res = {
         let mut mgr = docs.write();
         let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        // Applying a mask rewrites the raster tiles (the mask removal itself syncs as
+        // `hasMask: false` through the layer tree).
+        let only = [layer_id.to_string()];
+        let probe = if apply_to_raster {
+            crate::native_tools::collab_probe(doc, Some(&only))
+        } else {
+            None
+        };
         doc.remove_layer_mask(layer_id, apply_to_raster, record_history, Some(scratch.as_ref()))?;
-        doc.snapshot_meta()
+        let collab = crate::native_tools::collab_finish(doc_id, doc, probe, None);
+        (doc.snapshot_meta(), collab)
     };
     native_engine::sync_active_document();
-    Ok(snap)
+    Ok(res)
 }
 
 pub fn resize_canvas(
@@ -1125,15 +1165,23 @@ pub fn ingest_dirty_rect(
     label: &str,
     peer_id: Option<String>,
     stroke_id: Option<String>,
-) -> Result<DocumentMetaSnapshot, String> {
+) -> Result<(DocumentMetaSnapshot, CollabLocalPixels), String> {
     native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
-    let snap = {
+    let res = {
         let mut mgr = docs.write();
         let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        // Only the local user's own ingests are mirrored; a remote peer's edit applied here must
+        // never echo back to the room.
+        let only = [layer_id.to_string()];
+        let probe = if is_local_peer(peer_id.as_deref()) {
+            crate::native_tools::collab_probe(doc, Some(&only))
+        } else {
+            None
+        };
         doc.ingest_dirty_rect(
             layer_id,
             rect,
@@ -1146,13 +1194,16 @@ pub fn ingest_dirty_rect(
             stroke_id,
             Some(scratch.as_ref()),
         )?;
+        let collab = crate::native_tools::collab_finish(doc_id, doc, probe, None);
         let _ = mgr.enforce_memory_budget();
-        mgr.get_document(doc_id)
+        let snap = mgr
+            .get_document(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?
-            .snapshot_meta()
+            .snapshot_meta();
+        (snap, collab)
     };
     native_engine::sync_active_document();
-    Ok(snap)
+    Ok(res)
 }
 
 pub fn undo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
@@ -1679,11 +1730,11 @@ pub fn import_image_as_layer(
     offset_x: Option<i32>,
     offset_y: Option<i32>,
     record_history: bool,
-) -> Result<DocumentMetaSnapshot, String> {
+) -> Result<(DocumentMetaSnapshot, CollabLocalPixels), String> {
     native_engine::barrier_flush_active_stroke(true);
     let (img_w, img_h, rgba) = crate::wic_codec::decode_image_rgba8(bytes)?;
     let docs = documents_handle();
-    let snap = {
+    let res = {
         let mut mgr = docs.write();
         let scratch = Arc::clone(mgr.scratch_backend());
         let doc = mgr
@@ -1695,6 +1746,9 @@ pub fn import_image_as_layer(
         let doc_h = doc_u32_h as i32;
         let ox = offset_x.unwrap_or((doc_w - img_w as i32) / 2);
         let oy = offset_y.unwrap_or((doc_h - img_h as i32) / 2);
+        // Whole-document probe: a newly created layer is excluded (the layer-tree sync streams
+        // all of its tiles), so only an import into an existing layer id produces tiles here.
+        let probe = crate::native_tools::collab_probe(doc, None);
         let before_layers: Vec<LayerNodeMeta> =
             doc.layers.iter().map(|l| l.meta.clone()).collect();
         let before_active = doc.active_layer_id.clone();
@@ -1725,10 +1779,11 @@ pub fn import_image_as_layer(
                 None,
             );
         }
-        doc.snapshot_meta()
+        let collab = crate::native_tools::collab_finish(doc_id, doc, probe, None);
+        (doc.snapshot_meta(), collab)
     };
     native_engine::sync_active_document();
-    Ok(snap)
+    Ok(res)
 }
 
 /// Reads the tight non-empty pixel bounding box and straight RGBA8 bytes of a single layer

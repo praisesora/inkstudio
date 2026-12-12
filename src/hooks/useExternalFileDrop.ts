@@ -21,6 +21,7 @@ import {
 } from '../utils/fileDropImport';
 import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 import { t } from '../i18n';
+import { guardCollabEdit } from '../utils/collabEditGuard';
 
 function formatDroppedImportSummary(
   importedCount: number,
@@ -160,6 +161,8 @@ export function useExternalFileDrop({
         return 0;
       }
 
+      // Collab: viewers cannot add layers; refuse before any native import runs.
+      if (!guardCollabEdit([])) return 0;
       const importedNames: string[] = [];
       let failedCount = 0;
 
@@ -262,6 +265,7 @@ export function useExternalFileDrop({
         return 0;
       }
 
+      if (!guardCollabEdit([])) return 0;
       const importedNames: string[] = [];
       let decodeFailedCount = 0;
       let currentTarget: LayerInsertTarget | undefined = target;

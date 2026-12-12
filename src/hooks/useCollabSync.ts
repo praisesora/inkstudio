@@ -6,7 +6,6 @@ import {
   CanvasDimensions,
   DocumentTab,
   LayerItem,
-  hasTileBackedLayer,
 } from '../types/editor';
 import {
   CollabPeer,
@@ -30,7 +29,6 @@ import { getNextCollabLayerName } from './useLayerManager';
 import { multiplayerService } from '../services/multiplayerService';
 import {
   deepEqualWireValue,
-  diffWireLayerTrees,
   serializeLayerForWire,
   serializeLayersForWireCached,
 } from '../utils/collabSyncUtils';
@@ -60,12 +58,25 @@ import {
 import { remoteDraftController } from '../utils/collabRemoteDrafts';
 import { saveCustomBrush } from '../utils/brushStorage';
 import {
+  NativeCollabLocalPixelsEvent,
   NativeVectorStrokePath,
   clearNativeLayer,
   runSerializedNativeCollabOp,
   nativeRasterizeVectorLayer,
   setNativeCollabPointsEnabled,
+  subscribeNativeCollabLocalPixels,
 } from '../utils/nativeEngineBridge';
+import {
+  createCollabSessionEditChecker,
+  registerCollabEditGuard,
+} from '../utils/collabEditGuard';
+import { routeCollabLocalPixels } from '../utils/collabLocalPixelsRouter';
+import { runLayerTreeDiffStep } from '../utils/collabLayerTreeDiff';
+import {
+  LayerTreeFlushOptions,
+  LayerTreeFlushResult,
+  registerLayerTreeFlusher,
+} from '../utils/collabLayerTreeFlush';
 import {
   documentStoreActions,
   toolStoreActions,
@@ -76,6 +87,8 @@ import {
 import { PushHistoryStepFn } from './drawing/types';
 import type { CanvasNavigationHandle } from './useCanvasNavigation';
 import { t, td } from '../i18n';
+
+export { flushLayerTreeDiffNow } from '../utils/collabLayerTreeFlush';
 
 function normalizeAnimForSync(
   tl: AnimationTimeline | null,
@@ -586,8 +599,10 @@ export function useCollabSync({
     (msg: StrokeFinishMessage) => {
       const peerKey = String(msg.peerId);
 
-      // Vector strokes commit via native Rust vector rasterizer; raster strokes commit via CODE_TILE_DELTA
-      if (msg.vectorStroke) {
+      // Vector strokes commit via native Rust vector rasterizer; raster strokes commit via CODE_TILE_DELTA.
+      // A cancelled stroke left nothing on its author: never adopt its vector stroke (the relay
+      // server does not store it either).
+      if (msg.vectorStroke && !msg.cancelled) {
         let targetLayer = layersRef.current.find((l) => l.id === msg.layerId);
         if (!targetLayer) {
           targetLayer = layersRef.current.find(
@@ -1186,6 +1201,35 @@ export function useCollabSync({
     stopFollowing,
   ]);
 
+  const mpConnectedRef = useRef(mp.isConnected);
+  mpConnectedRef.current = mp.isConnected;
+  const myRoleRef = useRef(mp.myRole);
+  myRoleRef.current = mp.myRole;
+
+  /**
+   * Broadcasts the diff between `nextLayers` and the tree peers last received, synchronously.
+   * Shared by the reactive effect below and by {@link flushLayerTreeDiffNow} (history steps,
+   * merges and other tree+pixel operations call it BEFORE streaming tiles, so the structural
+   * message always precedes `BINARY_TILE` on the wire and the effect afterwards is a no-op).
+   */
+  const runLayerTreeDiff = useCallback(
+    (nextLayers: LayerItem[], options?: LayerTreeFlushOptions): LayerTreeFlushResult =>
+      runLayerTreeDiffStep(
+        nextLayers,
+        {
+          isLive: () => mpConnectedRef.current && wasConnectedRef.current,
+          canMutate: () => canMutateCanvas(myRoleRef.current),
+          sourceRef: lastSyncedSourceLayersRef,
+          wireRef: lastSyncedWireLayersRef,
+        },
+        multiplayerService,
+        options
+      ),
+    []
+  );
+
+  useEffect(() => registerLayerTreeFlusher(runLayerTreeDiff), [runLayerTreeDiff]);
+
   // Reactive full layer-tree & property diff broadcaster (catches every UI/menu/shortcut/auto-action mutation)
   useEffect(() => {
     if (!mp.isConnected) {
@@ -1202,109 +1246,39 @@ export function useCollabSync({
       return;
     }
 
-    if (layers === lastSyncedSourceLayersRef.current) {
-      return;
-    }
+    runLayerTreeDiff(layers);
+  }, [layers, mp.isConnected, mp.myRole, runLayerTreeDiff]);
 
-    const nextWire = serializeLayersForWireCached(
-      layers,
-      lastSyncedSourceLayersRef.current,
-      lastSyncedWireLayersRef.current
-    );
-
-    if (!canMutateCanvas(mp.myRole)) {
-      lastSyncedSourceLayersRef.current = layers;
-      lastSyncedWireLayersRef.current = nextWire;
-      return;
-    }
-
-    const prevWire = lastSyncedWireLayersRef.current;
-    lastSyncedSourceLayersRef.current = layers;
-    lastSyncedWireLayersRef.current = nextWire;
-    if (nextWire === prevWire) return;
-
-    const diff = diffWireLayerTrees(prevWire, nextWire);
-    if (diff.kind === 'none') return;
-
-    if (diff.kind === 'single-update') {
-      const patchKeys = Object.keys(diff.patch);
-      if (diff.clearedFields.length === 0 && patchKeys.length === 1) {
-        const onlyKey = patchKeys[0];
-        if (onlyKey === 'name' && typeof diff.patch.name === 'string') {
-          multiplayerService.sendLayerRename(diff.layerId, diff.patch.name);
-        } else if (onlyKey === 'visible' && typeof diff.patch.visible === 'boolean') {
-          multiplayerService.sendLayerVisibility(diff.layerId, diff.patch.visible);
-        } else if (onlyKey === 'opacity' && typeof diff.patch.opacity === 'number') {
-          multiplayerService.sendLayerOpacity(diff.layerId, diff.patch.opacity);
-        } else {
-          multiplayerService.sendLayerUpdate(diff.layerId, diff.patch);
-        }
-      } else {
-        multiplayerService.sendLayerUpdate(diff.layerId, diff.patch, diff.clearedFields);
-      }
-
-      if (diff.maskCreated) {
-        const target = layers.find((l) => l.id === diff.layerId);
-        if (target && (target.hasMask || target.maskCanvas)) {
-          multiplayerService.sendNativeLayerMask(target.id);
-        }
-      }
-      if (diff.rasterized) {
-        multiplayerService.streamNativeLayerTiles(diff.layerId);
-      }
-      return;
-    }
-
-    // Structural mutation: reorder, group, multi-delete, duplicate, merge, split frame folder, paste/import, batch toggle
-    const dirtyTileLayerIds: string[] = [];
-    for (const addedId of diff.addedLayerIds) {
-      const addedLayer = layers.find((l) => l.id === addedId);
-      if (
-        addedLayer &&
-        hasTileBackedLayer(addedLayer) &&
-        addedLayer.type !== 'text'
-      ) {
-        dirtyTileLayerIds.push(addedId);
-      }
-    }
-
-    // Fast-path pure single-layer addition via granular LAYER_ADD (avoids broadcasting full tree
-    // and converges cleanly with concurrent reorders on other peers)
-    let sentGranularAdd = false;
-    if (
-      diff.addedLayerIds.length === 1 &&
-      diff.removedLayerIds.length === 0 &&
-      nextWire.length === prevWire.length + 1
-    ) {
-      const addedId = diff.addedLayerIds[0];
-      const insertIndex = nextWire.findIndex((l) => l.id === addedId);
-      if (insertIndex >= 0) {
-        const remaining = nextWire.filter((l) => l.id !== addedId);
-        if (diffWireLayerTrees(prevWire, remaining).kind === 'none') {
-          multiplayerService.sendLayerAdd(nextWire[insertIndex], insertIndex);
-          sentGranularAdd = true;
-        }
-      }
-    }
-
-    if (!sentGranularAdd) {
-      multiplayerService.sendLayerTreeSync(nextWire, {
-        dirtyTileLayerIds,
-        removedLayerIds: diff.removedLayerIds,
+  /**
+   * Mirrors a LOCAL non-brush tool mutation (fill, shape, gradient, filter, liquify, transform,
+   * selection pixel op, merge, background colour, local ingest) to peers: exactly the changed /
+   * emptied tiles from the Rust CoW capture plus changed masks. Brush strokes and history steps
+   * never arrive here (they have their own paths), so nothing is sent twice.
+   */
+  const handleCollabLocalPixels = useCallback(
+    (ev: NativeCollabLocalPixelsEvent) => {
+      routeCollabLocalPixels(ev, {
+        isConnected: () => mpConnectedRef.current && multiplayerService.isConnected(),
+        role: myRoleRef.current,
+        activeDocumentId: useDocumentStore.getState().activeDocumentId ?? null,
+        getLayers: () => layersRef.current,
+        getKnownLayerIds: () => new Set(lastSyncedWireLayersRef.current.map((l) => l.id)),
+        flushLayerTree: (skipTileStreamLayerIds) => {
+          runLayerTreeDiff(layersRef.current, { skipTileStreamLayerIds });
+        },
+        streamTiles: (layerId, options) =>
+          multiplayerService.streamNativeLayerTiles(layerId, options),
+        sendMask: (layerId, docId) =>
+          multiplayerService.sendNativeLayerMask(layerId, undefined, undefined, docId),
       });
-    }
+    },
+    [runLayerTreeDiff]
+  );
 
-    for (const tileLayerId of dirtyTileLayerIds) {
-      multiplayerService.streamNativeLayerTiles(tileLayerId);
-    }
-
-    for (const maskLayerId of diff.maskCreatedIds) {
-      const maskLayer = layers.find((l) => l.id === maskLayerId);
-      if (maskLayer && (maskLayer.hasMask || maskLayer.maskCanvas)) {
-        multiplayerService.sendNativeLayerMask(maskLayer.id);
-      }
-    }
-  }, [layers, mp.isConnected, mp.myRole]);
+  useEffect(() => {
+    if (!mp.isConnected) return;
+    return subscribeNativeCollabLocalPixels(handleCollabLocalPixels);
+  }, [mp.isConnected, handleCollabLocalPixels]);
 
   // Only stream full committed stroke point arrays from Rust when multiplayer is connected
   useEffect(() => {
@@ -1357,6 +1331,24 @@ export function useCollabSync({
       return canEditLayer(target, mp.myPeer.id, mp.myRole);
     },
     [isSessionActive, mp.myPeer.id, mp.myRole]
+  );
+
+  // Install the central edit guard every mutating tool consults before its native command
+  // (fill, shape, gradient, liquify, retouch, filters, transform, selection pixel ops, masks…).
+  const guardStateRef = useRef({ isSessionActive, peerId: mp.myPeer.id, role: mp.myRole });
+  guardStateRef.current = { isSessionActive, peerId: mp.myPeer.id, role: mp.myRole };
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  useEffect(
+    () =>
+      registerCollabEditGuard(
+        createCollabSessionEditChecker(() => ({
+          ...guardStateRef.current,
+          layers: layersRef.current,
+        })),
+        (message) => showToastRef.current(message)
+      ),
+    []
   );
 
   const canDeleteLayerById = useCallback(

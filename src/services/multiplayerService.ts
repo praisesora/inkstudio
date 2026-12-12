@@ -1731,6 +1731,12 @@ class MultiplayerService {
   private cursorThrottleTimer: ReturnType<typeof setTimeout> | null = null;
   private cursorHideRepeatTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeEncodeChain: Promise<void> = Promise.resolve();
+  /**
+   * Native tile / mask encodes and ordered structural messages requested but not yet handed to
+   * the outgoing queue. While non-zero (or the queue is busy) structural layer messages wait
+   * their turn, so they never overtake tiles that were requested before them.
+   */
+  private pendingOrderedOps = 0;
   /** Last cursor state actually put on the wire (for redundant-packet suppression). */
   private lastSentCursor: { x: number; y: number; flags: number; tool: number } | null = null;
   /** performance.now() of the newest native (Rust engine) pointer sample, see `sendCursor`. */
@@ -2076,6 +2082,7 @@ class MultiplayerService {
 
   private resetAsyncTilePipelines(): void {
     this.connectionEpoch++;
+    this.pendingOrderedOps = 0;
     this.stopPingLoop();
     this.clearPendingProfileStrokes();
     this.lastEmittedStrokePoints.clear();
@@ -2145,6 +2152,51 @@ class MultiplayerService {
    * Returns `true` if queued asynchronously, or `false` if no tiles are pending
    * (in which case the caller can proceed immediately synchronously).
    */
+  /** Whether any tile, mask or ordered message requested earlier has not reached the wire yet. */
+  public hasOutgoingTileBacklog(): boolean {
+    return (
+      this.pendingOrderedOps > 0 ||
+      this.outgoingTileFlushInFlight ||
+      this.outgoingTileQueue.length > 0
+    );
+  }
+
+  /** Runs `run` right now when the outgoing tile queue is idle, else right after it drains. */
+  private runAfterQueuedTiles(run: () => void): void {
+    if (!this.outgoingTileFlushInFlight && this.outgoingTileQueue.length === 0) {
+      run();
+      return;
+    }
+    this.outgoingTileQueue.push({ kind: 'barrier', run });
+    this.kickOutgoingTilePump();
+  }
+
+  /**
+   * Sends a structural layer message (add / delete / clear / tree sync / canvas resize /
+   * property change) in causal order with tiles: immediately when nothing is pending, otherwise
+   * strictly after every tile and mask requested before it (and before any requested after it).
+   * Without this a `LAYER_CLEAR` could overtake the previous stroke's tiles (the stroke would
+   * reappear on peers) and a `LAYER_DELETE` / `LAYER_ADD` could race the tiles around it.
+   */
+  private sendInTileOrder(send: () => void): void {
+    if (!this.hasOutgoingTileBacklog()) {
+      send();
+      return;
+    }
+    const epoch = this.connectionEpoch;
+    this.pendingOrderedOps++;
+    const task = this.nativeEncodeChain.then(() => {
+      if (this.connectionEpoch !== epoch) return;
+      this.pendingOrderedOps = Math.max(0, this.pendingOrderedOps - 1);
+      if (!this.isConnected()) return;
+      this.runAfterQueuedTiles(send);
+    });
+    this.nativeEncodeChain = task.then(
+      () => undefined,
+      () => undefined
+    );
+  }
+
   public enqueueAfterStrokeTiles(strokeId: string, callback: () => void): boolean {
     if (!strokeId || !this.hasPendingOutgoingTilesForStroke(strokeId)) {
       return false;
@@ -4553,6 +4605,15 @@ class MultiplayerService {
     }
 
     const epoch = this.connectionEpoch;
+    this.pendingOrderedOps++;
+    let encodeSettled = false;
+    const settleEncode = () => {
+      if (encodeSettled) return;
+      encodeSettled = true;
+      if (this.connectionEpoch === epoch) {
+        this.pendingOrderedOps = Math.max(0, this.pendingOrderedOps - 1);
+      }
+    };
     // Serialize native encodes so tile batches (and the STROKE_FINISH barriers that follow them)
     // reach the wire in exactly the order strokes were committed.
     const encodeTask = this.nativeEncodeChain.then(() =>
@@ -4569,6 +4630,7 @@ class MultiplayerService {
     );
     void encodeTask
       .then((packets) => {
+        settleEncode();
         if (this.connectionEpoch !== epoch || !this.isConnected()) {
           options?.onFlushed?.();
           return;
@@ -4615,6 +4677,7 @@ class MultiplayerService {
         }
       })
       .catch(() => {
+        settleEncode();
         if (options?.strokeId) {
           this.markStrokeTileCommit(options.strokeId, 0);
         }
@@ -4850,7 +4913,7 @@ class MultiplayerService {
       layerItem: wireLayer,
       ...(insertIndex !== undefined ? { insertIndex } : {}),
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   public sendLayerDelete(layerId: string) {
@@ -4861,7 +4924,7 @@ class MultiplayerService {
       type: 'LAYER_DELETE',
       layerId,
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   public sendLayerClear(layerId: string) {
@@ -4871,7 +4934,7 @@ class MultiplayerService {
       type: 'LAYER_CLEAR',
       layerId,
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   public sendLayerRename(layerId: string, newName: string) {
@@ -4881,7 +4944,7 @@ class MultiplayerService {
       layerId,
       newName,
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   public sendLayerVisibility(layerId: string, visible: boolean) {
@@ -4891,7 +4954,7 @@ class MultiplayerService {
       layerId,
       visible,
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   public sendLayerOpacity(layerId: string, opacity: number, immediate = false) {
@@ -4913,7 +4976,7 @@ class MultiplayerService {
         layerId,
         opacity: value,
       };
-      this.sendMessage(msg);
+      this.sendInTileOrder(() => this.sendMessage(msg));
     };
 
     if (immediate) {
@@ -4980,7 +5043,7 @@ class MultiplayerService {
             patch: mergedPatch,
             lamport: this.getNextLamport(),
           };
-          this.sendMessage(msg);
+          this.sendInTileOrder(() => this.sendMessage(msg));
         }, LAYER_PROP_THROTTLE_MS);
         this.layerUpdateThrottleTimers.set(layerId, timer);
       }
@@ -5010,7 +5073,7 @@ class MultiplayerService {
       ...(safeCleared.length > 0 ? { clearedFields: safeCleared } : {}),
       lamport: this.getNextLamport(),
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   public sendLayerTreeSync(
@@ -5032,7 +5095,7 @@ class MultiplayerService {
         ? { removedLayerIds: options.removedLayerIds }
         : {}),
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   // --- Binary Layer Mask Synchronization (LZ4 / 1-byte solid fill, auto-chunked <= 1024x1024) ---
@@ -5125,8 +5188,27 @@ class MultiplayerService {
       return;
     }
     const epoch = this.connectionEpoch;
-    void nativeCollabEncodeMask(layerId, docId ?? null)
+    // Masks share the tile FIFO: a mask of a layer announced by an ordered LAYER_ADD must not
+    // reach peers before the layer, nor overtake earlier tiles of the same layer.
+    this.pendingOrderedOps++;
+    let maskSettled = false;
+    const settleMask = () => {
+      if (maskSettled) return;
+      maskSettled = true;
+      if (this.connectionEpoch === epoch) {
+        this.pendingOrderedOps = Math.max(0, this.pendingOrderedOps - 1);
+      }
+    };
+    const encodeTask = this.nativeEncodeChain.then(() =>
+      nativeCollabEncodeMask(layerId, docId ?? null)
+    );
+    this.nativeEncodeChain = encodeTask.then(
+      () => undefined,
+      () => undefined
+    );
+    void encodeTask
       .then((packet) => {
+        settleMask();
         if (this.connectionEpoch !== epoch || !this.isConnected() || !packet || packet.byteLength < 10) {
           onFlushed?.();
           return;
@@ -5166,10 +5248,13 @@ class MultiplayerService {
         view.setUint32(offset + 12, height, true);
         offset += 16;
         frame.set(lz4Body, offset);
-        this.sendBinary(frame, targetPeerId);
-        onFlushed?.();
+        this.runAfterQueuedTiles(() => {
+          this.sendBinary(frame, targetPeerId);
+          onFlushed?.();
+        });
       })
       .catch(() => {
+        settleMask();
         onFlushed?.();
       });
   }
@@ -5257,7 +5342,7 @@ class MultiplayerService {
       options,
       lamport: this.getNextLamport(),
     };
-    this.sendMessage(msg);
+    this.sendInTileOrder(() => this.sendMessage(msg));
   }
 
   // --- Periodic State Integrity Checksum Audit & Targeted Tile Self-Healing ---
