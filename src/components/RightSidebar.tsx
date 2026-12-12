@@ -2869,12 +2869,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
           );
           const isAdj = targetLayer.type === 'adjustment';
 
-          return (
+          // Portal to <body>: each dock column is its own stacking context (z-10), so a
+          // menu rendered inside it is painted under the neighbouring column.
+          return createPortal(
             <div
               ref={contextMenuRef}
               role="menu"
               data-native-occluder="true"
-              className="fixed z-50 min-w-44 bg-ui-elevated border border-ui-default rounded-ui-md shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
+              className="fixed z-[1000] min-w-44 bg-ui-elevated border border-ui-default rounded-ui-md shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
               style={{
                 left: Math.max(10, Math.min(contextMenu.x, window.innerWidth - 190)),
                 top: Math.max(10, Math.min(contextMenu.y, window.innerHeight - 320)),
@@ -3273,7 +3275,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                   {t('Delete')}
                 </button>
               )}
-            </div>
+            </div>,
+            document.body
           );
         })()}
 
