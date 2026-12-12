@@ -3874,12 +3874,14 @@ export interface NativeTransformCommitResult {
 
 export async function nativeTransformBegin(
   mode: NativeTransformMode,
-  layerIds?: string[] | null
+  layerIds?: string[] | null,
+  ignoreSelection?: boolean
 ): Promise<NativeTransformSessionSnapshot | null> {
   if (!isTauriDesktopRuntime()) return null;
   return invokeNative<NativeTransformSessionSnapshot>('native_transform_begin', {
     mode,
     layerIds: layerIds ?? null,
+    ignoreSelection: ignoreSelection ?? false,
   });
 }
 

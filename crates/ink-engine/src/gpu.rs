@@ -2817,12 +2817,24 @@ impl GpuRenderer {
         explicit_layer_ids: Option<&[String]>,
         scratch: Option<&dyn ScratchBackend>,
     ) -> Result<TransformSessionSnapshot, String> {
-        let snap = self.transform_engine.begin_session(
+        self.transform_begin_with_options(doc, mode, explicit_layer_ids, false, scratch)
+    }
+
+    pub fn transform_begin_with_options(
+        &mut self,
+        doc: &mut Document,
+        mode: TransformMode,
+        explicit_layer_ids: Option<&[String]>,
+        ignore_selection: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<TransformSessionSnapshot, String> {
+        let snap = self.transform_engine.begin_session_with_options(
             &self.device,
             &self.queue,
             doc,
             mode,
             explicit_layer_ids,
+            ignore_selection,
             scratch,
         )?;
         self.compositor.invalidate_all_caches();

@@ -3,6 +3,8 @@ import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   TransformOverlay,
+  computeFillCanvasAffine,
+  computeFitToCanvasAffine,
   computeOutwardStem,
   getCentroid,
   getMeshBoundaryPolygon,
@@ -610,5 +612,69 @@ describe('TransformOverlay unobtrusive toolbar and universal rotation', () => {
 
     const occluders = findAll(doc.body, (el) => el.getAttribute('data-native-occluder') === 'true');
     expect(occluders).toHaveLength(0);
+  });
+
+  it('computes proportional Fit to Canvas and Fill Canvas bounds and applies them from toolbar buttons', () => {
+    // Oversized 1200x1200 imported image on a 1000x1000 canvas
+    expect(computeFitToCanvasAffine({ width: 1200, height: 1200 }, { width: 1000, height: 1000 })).toEqual({
+      x: 0,
+      y: 0,
+      width: 1000,
+      height: 1000,
+    });
+    // Wide 1600x800 image on a 1000x1000 canvas
+    expect(computeFitToCanvasAffine({ width: 1600, height: 800 }, { width: 1000, height: 1000 })).toEqual({
+      x: 0,
+      y: 250,
+      width: 1000,
+      height: 500,
+    });
+    expect(computeFillCanvasAffine({ width: 1600, height: 800 }, { width: 1000, height: 1000 })).toEqual({
+      x: -500,
+      y: 0,
+      width: 2000,
+      height: 1000,
+    });
+
+    let cur = makeBaseSession({
+      bounds: { x: -100, y: -100, width: 1200, height: 1200 },
+      x: -100,
+      y: -100,
+      width: 1200,
+      height: 1200,
+      rotation: 15,
+    });
+    const render = () => {
+      root!.render(
+        <TransformOverlay
+          session={cur}
+          dimensions={{ width: 1000, height: 1000 }}
+          zoom={1}
+          rotation={0}
+          onUpdateSession={(updater) => {
+            cur = updater(cur);
+          }}
+          onApply={() => {}}
+          onCancel={() => {}}
+        />
+      );
+    };
+    act(render);
+
+    expect(findByTestId(doc.body, 'transform-size-readout')?.textContent).toBe('1200×1200');
+
+    const fitBtn = findByTestId(doc.body, 'transform-fit-canvas-btn')!;
+    expect(fitBtn).toBeDefined();
+    act(() => {
+      clickElement(fitBtn);
+    });
+    expect(cur.x).toBeCloseTo(0, 4);
+    expect(cur.y).toBeCloseTo(0, 4);
+    expect(cur.width).toBeCloseTo(1000, 4);
+    expect(cur.height).toBeCloseTo(1000, 4);
+    expect(cur.rotation).toBe(0);
+
+    act(render);
+    expect(findByTestId(doc.body, 'transform-size-readout')?.textContent).toBe('1000×1000');
   });
 });

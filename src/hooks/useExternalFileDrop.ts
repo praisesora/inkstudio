@@ -55,6 +55,7 @@ export interface UseExternalFileDropOptions {
     insertTarget?: LayerInsertTarget
   ) => Promise<{ id: string; name: string }>;
   import3DModelFile?: (file: File) => void | Promise<void>;
+  onImageImported?: (layerId: string) => void;
   onMarkDirty: () => void;
   showToast: (message: string) => void;
 }
@@ -92,6 +93,7 @@ export function useExternalFileDrop({
   is3DModeActive = false,
   importImageFileAsLayer,
   import3DModelFile,
+  onImageImported,
   onMarkDirty,
   showToast,
 }: UseExternalFileDropOptions): UseExternalFileDropResult {
@@ -163,11 +165,13 @@ export function useExternalFileDrop({
 
       // Import in reverse order so the first dropped file lands at the top and stays active.
       let currentTarget: LayerInsertTarget | undefined = target;
+      let topCreatedId: string | null = null;
       for (let i = accepted.length - 1; i >= 0; i--) {
         const file = accepted[i];
         try {
           const created = await importImageFileAsLayer(file, currentTarget);
           importedNames.unshift(created.name);
+          topCreatedId = created.id;
           currentTarget = { targetLayerId: created.id, position: 'above' };
         } catch (err) {
           failedCount++;
@@ -177,6 +181,9 @@ export function useExternalFileDrop({
 
       if (importedNames.length > 0) {
         onMarkDirty();
+        if (topCreatedId) {
+          onImageImported?.(topCreatedId);
+        }
       }
 
       const skippedTotal = rejectedCount + oversizedCount + failedCount;
@@ -190,7 +197,7 @@ export function useExternalFileDrop({
 
       return importedNames.length;
     },
-    [import3DModelFile, importImageFileAsLayer, onMarkDirty, showToast]
+    [import3DModelFile, importImageFileAsLayer, onImageImported, onMarkDirty, showToast]
   );
 
   const importDroppedPaths = useCallback(
@@ -258,10 +265,12 @@ export function useExternalFileDrop({
       const importedNames: string[] = [];
       let decodeFailedCount = 0;
       let currentTarget: LayerInsertTarget | undefined = target;
+      let topCreatedId: string | null = null;
       for (let i = files.length - 1; i >= 0; i--) {
         try {
           const created = await importImageFileAsLayer(files[i], currentTarget);
           importedNames.unshift(created.name);
+          topCreatedId = created.id;
           currentTarget = { targetLayerId: created.id, position: 'above' };
         } catch (err) {
           decodeFailedCount++;
@@ -271,6 +280,9 @@ export function useExternalFileDrop({
 
       if (importedNames.length > 0) {
         onMarkDirty();
+        if (topCreatedId) {
+          onImageImported?.(topCreatedId);
+        }
       }
 
       const skippedTotal = rejectedCount + readFailedCount + decodeFailedCount;
@@ -284,7 +296,7 @@ export function useExternalFileDrop({
 
       return importedNames.length;
     },
-    [import3DModelFile, importImageFileAsLayer, onMarkDirty, showToast]
+    [import3DModelFile, importImageFileAsLayer, onImageImported, onMarkDirty, showToast]
   );
 
   // Clear highlight whenever feature disables (e.g., switching to Home view or closing doc)

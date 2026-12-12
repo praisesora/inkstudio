@@ -1171,10 +1171,12 @@ pub async fn native_pick_color(
 pub async fn native_transform_begin(
     mode: TransformMode,
     layer_ids: Option<Vec<String>>,
+    ignore_selection: Option<bool>,
 ) -> Result<TransformSessionSnapshot, String> {
+    let ignore_sel = ignore_selection.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         native_engine::barrier_flush_active_stroke(true);
-        native_engine::transform_begin(mode, layer_ids)
+        native_engine::transform_begin(mode, layer_ids, ignore_sel)
     })
     .await
     .map_err(|e| format!("Transform begin worker failed: {e}"))?

@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useMemo, useCallback, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  CanvasDimensions,
   TransformSession,
   Point2D,
   TransformMode,
@@ -19,6 +20,8 @@ import {
   Check,
   X,
   GripVertical,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import {
   dispatchActionToast,
@@ -36,6 +39,7 @@ import { meshWarpNeedsGpuMessage } from '../utils/nativeGpuApi';
 
 export interface TransformOverlayProps {
   session: TransformSession;
+  dimensions?: CanvasDimensions;
   zoom: number;
   rotation: number;
   flipX?: boolean;
@@ -187,6 +191,44 @@ function isTransformNavPointerDown(e: React.PointerEvent, isSpaceDown: boolean):
   );
 }
 
+export function computeFitToCanvasAffine(
+  source: { width: number; height: number },
+  dimensions: { width: number; height: number }
+): { x: number; y: number; width: number; height: number } {
+  const srcW = Math.max(1, source.width);
+  const srcH = Math.max(1, source.height);
+  const docW = Math.max(1, dimensions.width);
+  const docH = Math.max(1, dimensions.height);
+  const scale = Math.min(docW / srcW, docH / srcH);
+  const width = Math.max(1, srcW * scale);
+  const height = Math.max(1, srcH * scale);
+  return {
+    x: (docW - width) * 0.5,
+    y: (docH - height) * 0.5,
+    width,
+    height,
+  };
+}
+
+export function computeFillCanvasAffine(
+  source: { width: number; height: number },
+  dimensions: { width: number; height: number }
+): { x: number; y: number; width: number; height: number } {
+  const srcW = Math.max(1, source.width);
+  const srcH = Math.max(1, source.height);
+  const docW = Math.max(1, dimensions.width);
+  const docH = Math.max(1, dimensions.height);
+  const scale = Math.max(docW / srcW, docH / srcH);
+  const width = Math.max(1, srcW * scale);
+  const height = Math.max(1, srcH * scale);
+  return {
+    x: (docW - width) * 0.5,
+    y: (docH - height) * 0.5,
+    width,
+    height,
+  };
+}
+
 function computeAffineQuad(s: TransformSession): [Point2D, Point2D, Point2D, Point2D] {
   const cx = s.x + s.width * 0.5;
   const cy = s.y + s.height * 0.5;
@@ -280,6 +322,7 @@ function buildUpdatePayload(s: TransformSession): NativeTransformUpdatePayload {
  */
 export const TransformOverlay: React.FC<TransformOverlayProps> = ({
   session,
+  dimensions,
   zoom,
   rotation: canvasRotation,
   flipX = false,
@@ -628,6 +671,30 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
     },
     [updateAndSync]
   );
+
+  const handleFitToCanvas = useCallback(() => {
+    if (!dimensions) return;
+    updateAndSync((prev) => {
+      const fitted = computeFitToCanvasAffine(prev.bounds, dimensions);
+      return {
+        ...prev,
+        ...fitted,
+        rotation: 0,
+      };
+    });
+  }, [dimensions, updateAndSync]);
+
+  const handleFillCanvas = useCallback(() => {
+    if (!dimensions) return;
+    updateAndSync((prev) => {
+      const filled = computeFillCanvasAffine(prev.bounds, dimensions);
+      return {
+        ...prev,
+        ...filled,
+        rotation: 0,
+      };
+    });
+  }, [dimensions, updateAndSync]);
 
   const handleReset = useCallback(() => {
     updateAndSync((prev) => {
@@ -1203,6 +1270,39 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
       >
         <Undo2 className="w-3.5 h-3.5" />
       </button>
+
+      {mode === 'affine' && dimensions && (
+        <>
+          <div className="w-px h-4 bg-ui-subtle mx-0.5" />
+          <button
+            type="button"
+            data-testid="transform-fit-canvas-btn"
+            title={t('Fit to Canvas')}
+            onClick={handleFitToCanvas}
+            className="px-1.5 py-0.5 rounded-ui-xs text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1 transition-colors cursor-pointer"
+          >
+            <Minimize2 className="w-3 h-3" />
+            <span>{t('Fit')}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="transform-fill-canvas-btn"
+            title={t('Fill Canvas')}
+            onClick={handleFillCanvas}
+            className="px-1.5 py-0.5 rounded-ui-xs text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1 transition-colors cursor-pointer"
+          >
+            <Maximize2 className="w-3 h-3" />
+            <span>{t('Fill')}</span>
+          </button>
+          <span
+            data-testid="transform-size-readout"
+            className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control text-ui-muted font-ui-mono tabular-nums text-[10px]"
+            title={t('Transformed Dimensions (px)')}
+          >
+            {`${Math.round(session.width)}×${Math.round(session.height)}`}
+          </span>
+        </>
+      )}
 
       {showAngleReadout && displayAngleDeg !== null && (
         <button

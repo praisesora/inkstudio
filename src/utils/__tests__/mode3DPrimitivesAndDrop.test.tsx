@@ -79,6 +79,7 @@ class TestElement extends EventTarget {
         .replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
       this.dataset[camel] = str;
     }
+    if (name === 'class') this.className = str;
     if (name === 'type') this.type = str;
     if (name === 'value') this.value = str;
   }
@@ -307,6 +308,82 @@ describe('3D Mode Primitives UI & Drag-and-Drop 3D Model Import', () => {
     expect(onCreatePrimitive.mock.calls.map((c) => c[0])).toEqual(shapes);
   });
 
+  it('anchors Csp3DToolbar at the bottom like the selection bar, supports dragging, and flips popover direction', () => {
+    act(() => {
+      root.render(
+        <Csp3DToolbar
+          is3DToolActive={true}
+          onActivate3DTool={() => {}}
+          onDirectDrag={() => {}}
+          onDirectDragEnd={() => {}}
+          onTriggerImport={() => {}}
+          onCreatePrimitive={() => {}}
+          onSnapToGround={() => {}}
+          onUndo={() => {}}
+          onRedo={() => {}}
+          onOpenLTModal={() => {}}
+          onBakeTo2D={() => {}}
+          onClose={() => {}}
+        />
+      );
+    });
+
+    const bar = findByTestId(container, 'csp-3d-toolbar');
+    expect(bar).not.toBeNull();
+    expect(bar!.className).toContain('bottom-10');
+    expect(bar!.className).not.toContain('top-12');
+    expect(bar!.getAttribute('data-native-occluder')).toBe('true');
+
+    // When anchored at bottom, popovers open upward so they don't clip below the viewport
+    const trigger = findByTestId(container, 'toolbar-3d-primitives-btn')!;
+    act(() => {
+      trigger.dispatchEvent(new Event('click', { bubbles: true }));
+    });
+    const popoverAtBottom = findByTestId(container, 'toolbar-3d-primitives-popover')!;
+    expect(popoverAtBottom.className).toContain('bottom-full');
+
+    // Drag the toolbar via its drag handle to the top of the screen
+    const handle = findByTestId(container, 'toolbar-3d-drag-handle')!;
+    expect(handle).not.toBeNull();
+    (bar as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+      ({
+        left: 300,
+        top: 640,
+        width: 500,
+        height: 36,
+        right: 800,
+        bottom: 676,
+        x: 300,
+        y: 640,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    (win as unknown as { innerWidth: number; innerHeight: number }).innerWidth = 1280;
+    (win as unknown as { innerWidth: number; innerHeight: number }).innerHeight = 720;
+
+    const makePtr = (type: string, x: number, y: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(ev, {
+        button: { value: 0, configurable: true },
+        clientX: { value: x, configurable: true },
+        clientY: { value: y, configurable: true },
+      });
+      return ev;
+    };
+
+    act(() => {
+      handle.dispatchEvent(makePtr('pointerdown', 310, 650));
+      win.dispatchEvent(makePtr('pointermove', 210, 70));
+      win.dispatchEvent(makePtr('pointerup', 210, 70));
+    });
+
+    expect(bar!.style.left).toBe('200px');
+    expect(bar!.style.top).toBe('60px');
+
+    // Once dragged near the top, popovers open downward
+    const popoverAtTop = findByTestId(container, 'toolbar-3d-primitives-popover')!;
+    expect(popoverAtTop.className).toContain('top-full');
+  });
+
   it('triggers scene3DBridge.createPrimitive for every primitive in Tool3DPropertyInspector', () => {
     const createSpy = vi.fn();
     scene3DBridge.createPrimitive = createSpy;
@@ -342,6 +419,7 @@ describe('3D Mode Primitives UI & Drag-and-Drop 3D Model Import', () => {
   it('imports dropped .glb/.obj models in 3D mode via HTML5 drag-and-drop without affecting image layer drops', async () => {
     const importImageFileAsLayer = vi.fn(async (file: File) => ({ id: 'l-1', name: file.name }));
     const import3DModelFile = vi.fn();
+    const onImageImported = vi.fn();
     const onMarkDirty = vi.fn();
     const showToast = vi.fn();
 
@@ -352,6 +430,7 @@ describe('3D Mode Primitives UI & Drag-and-Drop 3D Model Import', () => {
         is3DModeActive: true,
         importImageFileAsLayer,
         import3DModelFile,
+        onImageImported,
         onMarkDirty,
         showToast,
       });
@@ -431,6 +510,7 @@ describe('3D Mode Primitives UI & Drag-and-Drop 3D Model Import', () => {
       await Promise.resolve();
     });
     expect(importImageFileAsLayer).toHaveBeenCalledTimes(1);
+    expect(onImageImported).toHaveBeenCalledWith('l-1');
     expect(onMarkDirty).toHaveBeenCalledTimes(1);
   });
 });

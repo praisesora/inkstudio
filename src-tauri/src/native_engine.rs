@@ -3013,6 +3013,7 @@ mod win_host {
     pub fn transform_begin(
         mode: TransformMode,
         layer_ids: Option<Vec<String>>,
+        ignore_selection: bool,
     ) -> Result<TransformSessionSnapshot, String> {
         let rx = {
             let guard = RUNTIME
@@ -3025,6 +3026,7 @@ mod win_host {
             rt.engine.send_command(EngineCommand::TransformBegin {
                 mode,
                 layer_ids,
+                ignore_selection,
                 reply: tx,
             });
             rx
@@ -3331,6 +3333,7 @@ mod win_host {
     pub fn transform_begin(
         _mode: TransformMode,
         _layer_ids: Option<Vec<String>>,
+        _ignore_selection: bool,
     ) -> Result<TransformSessionSnapshot, String> {
         Err("Native DX12 engine is not supported on this OS".to_string())
     }

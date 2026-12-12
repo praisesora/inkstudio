@@ -297,9 +297,10 @@ impl EngineThreadState {
             EngineCommand::TransformBegin {
                 mode,
                 layer_ids,
+                ignore_selection,
                 reply,
             } => {
-                let res = self.cpu_transform_begin(mode, layer_ids.as_deref());
+                let res = self.cpu_transform_begin(mode, layer_ids.as_deref(), ignore_selection);
                 self.dirty = true;
                 let _ = reply.send(res);
             }
@@ -429,6 +430,7 @@ impl EngineThreadState {
         &mut self,
         mode: crate::tools::TransformMode,
         layer_ids: Option<&[String]>,
+        ignore_selection: bool,
     ) -> Result<crate::tools::TransformSessionSnapshot, String> {
         let Some(cpu) = self.cpu.as_mut() else {
             return Err("CPU backend is not active".to_string());
@@ -443,7 +445,13 @@ impl EngineThreadState {
             let mgr = self.documents.read();
             let scratch = Arc::clone(mgr.scratch_backend());
             let doc = mgr.active_document().ok_or_else(|| "No active document".to_string())?;
-            CpuTransformSession::begin(doc, mode, layer_ids, Some(scratch.as_ref()))?
+            CpuTransformSession::begin_with_options(
+                doc,
+                mode,
+                layer_ids,
+                ignore_selection,
+                Some(scratch.as_ref()),
+            )?
         };
         let snap = session.snapshot();
         if let Some(cpu) = self.cpu.as_mut() {

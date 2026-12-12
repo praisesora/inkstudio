@@ -188,6 +188,7 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
         <React.Suspense fallback={null}>
           <LazyTransformOverlay
             session={transformSession}
+            dimensions={dimensions}
             zoom={liveZoom}
             rotation={liveRotation}
             flipX={liveFlipX}

@@ -17,7 +17,7 @@
 
 use crate::document::{Document, LayerId};
 use crate::memory::ScratchBackend;
-use crate::tiles::{CowTileDelta, RectI32, TileCoord, TileData, TileKind};
+use crate::tiles::{CowTileDelta, RectI32, TILE_SIZE, TILE_SIZE_I32, TileCoord, TileData, TileKind};
 use crate::types::CameraState;
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -1337,6 +1337,39 @@ impl GpuTransformEngine {
         self.rebuild_gpu_mesh();
     }
 
+    /// Output bounds envelope for baking transformed pixels.
+    /// Selection transforms stay clamped to the canvas, while full-layer transforms preserve
+    /// off-canvas tiles (such as imported images larger than the canvas) up to a safe cap.
+    fn allowed_output_bounds(&self) -> RectI32 {
+        let doc_rect = RectI32::new(0, 0, self.doc_width, self.doc_height);
+        if self.from_selection {
+            return doc_rect;
+        }
+        const MAX_EXTENT: i64 = 24_576;
+        let base = doc_rect.union(self.source_bounds);
+        let margin = (self.doc_width.max(self.doc_height) as i64).max(4096);
+        let mut x0 = base.x as i64 - margin;
+        let mut y0 = base.y as i64 - margin;
+        let mut x1 = base.right() as i64 + margin;
+        let mut y1 = base.bottom() as i64 + margin;
+        if x1 - x0 > MAX_EXTENT {
+            let cx = (x0 + x1) / 2;
+            x0 = cx - MAX_EXTENT / 2;
+            x1 = x0 + MAX_EXTENT;
+        }
+        if y1 - y0 > MAX_EXTENT {
+            let cy = (y0 + y1) / 2;
+            y0 = cy - MAX_EXTENT / 2;
+            y1 = y0 + MAX_EXTENT;
+        }
+        RectI32::new(
+            x0.clamp(i32::MIN as i64 / 2, i32::MAX as i64 / 2) as i32,
+            y0.clamp(i32::MIN as i64 / 2, i32::MAX as i64 / 2) as i32,
+            (x1 - x0).max(1) as u32,
+            (y1 - y0).max(1) as u32,
+        )
+    }
+
     /// Begins a new Transform/Warp session on a single layer, active selection, or multi-layer group!
     pub fn begin_session(
         &mut self,
@@ -1347,35 +1380,73 @@ impl GpuTransformEngine {
         explicit_layer_ids: Option<&[String]>,
         scratch: Option<&dyn ScratchBackend>,
     ) -> Result<TransformSessionSnapshot, String> {
+        self.begin_session_with_options(
+            device,
+            queue,
+            doc,
+            mode,
+            explicit_layer_ids,
+            false,
+            scratch,
+        )
+    }
+
+    /// Begins a new Transform/Warp session, optionally ignoring any active selection so newly
+    /// imported layers transform their complete uncropped bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_session_with_options(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &mut Document,
+        mode: TransformMode,
+        explicit_layer_ids: Option<&[String]>,
+        ignore_selection: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<TransformSessionSnapshot, String> {
+        if self.active {
+            self.cancel_session(Some(doc));
+        }
         let target_ids = resolve_transform_target_ids(doc, explicit_layer_ids)?;
 
         let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
-        let active_sel = doc.selection.as_ref().filter(|s| !s.is_empty()).cloned();
+        let active_sel = if ignore_selection {
+            None
+        } else {
+            doc.selection.as_ref().filter(|s| !s.is_empty()).cloned()
+        };
         let from_selection = active_sel.is_some();
 
-        // Determine union opaque pixel bounding box across target layers (or active selection bounds)
+        // Determine union opaque pixel bounding box across target layers (preserving off-canvas
+        // pixels on full-layer transforms, while selection transforms remain canvas-bounded).
         let bounds = if let Some(ref sel) = active_sel {
             sel.bounds.intersect(doc_rect)
         } else {
-            let mut min_x = doc.dimensions.width as i32;
-            let mut min_y = doc.dimensions.height as i32;
-            let mut max_x = -1i32;
-            let mut max_y = -1i32;
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
             for lid in &target_ids {
                 if let Some(layer) = doc.layer(lid) {
-                    if let Some(tb) = layer.grid.tile_bounds() {
-                        let clipped = tb.intersect(doc_rect);
-                        if clipped.is_empty() {
+                    for (coord, tile) in &layer.grid.tiles {
+                        let tx0 = coord.tx * TILE_SIZE_I32;
+                        let ty0 = coord.ty * TILE_SIZE_I32;
+                        if let Some(c) = tile.solid_rgba8() {
+                            if c[3] > 0 {
+                                min_x = min_x.min(tx0);
+                                min_y = min_y.min(ty0);
+                                max_x = max_x.max(tx0 + TILE_SIZE_I32 - 1);
+                                max_y = max_y.max(ty0 + TILE_SIZE_I32 - 1);
+                            }
                             continue;
                         }
-                        let rgba = layer.grid.read_rgba8_rect(clipped, false, scratch)?;
-                        let cw = clipped.width as usize;
-                        let ch = clipped.height as usize;
-                        for y in 0..ch {
-                            for x in 0..cw {
-                                if rgba[(y * cw + x) * 4 + 3] > 0 {
-                                    let gx = clipped.x + x as i32;
-                                    let gy = clipped.y + y as i32;
+                        let rgba = tile.to_rgba8(scratch, false)?;
+                        for y in 0..TILE_SIZE {
+                            let row = &rgba[y * TILE_SIZE * 4..(y + 1) * TILE_SIZE * 4];
+                            for x in 0..TILE_SIZE {
+                                if row[x * 4 + 3] > 0 {
+                                    let gx = tx0 + x as i32;
+                                    let gy = ty0 + y as i32;
                                     min_x = min_x.min(gx);
                                     min_y = min_y.min(gy);
                                     max_x = max_x.max(gx);
@@ -1503,8 +1574,9 @@ impl GpuTransformEngine {
             return Ok(self.snapshot());
         }
 
-        let doc_rect = RectI32::new(0, 0, self.doc_width, self.doc_height);
-        let new_bounds = self.compute_deformed_bounds().intersect(doc_rect);
+        let new_bounds = self
+            .compute_deformed_bounds()
+            .intersect(self.allowed_output_bounds());
         if new_bounds.is_empty() {
             self.mode = next_mode;
             return Ok(self.snapshot());
@@ -1982,7 +2054,9 @@ impl GpuTransformEngine {
         }
 
         let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
-        let out_rect = self.compute_deformed_bounds().intersect(doc_rect);
+        let out_rect = self
+            .compute_deformed_bounds()
+            .intersect(self.allowed_output_bounds());
         let mut all_deltas: Vec<CowTileDelta> = Vec::new();
         let mut modified_ids: Vec<LayerId> = Vec::new();
         let mut dirty_union = self.source_bounds.union(out_rect).intersect(doc_rect);

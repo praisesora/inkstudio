@@ -1154,6 +1154,8 @@ export function App() {
     flushPendingHistoryTasks: drawing.flushPendingHistoryTasks,
     deleteLayer: collab.handleDeleteLayer,
     pasteLayerFromFile: layerMgr.pasteLayerFromFile,
+    importImageFileAsLayer: layerMgr.importImageFileAsLayer,
+    onStartTransformImportedLayer: selectionTools.handleStartTransformLayer,
     resetZoomAndCenter: nav.resetZoomAndCenter,
     resetHistory: drawing.resetHistory,
     pushHistoryStep: drawing.pushHistoryStep,
@@ -2602,6 +2604,7 @@ export function App() {
     is3DModeActive: is3DLayerOpen,
     importImageFileAsLayer: layerMgr.importImageFileAsLayer,
     import3DModelFile: handleImportDropped3DModelFile,
+    onImageImported: selectionTools.handleStartTransformLayer,
     onMarkDirty: handleMarkActiveDocumentDirty,
     showToast,
   });

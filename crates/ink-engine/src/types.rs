@@ -768,6 +768,7 @@ pub enum EngineCommand {
     TransformBegin {
         mode: crate::tools::TransformMode,
         layer_ids: Option<Vec<String>>,
+        ignore_selection: bool,
         reply: crossbeam_channel::Sender<Result<crate::tools::TransformSessionSnapshot, String>>,
     },
     TransformUpdate {

@@ -1418,8 +1418,17 @@ pub fn liquify_cancel() {
     send(EngineCommand::LiquifyCancel);
 }
 
-pub fn transform_begin(mode: TransformMode, layer_ids: Option<Vec<String>>) -> Result<TransformSessionSnapshot, String> {
-    request(15, "TransformBegin", |reply| EngineCommand::TransformBegin { mode, layer_ids, reply })
+pub fn transform_begin(
+    mode: TransformMode,
+    layer_ids: Option<Vec<String>>,
+    ignore_selection: bool,
+) -> Result<TransformSessionSnapshot, String> {
+    request(15, "TransformBegin", |reply| EngineCommand::TransformBegin {
+        mode,
+        layer_ids,
+        ignore_selection,
+        reply,
+    })
 }
 
 pub fn transform_update(payload: TransformUpdatePayload) -> Result<TransformSessionSnapshot, String> {

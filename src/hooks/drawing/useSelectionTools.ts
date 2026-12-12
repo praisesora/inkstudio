@@ -255,6 +255,11 @@ export interface UseSelectionToolsResult {
   handleSelectLayerPixels: (layerId?: string, mode?: NativeSelectionCombineMode) => void;
   handleQuickTransformLayer: (op: QuickLayerTransform) => void;
   handleStartTransform: (initialMode?: TransformMode) => void;
+  handleStartTransformLayer: (
+    layerId: string,
+    initialMode?: TransformMode,
+    opts?: { ignoreSelection?: boolean }
+  ) => void;
   handleApplyTransform: () => void;
   handleCancelTransform: () => void;
   handleSelectionPointerDown: (
@@ -656,6 +661,29 @@ export function useSelectionTools({
         });
     },
     [activeLayer, activeLayerId, selectedLayerIds, selection, flushPendingHistoryTasks, showToast]
+  );
+
+  const handleStartTransformLayer = useCallback(
+    (
+      layerId: string,
+      initialMode: TransformMode = 'affine',
+      opts?: { ignoreSelection?: boolean }
+    ) => {
+      if (!layerId) return;
+      flushPendingHistoryTasks?.();
+      const mode = normalizeTransformMode(initialMode);
+      const ignoreSelection = opts?.ignoreSelection ?? true;
+      const hasSel = ignoreSelection ? false : Boolean(selection);
+      void nativeTransformBegin(mode, [layerId], ignoreSelection)
+        .then((snap) => {
+          if (!snap || !snap.active) return;
+          setTransformSession(nativeTransformSnapshotToSession(snap, layerId, hasSel));
+        })
+        .catch((err) => {
+          console.warn('[NativeTransform] imported layer begin failed:', err);
+        });
+    },
+    [selection, flushPendingHistoryTasks]
   );
 
   const quickTransformInFlightRef = useRef(false);
@@ -1089,6 +1117,7 @@ export function useSelectionTools({
     handleSelectLayerPixels,
     handleQuickTransformLayer,
     handleStartTransform,
+    handleStartTransformLayer,
     handleApplyTransform,
     handleCancelTransform,
     handleSelectionPointerDown,

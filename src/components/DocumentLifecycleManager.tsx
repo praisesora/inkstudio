@@ -370,6 +370,7 @@ export interface UseDocumentLifecycleParams {
     success: boolean;
     layerId?: string;
     layerName?: string;
+    isExternalImage?: boolean;
     tileDeltas?: import('../types/editor').TileDelta[];
     layerTreeDelta?: import('../types/editor').LayerTreeDelta;
   }>;
@@ -379,6 +380,8 @@ export interface UseDocumentLifecycleParams {
   flushPendingHistoryTasks?: () => void;
   deleteLayer: (id: string) => void;
   pasteLayerFromFile: (file: File) => Promise<string>;
+  importImageFileAsLayer?: (file: File) => Promise<{ id: string; name: string }>;
+  onStartTransformImportedLayer?: (layerId: string) => void;
   resetZoomAndCenter: (dims?: CanvasDimensions, options?: { silent?: boolean }) => void;
   resetHistory: (targetDocumentId?: string) => void;
   pushHistoryStep: PushHistoryStepFn;
@@ -407,6 +410,8 @@ export function useDocumentLifecycle({
   flushPendingHistoryTasks,
   deleteLayer,
   pasteLayerFromFile,
+  importImageFileAsLayer,
+  onStartTransformImportedLayer,
   resetZoomAndCenter,
   resetHistory,
   pushHistoryStep,
@@ -645,11 +650,14 @@ export function useDocumentLifecycle({
         );
       }
       onDeselectAfterPaste?.();
+      if (res.isExternalImage && res.layerId) {
+        onStartTransformImportedLayer?.(res.layerId);
+      }
       showToast(t('Pasted into "{name}"', { name: res.layerName }));
     } else {
       showToast(t('Clipboard is empty'));
     }
-  }, [onDeselectAfterPaste, pasteLayer, pushHistoryStep, showToast]);
+  }, [onDeselectAfterPaste, onStartTransformImportedLayer, pasteLayer, pushHistoryStep, showToast]);
 
   const handleDeleteSelectedLayer = useCallback(() => {
     const rasterCount = layers.filter((l) => l.type === 'raster').length;
@@ -671,8 +679,19 @@ export function useDocumentLifecycle({
       const file = e.target.files?.[0];
       if (file) {
         try {
-          const layerName = await pasteLayerFromFile(file);
+          let layerName: string;
+          let createdLayerId: string | null = null;
+          if (importImageFileAsLayer) {
+            const created = await importImageFileAsLayer(file);
+            layerName = created.name;
+            createdLayerId = created.id;
+          } else {
+            layerName = await pasteLayerFromFile(file);
+          }
           documentStoreActions.markDocumentDirty(useDocumentStore.getState().activeDocumentId, true);
+          if (createdLayerId) {
+            onStartTransformImportedLayer?.(createdLayerId);
+          }
           showToast(t('Pasted "{name}" from file', { name: layerName }));
         } catch (err: unknown) {
           console.error('Failed to paste from file:', err);
@@ -688,7 +707,7 @@ export function useDocumentLifecycle({
         }
       }
     },
-    [pasteLayerFromFile, showToast]
+    [importImageFileAsLayer, onStartTransformImportedLayer, pasteLayerFromFile, showToast]
   );
 
   const handleTriggerImport3DFile = useCallback(() => {

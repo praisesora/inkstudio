@@ -397,6 +397,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     success: boolean;
     layerId?: string;
     layerName?: string;
+    isExternalImage?: boolean;
     tileDeltas?: TileDelta[];
     layerTreeDelta?: LayerTreeDelta;
   }> => {
@@ -459,7 +460,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
             const blob = await item.getType(imageType);
             const bytes = new Uint8Array(await blob.arrayBuffer());
             const res = await importImageBytesAsLayer(bytes, t('Pasted Image'));
-            return { success: true, layerId: res.id, layerName: res.name };
+            return { success: true, layerId: res.id, layerName: res.name, isExternalImage: true };
           }
         }
       }

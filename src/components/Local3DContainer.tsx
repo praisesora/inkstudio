@@ -29,7 +29,6 @@ import {
 } from '../utils/mannequin3D';
 import {
   createPrimitive3DObject,
-  PRIMITIVE_3D_ITEMS,
   Primitive3DType,
 } from '../utils/primitives3D';
 import {
@@ -58,8 +57,6 @@ import {
 } from '../stores';
 import { Csp3DToolbar } from './Csp3DToolbar';
 import { LTExtractionModal, LTPreviewBuffers } from './LTExtractionModal';
-import { Primitive3DIcon } from './Primitive3DIcon';
-import { Upload, Box } from 'lucide-react';
 import { isImeComposing, useI18n } from '../i18n';
 
 export type ShadingMode = Shading3DMode;
@@ -2374,75 +2371,29 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           className={`w-full h-full block ${cursorClass}`}
           style={{ opacity }}
         />
-
-        {webglError && (
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-            <div className="bg-ui-floating border border-ui-danger/50 rounded-ui-lg px-5 py-4 flex flex-col items-center space-y-2.5 pointer-events-auto shadow-ui-popover text-center max-w-xs">
-              <p className="text-xs font-medium text-ui-danger">{t('3D Viewport Unavailable')}</p>
-              <p className="text-[11px] text-ui-muted break-words">{webglError}</p>
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-3 py-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-ui-sm text-xs transition-colors cursor-pointer"
-              >
-                {t('Close')}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Quick-Start Empty State (only interactive when 3D tool is active) */}
-        {!webglError && !loadedModelName && is3DToolActive && isReferenceVisible && (
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-            <div
-              className="bg-ui-floating border border-ui-default rounded-ui-lg px-5 py-4 flex flex-col items-center space-y-3 pointer-events-auto shadow-ui-popover text-center w-72"
-              onPointerDown={(e) => e.stopPropagation()}
-            >
-              <div className="w-9 h-9 rounded-ui-md bg-ui-input border border-ui-subtle flex items-center justify-center text-ui-accent">
-                <Box className="w-5 h-5" />
-              </div>
-              <div>
-                <p className="text-xs font-medium text-ui-primary">{t('3D Reference Stage')}</p>
-                <p className="text-[11px] text-ui-muted mt-1">
-                  {t('Drag & drop a .glb, .gltf, or .obj model onto the canvas, or create a primitive.')}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 bg-ui-accent text-ui-accent-contrast hover:opacity-90 rounded-ui-sm text-xs font-medium transition-opacity cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>{t('Import 3D Model')}</span>
-              </button>
-              <div className="w-full pt-2 border-t border-ui-subtle space-y-1.5">
-                <p className="text-[10px] uppercase tracking-wider text-ui-muted">
-                  {t('Create Primitive')}
-                </p>
-                <div className="grid grid-cols-5 gap-1">
-                  {PRIMITIVE_3D_ITEMS.map((item) => (
-                    <button
-                      key={item.type}
-                      type="button"
-                      onClick={() => createPrimitive(item.type)}
-                      title={td(item.description)}
-                      data-testid={`empty-3d-primitive-${item.type}`}
-                      className="flex flex-col items-center justify-center gap-1 py-1.5 px-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
-                    >
-                      <Primitive3DIcon type={item.type} className="w-4 h-4 text-ui-accent" />
-                      <span className="text-[9px] leading-none">{td(item.label)}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Compact On-Canvas Floating 3D Bar & Separate LT Preview Modal (Rendered via Portal) */}
       {createPortal(
         <>
+          {webglError && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center pointer-events-none">
+              <div
+                data-native-occluder="true"
+                className="bg-ui-floating border border-ui-danger/50 rounded-ui-lg px-5 py-4 flex flex-col items-center space-y-2.5 pointer-events-auto shadow-ui-popover text-center max-w-xs"
+              >
+                <p className="text-xs font-medium text-ui-danger">{t('3D Viewport Unavailable')}</p>
+                <p className="text-[11px] text-ui-muted break-words">{webglError}</p>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3 py-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-ui-sm text-xs transition-colors cursor-pointer"
+                >
+                  {t('Close')}
+                </button>
+              </div>
+            </div>
+          )}
           <input
             ref={fileInputRef}
             type="file"

@@ -1451,6 +1451,85 @@ fn test_wave2c_transform_preview_aligned_on_slack_viewport() {
     renderer.transform_cancel(Some(&mut doc));
 }
 
+#[test]
+fn gpu_transform_preserves_off_canvas_pixels_for_oversized_imported_image() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(200, 200, 200, 200) else {
+        return;
+    };
+    let mut doc = make_doc("xf-oversized", 200, 200, "transparent");
+    let lid = doc.active_layer_id.clone().unwrap();
+    // Simulate a 300x300 imported image centered at (-50, -50) on a 200x200 canvas:
+    // outer 50px rim is pure blue, inner 200x200 is pure red.
+    let (img_w, img_h) = (300u32, 300u32);
+    let mut rgba = vec![0u8; (img_w * img_h * 4) as usize];
+    for y in 0..img_h {
+        for x in 0..img_w {
+            let rim = x < 50 || x >= 250 || y < 50 || y >= 250;
+            let px: [u8; 4] = if rim { [0, 80, 255, 255] } else { [240, 20, 20, 255] };
+            let off = ((y * img_w + x) * 4) as usize;
+            rgba[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    doc.layer_mut(&lid)
+        .unwrap()
+        .grid
+        .write_rgba8_rect(&rgba, RectI32::new(-50, -50, img_w, img_h), 128, None)
+        .unwrap();
+
+    // Active selection on canvas must be ignored when ignore_selection = true
+    crate::selection::select_rect(
+        &mut doc,
+        RectI32::new(60, 60, 40, 40),
+        crate::selection::SelectionCombineMode::Replace,
+    );
+
+    let snap = renderer
+        .transform_begin_with_options(&mut doc, TransformMode::Affine, None, true, None)
+        .unwrap();
+    assert_eq!(snap.source_bounds, RectI32::new(-50, -50, 300, 300));
+
+    // Scale 300x300 -> 200x200 fitted at (0, 0) and commit
+    let mut fit = snap.affine;
+    fit.x = 0.0;
+    fit.y = 0.0;
+    fit.width = 200.0;
+    fit.height = 200.0;
+    renderer
+        .transform_update(TransformUpdatePayload {
+            mode: TransformMode::Affine,
+            affine: Some(fit),
+            corners: None,
+            mesh: None,
+            puppet_pins: None,
+            cage: None,
+        })
+        .unwrap();
+    let res = renderer.transform_commit(&mut doc, None).unwrap();
+    assert!(res.modified);
+
+    let corner = doc
+        .layer(&lid)
+        .unwrap()
+        .grid
+        .read_rgba8_rect(RectI32::new(10, 10, 1, 1), false, None)
+        .unwrap();
+    assert!(
+        corner[2] >= 200 && corner[0] <= 40 && corner[3] >= 240,
+        "Expected outer blue border pixel preserved after fit-to-canvas, got {corner:?}"
+    );
+    let center = doc
+        .layer(&lid)
+        .unwrap()
+        .grid
+        .read_rgba8_rect(RectI32::new(100, 100, 1, 1), false, None)
+        .unwrap();
+    assert!(
+        center[0] >= 200 && center[2] <= 40 && center[3] >= 240,
+        "Expected inner red center pixel preserved, got {center:?}"
+    );
+}
+
 // ============================================================================
 // 5. VECTOR SPLINE & SHAPE DASHED PERIMETER TESTS
 // ============================================================================

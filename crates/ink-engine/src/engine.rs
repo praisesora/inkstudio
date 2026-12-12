@@ -566,10 +566,20 @@ impl EngineHandle {
         mode: crate::tools::TransformMode,
         layer_ids: Option<Vec<String>>,
     ) -> Result<crate::tools::TransformSessionSnapshot, String> {
+        self.transform_begin_with_options(mode, layer_ids, false)
+    }
+
+    pub fn transform_begin_with_options(
+        &self,
+        mode: crate::tools::TransformMode,
+        layer_ids: Option<Vec<String>>,
+        ignore_selection: bool,
+    ) -> Result<crate::tools::TransformSessionSnapshot, String> {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.send_command(EngineCommand::TransformBegin {
             mode,
             layer_ids,
+            ignore_selection,
             reply: tx,
         });
         rx.recv_timeout(Duration::from_secs(15))
@@ -4516,6 +4526,7 @@ impl EngineThreadState {
                 EngineCommand::TransformBegin {
                     mode,
                     layer_ids,
+                    ignore_selection,
                     reply,
                 } => {
                     let res = {
@@ -4523,10 +4534,11 @@ impl EngineThreadState {
                         let scratch = Arc::clone(mgr.scratch_backend());
                         match mgr.active_document_mut() {
                             Some(doc) => {
-                                let r = self.renderer.transform_begin(
+                                let r = self.renderer.transform_begin_with_options(
                                     doc,
                                     mode,
                                     layer_ids.as_deref(),
+                                    ignore_selection,
                                     Some(scratch.as_ref()),
                                 );
                                 if r.is_ok() {

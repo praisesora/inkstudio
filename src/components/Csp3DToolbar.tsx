@@ -1,4 +1,4 @@
-import React, { useRef, useCallback, useState } from 'react';
+import React, { useRef, useCallback, useState, useEffect } from 'react';
 import {
   X,
   Box,
@@ -16,6 +16,7 @@ import {
   Undo2,
   Redo2,
   Shapes,
+  GripVertical,
 } from 'lucide-react';
 import {
   Gizmo3DMode,
@@ -25,6 +26,7 @@ import {
 import { PRIMITIVE_3D_ITEMS, Primitive3DType } from '../utils/primitives3D';
 import { LightSourceWidget } from './LightSourceWidget';
 import { Primitive3DIcon } from './Primitive3DIcon';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { store3DActions, use3DStore } from '../stores';
 import { useI18n } from '../i18n';
 
@@ -119,7 +121,82 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
   const lighting = use3DStore((s) => s.lighting);
 
   const [openPopover, setOpenPopover] = useState<'primitives' | 'light' | 'help' | null>(null);
+  const [barPos, setBarPos] = useState<{ x: number; y: number } | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const barDragCleanupRef = useRef<(() => void) | null>(null);
   const hasModel = Boolean(loadedModelName);
+
+  useEffect(() => {
+    return () => {
+      if (barDragCleanupRef.current) {
+        barDragCleanupRef.current();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    notifyOccludersDirty();
+    return () => notifyOccludersDirty();
+  }, [is3DToolActive, barPos?.x, barPos?.y, openPopover]);
+
+  useEffect(() => {
+    const clampBarToViewport = () => {
+      setBarPos((prev) => {
+        if (!prev) return prev;
+        const rect = barRef.current?.getBoundingClientRect();
+        const barW = rect?.width ?? 0;
+        const barH = rect?.height ?? 0;
+        const maxX = Math.max(8, window.innerWidth - barW - 8);
+        const maxY = Math.max(8, window.innerHeight - barH - 8);
+        const nextX = Math.max(8, Math.min(maxX, prev.x));
+        const nextY = Math.max(8, Math.min(maxY, prev.y));
+        if (nextX === prev.x && nextY === prev.y) return prev;
+        return { x: nextX, y: nextY };
+      });
+    };
+    clampBarToViewport();
+    window.addEventListener('resize', clampBarToViewport);
+    return () => window.removeEventListener('resize', clampBarToViewport);
+  }, [is3DToolActive]);
+
+  const handleBarDragStart = useCallback((e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const bar = barRef.current;
+    if (!bar) return;
+    const rect = bar.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const originX = rect.left;
+    const originY = rect.top;
+    const barW = rect.width;
+    const barH = rect.height;
+    if (barDragCleanupRef.current) barDragCleanupRef.current();
+
+    const handleMove = (ev: PointerEvent) => {
+      const maxX = Math.max(8, window.innerWidth - barW - 8);
+      const maxY = Math.max(8, window.innerHeight - barH - 8);
+      const nextX = Math.max(8, Math.min(maxX, originX + (ev.clientX - startX)));
+      const nextY = Math.max(8, Math.min(maxY, originY + (ev.clientY - startY)));
+      setBarPos({ x: nextX, y: nextY });
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      barDragCleanupRef.current = null;
+    };
+    barDragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  }, []);
+
+  const openPopoverUpward =
+    barPos === null ||
+    barPos.y > (typeof window !== 'undefined' ? window.innerHeight * 0.45 : 360);
+  const popoverVerticalClass = openPopoverUpward ? 'bottom-full mb-2' : 'top-full mt-2';
 
   const dragRef = useRef<{
     mode: Tool3DMode;
@@ -213,9 +290,24 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
   if (!is3DToolActive) {
     return (
       <div
-        className="fixed top-12 left-1/2 -translate-x-1/2 z-40 bg-ui-floating border border-ui-default rounded-full px-2.5 py-1 shadow-ui-floating flex items-center gap-2 text-[11px] text-ui-primary select-none"
+        ref={barRef}
+        data-testid="csp-3d-toolbar"
+        data-native-occluder="true"
+        className={`fixed z-40 bg-ui-floating border border-ui-default rounded-full px-2.5 py-1 shadow-ui-floating flex items-center gap-2 text-[11px] text-ui-primary select-none ${
+          barPos ? '' : 'bottom-10 left-1/2 -translate-x-1/2'
+        }`}
+        style={barPos ? { left: `${barPos.x}px`, top: `${barPos.y}px` } : undefined}
         onPointerDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
       >
+        <div
+          data-testid="toolbar-3d-drag-handle"
+          onPointerDown={handleBarDragStart}
+          title={t('Drag to move toolbar')}
+          className="flex items-center px-0.5 py-0.5 text-ui-muted hover:text-ui-primary cursor-grab active:cursor-grabbing"
+        >
+          <GripVertical className="w-3.5 h-3.5" />
+        </div>
         <span className="flex items-center gap-1.5 text-ui-secondary">
           <Box className="w-3.5 h-3.5 text-ui-accent" />
           <span className="max-w-[120px] truncate">
@@ -252,10 +344,25 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
 
   return (
     <div
+      ref={barRef}
+      data-testid="csp-3d-toolbar"
+      data-native-occluder="true"
       data-drop-zone="3d-stage"
-      className="fixed top-12 left-1/2 -translate-x-1/2 z-50 bg-ui-floating border border-ui-default rounded-ui-lg px-2 py-1 shadow-ui-floating flex items-center gap-1.5 text-xs text-ui-primary select-none max-w-[calc(100vw-24px)]"
+      className={`fixed z-50 bg-ui-floating border border-ui-default rounded-ui-lg px-2 py-1 shadow-ui-floating flex items-center gap-1.5 text-xs text-ui-primary select-none max-w-[calc(100vw-24px)] ${
+        barPos ? '' : 'bottom-10 left-1/2 -translate-x-1/2'
+      }`}
+      style={barPos ? { left: `${barPos.x}px`, top: `${barPos.y}px` } : undefined}
       onPointerDown={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
     >
+      <div
+        data-testid="toolbar-3d-drag-handle"
+        onPointerDown={handleBarDragStart}
+        title={t('Drag to move toolbar')}
+        className="flex items-center px-0.5 py-0.5 text-ui-muted hover:text-ui-primary cursor-grab active:cursor-grabbing shrink-0"
+      >
+        <GripVertical className="w-3.5 h-3.5" />
+      </div>
       {/* 1. Import 3D Model & Primitives */}
       <button
         type="button"
@@ -290,7 +397,8 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         {openPopover === 'primitives' && (
           <div
             data-testid="toolbar-3d-primitives-popover"
-            className="absolute top-full mt-2 left-0 w-44 bg-ui-elevated border border-ui-default rounded-ui-md p-1.5 shadow-ui-popover z-50 space-y-0.5"
+            data-native-occluder="true"
+            className={`absolute ${popoverVerticalClass} left-0 w-44 bg-ui-elevated border border-ui-default rounded-ui-md p-1.5 shadow-ui-popover z-50 space-y-0.5`}
           >
             <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-ui-muted">
               {t('Create Primitive')}
@@ -431,7 +539,10 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         </button>
 
         {openPopover === 'light' && (
-          <div className="absolute top-full mt-2 right-0 w-64 bg-ui-elevated border border-ui-default rounded-ui-md p-2.5 shadow-ui-popover z-50">
+          <div
+            data-native-occluder="true"
+            className={`absolute ${popoverVerticalClass} right-0 w-64 bg-ui-elevated border border-ui-default rounded-ui-md p-2.5 shadow-ui-popover z-50`}
+          >
             <LightSourceWidget
               embedded
               compact
@@ -475,7 +586,10 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         </button>
 
         {openPopover === 'help' && (
-          <div className="absolute top-full mt-2 right-0 w-72 bg-ui-elevated border border-ui-default rounded-ui-md p-3 shadow-ui-popover z-50 space-y-2">
+          <div
+            data-native-occluder="true"
+            className={`absolute ${popoverVerticalClass} right-0 w-72 bg-ui-elevated border border-ui-default rounded-ui-md p-3 shadow-ui-popover z-50 space-y-2`}
+          >
             <div className="flex items-center justify-between pb-1.5 border-b border-ui-subtle">
               <span className="text-[11px] font-medium text-ui-primary">{t('3D Tool Behavior Rules')}</span>
               <button
