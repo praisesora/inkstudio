@@ -664,15 +664,16 @@ describe('RightSidebar Layer Organization UI (Search/Filter, Color Labels, Alt+C
     expect(onExitSoloLayer).toHaveBeenCalledTimes(1);
 
     // 6. Right-click context menu exposes color labels and solo button
+    // The menu is portaled to <body>, so it is looked up there rather than in the container.
     const bgRow = dom.container.findByAttr('data-layer-id', 'layer-bg')!;
     act(() => {
       bgRow.dispatchEvent(
         Object.assign(new Event('contextmenu', { bubbles: true }), { clientX: 100, clientY: 120 })
       );
     });
-    expect(dom.container.findByAttr('data-testid', 'context-menu-color-labels')).not.toBeNull();
+    expect(dom.mockDoc.body.findByAttr('data-testid', 'context-menu-color-labels')).not.toBeNull();
     act(() => {
-      dom.container
+      dom.mockDoc.body
         .findByAttr('data-testid', 'context-color-label-cyan')!
         .dispatchEvent(new Event('click', { bubbles: true }));
     });
@@ -851,7 +852,7 @@ describe('RightSidebar Layer Organization UI (Search/Filter, Color Labels, Alt+C
         })
       );
     });
-    expect(dom.container.findByAttr('data-testid', 'context-menu-color-labels')).toBeNull();
+    expect(dom.mockDoc.body.findByAttr('data-testid', 'context-menu-color-labels')).toBeNull();
 
     // Release pen -> commits reorder!
     act(() => {
