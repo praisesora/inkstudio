@@ -10,6 +10,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ensureLinuxDisplayScaleSync,
   getActiveNativeWebviewZoom,
   INTERFACE_SCALE_APPLIED_EVENT,
   isWebKitGtkRuntime,
@@ -147,6 +148,7 @@ export const LinuxWindowIntegration: React.FC = () => {
 
   useEffect(() => {
     if (!enabled) return;
+    void ensureLinuxDisplayScaleSync();
     return installNativeCanvasPointerDownBridge();
   }, [enabled]);
 

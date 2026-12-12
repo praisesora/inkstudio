@@ -5,9 +5,30 @@ vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: () => ({ setZoom }),
 }));
 
+let mockWindowScaleFactor: number | null = null;
+let mockScaleChangeHandler: ((event: { payload: { scaleFactor: number } }) => void) | null = null;
+const mockUnlistenScale = vi.fn();
+
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => {
+    if (mockWindowScaleFactor === null) {
+      throw new Error('window API unavailable');
+    }
+    return {
+      scaleFactor: vi.fn(async () => mockWindowScaleFactor!),
+      onScaleChanged: vi.fn(async (cb: (event: { payload: { scaleFactor: number } }) => void) => {
+        mockScaleChangeHandler = cb;
+        return mockUnlistenScale;
+      }),
+    };
+  },
+}));
+
 import {
   applyInterfaceScale,
+  ensureLinuxDisplayScaleSync,
   getEffectivePhysicalDpr,
+  INTERFACE_SCALE_APPLIED_EVENT,
   isWebKitGtkRuntime,
   resetInterfaceScaleState,
 } from '../interfaceScale';
@@ -23,15 +44,20 @@ const UA = {
 
 function stubRuntime(opts: { ua: string; platform?: string; dpr?: number; tauri?: boolean }) {
   vi.stubGlobal('navigator', { userAgent: opts.ua, platform: opts.platform ?? '' });
-  const win: Record<string, unknown> = { devicePixelRatio: opts.dpr };
+  const dispatchEvent = vi.fn();
+  const win: Record<string, unknown> = { devicePixelRatio: opts.dpr, dispatchEvent };
   if (opts.tauri !== false) win.__TAURI_INTERNALS__ = {};
   vi.stubGlobal('window', win);
+  return { win, dispatchEvent };
 }
 
 describe('getEffectivePhysicalDpr (setZoom vs devicePixelRatio)', () => {
   beforeEach(() => {
     resetInterfaceScaleState();
     setZoom.mockClear();
+    mockWindowScaleFactor = null;
+    mockScaleChangeHandler = null;
+    mockUnlistenScale.mockClear();
   });
 
   afterEach(() => {
@@ -55,7 +81,7 @@ describe('getEffectivePhysicalDpr (setZoom vs devicePixelRatio)', () => {
     expect(getEffectivePhysicalDpr()).toBe(1);
   });
 
-  it('Linux / WebKitGTK: devicePixelRatio times the native WebView zoom', async () => {
+  it('Linux / legacy WebKitGTK (dpr ignores zoom): devicePixelRatio times the native WebView zoom', async () => {
     stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 2 });
     expect(isWebKitGtkRuntime()).toBe(true);
     expect(getEffectivePhysicalDpr()).toBe(2);
@@ -68,6 +94,88 @@ describe('getEffectivePhysicalDpr (setZoom vs devicePixelRatio)', () => {
 
     await applyInterfaceScale(100);
     expect(getEffectivePhysicalDpr()).toBe(2);
+  });
+
+  it('Linux / modern WebKitGTK (dpr already includes zoom): never double-multiplies zoom (Wayland Hyprland regression)', async () => {
+    // Modern WebKitGTK (2.52+ / Safari 26.4 core) folds pageZoomFactor into window.devicePixelRatio.
+    // On a 1x display at 125% scale, window.devicePixelRatio becomes 1.25 — multiplying by 1.25
+    // again would produce 1.5625 and shift the Wayland canvas subsurface and occluders by 1.25x.
+    mockWindowScaleFactor = 1;
+    const { win } = stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1 });
+    expect(getEffectivePhysicalDpr()).toBe(1);
+
+    await applyInterfaceScale(125);
+    win.devicePixelRatio = 1.25;
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(1.25, 10);
+
+    await applyInterfaceScale(80);
+    win.devicePixelRatio = 0.8;
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(0.8, 10);
+
+    await applyInterfaceScale(200);
+    win.devicePixelRatio = 2.0;
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(2.0, 10);
+
+    await applyInterfaceScale(100);
+    win.devicePixelRatio = 1.0;
+    expect(getEffectivePhysicalDpr()).toBe(1);
+  });
+
+  it('Linux / WebKitGTK with Tauri scaleFactor(): exact on both old and new WebKitGTK at 200% on 1x vs 2x monitors', async () => {
+    // 1x monitor at 200% with modern WebKitGTK (raw === 2.0) -> must be 2.0, not 4.0
+    mockWindowScaleFactor = 1;
+    stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 2 });
+    await applyInterfaceScale(200);
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(2.0, 10);
+
+    // 2x monitor at 200% with legacy WebKitGTK (raw === 2.0) -> must be 4.0
+    resetInterfaceScaleState();
+    mockWindowScaleFactor = 2;
+    stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 2 });
+    await applyInterfaceScale(200);
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(4.0, 10);
+  });
+
+  it('Linux / WebKitGTK updates DPR and dispatches resync event when window moves to a monitor with a different scale', async () => {
+    mockWindowScaleFactor = 1;
+    const { win, dispatchEvent } = stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1 });
+    await ensureLinuxDisplayScaleSync();
+    await applyInterfaceScale(125);
+    win.devicePixelRatio = 1.25;
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(1.25, 10);
+
+    dispatchEvent.mockClear();
+    expect(mockScaleChangeHandler).not.toBeNull();
+    mockScaleChangeHandler!({ payload: { scaleFactor: 2 } });
+    win.devicePixelRatio = 2.5;
+
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(2.5, 10);
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+    expect((dispatchEvent.mock.calls[0][0] as CustomEvent).type).toBe(INTERFACE_SCALE_APPLIED_EVENT);
+  });
+
+  it('Linux / modern WebKitGTK fallback without window API: detects folded zoom via baseline and fractional ratio', async () => {
+    // Baseline observed at 100%, then WebKit updates devicePixelRatio on zoom
+    const { win } = stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1 });
+    expect(getEffectivePhysicalDpr()).toBe(1);
+    await applyInterfaceScale(125);
+    win.devicePixelRatio = 1.25;
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(1.25, 10);
+    await applyInterfaceScale(200);
+    win.devicePixelRatio = 2.0;
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(2.0, 10);
+
+    // Reloaded directly at 125% without ever seeing 100% (raw = 1.25 on 1x display)
+    resetInterfaceScaleState();
+    stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1.25 });
+    await applyInterfaceScale(125);
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(1.25, 10);
+
+    // Reloaded directly at 80% on a 2x display (raw = 1.6)
+    resetInterfaceScaleState();
+    stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1.6 });
+    await applyInterfaceScale(80);
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(1.6, 10);
   });
 
   it('Linux / WebKitGTK at fractional HiDPI: CSS rects map onto whole device pixels', async () => {

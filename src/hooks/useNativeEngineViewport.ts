@@ -1002,6 +1002,7 @@ export function useNativeEngineViewport({
       settleTimer = setTimeout(() => {
         settleTimer = null;
         lastViewportSigRef.current = '';
+        lastOccludedSigRef.current = '';
         scheduleSync();
       }, 60);
     };

@@ -8,6 +8,21 @@ export const INTERFACE_SCALE_PRESETS = [60, 80, 100, 125, 150, 200] as const;
 
 let activeNativeWebviewZoom = 1;
 let lastAppliedNativeScale: number | null = null;
+/**
+ * GTK/Tauri toplevel display scale factor (`window.scale_factor()`, independent of WebKit page
+ * zoom) on Linux/WebKitGTK. Populated lazily by `ensureLinuxDisplayScaleSync()` and kept live
+ * via `getCurrentWindow().onScaleChanged(...)`.
+ */
+let nativeDisplayScaleFactor: number | null = null;
+/**
+ * Baseline `window.devicePixelRatio` observed while WebKitGTK page zoom was at 100%, used as a
+ * fallback before `scaleFactor()` resolves (or in tests without `@tauri-apps/api/window`).
+ */
+let baselineRawDprAtZoom1: number | null = null;
+let linuxScaleSyncPromise: Promise<void> | null = null;
+let linuxScaleSyncGen = 0;
+let linuxScaleUnlisten: (() => void) | null = null;
+let applySequence = 0;
 
 /**
  * Clamps and normalizes an interface scale percentage into the supported [60, 200] range.
@@ -28,10 +43,8 @@ export function getActiveNativeWebviewZoom(): number {
 }
 
 /**
- * `true` inside the Tauri desktop app on Linux, where the page runs in WebKitGTK. There the
- * native `setZoom` (WebKit page zoom) shrinks CSS pixels but leaves `window.devicePixelRatio`
- * as it was; Chromium / WebView2 fold the zoom into `devicePixelRatio`. Always `false` on
- * Windows and macOS.
+ * `true` inside the Tauri desktop app on Linux, where the page runs in WebKitGTK. Always `false`
+ * on Windows, macOS, and plain browsers.
  */
 export function isWebKitGtkRuntime(): boolean {
   if (!isTauriEnvironment() || typeof navigator === 'undefined') return false;
@@ -45,17 +58,120 @@ export function isWebKitGtkRuntime(): boolean {
   );
 }
 
+function recordBaselineDprIfUnzoomed(raw: number): void {
+  if (
+    Math.abs(activeNativeWebviewZoom - 1) <= 1e-4 &&
+    Number.isFinite(raw) &&
+    raw > 0
+  ) {
+    baselineRawDprAtZoom1 = raw;
+  }
+}
+
+/**
+ * Queries Tauri's native window scale factor (GTK `window.scale_factor()`, independent of WebKit
+ * page zoom) and subscribes to monitor scale changes on Linux/WebKitGTK.
+ *
+ * Safe to call repeatedly; concurrent and repeated calls share a single subscription.
+ */
+export function ensureLinuxDisplayScaleSync(): Promise<void> {
+  if (!isWebKitGtkRuntime()) return Promise.resolve();
+  if (linuxScaleSyncPromise) return linuxScaleSyncPromise;
+
+  const gen = ++linuxScaleSyncGen;
+  const task = (async () => {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      const prevDpr = getEffectivePhysicalDpr();
+
+      if (typeof win.scaleFactor === 'function') {
+        const sf = await win.scaleFactor();
+        if (linuxScaleSyncGen !== gen) return;
+        if (Number.isFinite(sf) && sf > 0) {
+          nativeDisplayScaleFactor = sf;
+          const nextDpr = getEffectivePhysicalDpr();
+          if (Math.abs(nextDpr - prevDpr) > 1e-3) {
+            notifyInterfaceScaleApplied(
+              Math.round(activeNativeWebviewZoom * 100),
+              activeNativeWebviewZoom
+            );
+          }
+        }
+      }
+
+      if (typeof win.onScaleChanged === 'function' && !linuxScaleUnlisten) {
+        const unlisten = await win.onScaleChanged(({ payload }) => {
+          const sf = payload?.scaleFactor;
+          if (typeof sf === 'number' && Number.isFinite(sf) && sf > 0) {
+            const changed = nativeDisplayScaleFactor !== sf;
+            nativeDisplayScaleFactor = sf;
+            if (changed) {
+              notifyInterfaceScaleApplied(
+                Math.round(activeNativeWebviewZoom * 100),
+                activeNativeWebviewZoom
+              );
+            }
+          }
+        });
+        if (linuxScaleSyncGen !== gen) {
+          unlisten();
+        } else {
+          linuxScaleUnlisten = unlisten;
+        }
+      }
+    } catch {
+      // Window API unavailable (e.g. unit tests without @tauri-apps/api/window mock);
+      // getEffectivePhysicalDpr() falls back to baseline/integer heuristics.
+    }
+  })();
+
+  linuxScaleSyncPromise = task;
+  return task;
+}
+
 /**
  * Physical pixels per CSS pixel, for converting DOM coordinates into the native engine's
  * physical space (viewport, occluders, pen / touch samples).
  * - Windows / Chromium: `window.devicePixelRatio || 1`, which already includes the UI zoom.
- * - Linux / WebKitGTK: the same times the active native WebView zoom.
+ * - Linux / WebKitGTK: older WebKitGTK leaves `window.devicePixelRatio` at GTK's `scale_factor`
+ *   when `setZoom` is active, whereas newer WebKitGTK (2.52+ / Safari 26.4 core) already folds
+ *   `pageZoomFactor` into `window.devicePixelRatio`. Computing `GTK scale_factor * activeZoom`
+ *   directly (with a fold-aware fallback before Tauri's `scaleFactor()` resolves) produces the
+ *   exact native physical-to-CSS ratio on every WebKitGTK version without double-multiplying.
  */
 export function getEffectivePhysicalDpr(): number {
   const raw = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
   if (!isWebKitGtkRuntime()) return raw;
+
   const zoom = activeNativeWebviewZoom;
-  return Number.isFinite(zoom) && zoom > 0 ? raw * zoom : raw;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+
+  if (nativeDisplayScaleFactor !== null) {
+    return nativeDisplayScaleFactor * safeZoom;
+  }
+
+  recordBaselineDprIfUnzoomed(raw);
+  if (Math.abs(safeZoom - 1) <= 1e-4) {
+    return raw;
+  }
+
+  // Fallback before Tauri's `scaleFactor()` resolves (or in unit tests without window mock):
+  // if `window.devicePixelRatio` already reflects `S * zoom`, avoid multiplying by `zoom` twice.
+  if (baselineRawDprAtZoom1 !== null && Math.abs(raw - baselineRawDprAtZoom1 * safeZoom) < 0.02) {
+    return raw;
+  }
+  const divided = raw / safeZoom;
+  const nearestInt = Math.round(divided);
+  if (
+    Math.abs(raw - Math.round(raw)) > 0.02 &&
+    nearestInt >= 1 &&
+    Math.abs(divided - nearestInt) < 0.02
+  ) {
+    return raw;
+  }
+
+  return raw * safeZoom;
 }
 
 /**
@@ -77,6 +193,19 @@ export function getActiveCssZoom(): number {
 export function resetInterfaceScaleState(): void {
   activeNativeWebviewZoom = 1;
   lastAppliedNativeScale = null;
+  nativeDisplayScaleFactor = null;
+  baselineRawDprAtZoom1 = null;
+  linuxScaleSyncPromise = null;
+  linuxScaleSyncGen += 1;
+  applySequence += 1;
+  if (linuxScaleUnlisten) {
+    try {
+      linuxScaleUnlisten();
+    } catch {
+      // Ignore cleanup errors in tests
+    }
+    linuxScaleUnlisten = null;
+  }
 }
 
 export const INTERFACE_SCALE_APPLIED_EVENT = 'ink-interface-scale-applied';
@@ -102,6 +231,7 @@ function notifyInterfaceScaleApplied(scale: number, factor: number): void {
 export async function applyInterfaceScale(percent: number): Promise<number> {
   const clamped = clampInterfaceScale(percent);
   const factor = clamped / 100;
+  const seq = ++applySequence;
 
   if (typeof document !== 'undefined' && document.documentElement) {
     const root = document.documentElement;
@@ -132,7 +262,14 @@ export async function applyInterfaceScale(percent: number): Promise<number> {
   }
 
   if (isTauriEnvironment()) {
-    activeNativeWebviewZoom = factor;
+    if (isWebKitGtkRuntime()) {
+      if (typeof window !== 'undefined') {
+        recordBaselineDprIfUnzoomed(window.devicePixelRatio || 1);
+      }
+      await ensureLinuxDisplayScaleSync();
+      if (seq !== applySequence) return clamped;
+    }
+
     if (lastAppliedNativeScale !== clamped) {
       lastAppliedNativeScale = clamped;
       try {
@@ -141,7 +278,11 @@ export async function applyInterfaceScale(percent: number): Promise<number> {
       } catch (err) {
         console.warn('Failed to apply native WebView interface scale:', err);
       }
+      if (seq !== applySequence) return clamped;
+      activeNativeWebviewZoom = factor;
       notifyInterfaceScaleApplied(clamped, factor);
+    } else {
+      activeNativeWebviewZoom = factor;
     }
   } else {
     activeNativeWebviewZoom = 1;
