@@ -666,12 +666,46 @@ describe('RightSidebar Layer Organization UI (Search/Filter, Color Labels, Alt+C
     // 6. Right-click context menu exposes color labels and solo button
     // The menu is portaled to <body>, so it is looked up there rather than in the container.
     const bgRow = dom.container.findByAttr('data-layer-id', 'layer-bg')!;
+    const openContextMenu = () => {
+      act(() => {
+        bgRow.dispatchEvent(
+          Object.assign(new Event('contextmenu', { bubbles: true }), { clientX: 100, clientY: 120 })
+        );
+      });
+    };
+    const findContextMenu = () =>
+      dom.mockDoc.body.findByAttr('data-testid', 'context-menu-color-labels');
+    // Window listeners only see events dispatched on the window in this mini DOM, so the
+    // event target is set by hand to say where the pointer went down.
+    const pointerDownOn = (target: unknown) => {
+      const event = new Event('pointerdown', { bubbles: true });
+      Object.defineProperty(event, 'target', { value: target });
+      act(() => {
+        dom.winTarget.dispatchEvent(event);
+      });
+    };
+
+    openContextMenu();
+    expect(findContextMenu()).not.toBeNull();
+    // Regression guard: inside the sidebar the menu sits in the dock column's stacking
+    // context and is painted under the neighbouring column.
+    expect(dom.container.findByAttr('data-testid', 'context-menu-color-labels')).toBeNull();
+
+    // Dismissal must keep working now that the menu is outside the sidebar subtree.
+    pointerDownOn(findContextMenu());
+    expect(findContextMenu()).not.toBeNull();
+    pointerDownOn(bgRow);
+    expect(findContextMenu()).toBeNull();
+
+    openContextMenu();
+    expect(findContextMenu()).not.toBeNull();
     act(() => {
-      bgRow.dispatchEvent(
-        Object.assign(new Event('contextmenu', { bubbles: true }), { clientX: 100, clientY: 120 })
-      );
+      dom.winTarget.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
     });
-    expect(dom.mockDoc.body.findByAttr('data-testid', 'context-menu-color-labels')).not.toBeNull();
+    expect(findContextMenu()).toBeNull();
+
+    openContextMenu();
+    expect(findContextMenu()).not.toBeNull();
     act(() => {
       dom.mockDoc.body
         .findByAttr('data-testid', 'context-color-label-cyan')!
