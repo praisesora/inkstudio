@@ -2057,8 +2057,18 @@ struct CspText {
     top: i32,
     /// Offscreen holding CSP's own rendering of the text box.
     image_offscreen: Option<i64>,
+    /// Top-left of that rendering, from the top-left of the box.
+    image_offset: (i32, i32),
     /// Number of the balloon the box is relative to, see [`Balloon::text_origin`].
     balloon: Option<u32>,
+}
+
+impl CspText {
+    /// Top-left of CSP's rendering in canvas pixels.
+    fn image_origin(&self) -> (i32, i32) {
+        let (x, y) = self.image_offset;
+        (self.left.saturating_add(x), self.top.saturating_add(y))
+    }
 }
 
 /// Reads the texts of a CSP text layer. The first is in `TextLayerString` and
@@ -2085,7 +2095,8 @@ fn parse_csp_text_layer(row: &SqlRow) -> Vec<CspText> {
 
 /// `attrs` is a little-endian list of `[u32 id][u32 size][payload]` records. Ids used: 0x1f font
 /// name, 0x20 size (pt x 100), 0x2a text box (i32 left, top, right, bottom), 0x2d balloon number,
-/// 0x32 rendered image offscreen.
+/// 0x32 rendered image offscreen, 0x3a angle (degrees x 10, 1800 is upright), 0x3f size of the
+/// rendering before it is turned (i32 width, height).
 fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
     let text = text
         .trim_end_matches('\0')
@@ -2102,8 +2113,11 @@ fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
     let mut font_name = None;
     let mut size_pt = None;
     let mut bounds = None;
+    let mut box_size = None;
     let mut image_offscreen = None;
     let mut balloon = None;
+    let mut angle = 0.0;
+    let mut image_size = None;
     let mut off = 0usize;
     while let (Some(id), Some(size)) = (le_u32(attrs, off), le_u32(attrs, off + 4)) {
         let Some(data) = attrs.get(off + 8..off + 8 + size as usize) else {
@@ -2122,10 +2136,15 @@ fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
             0x2a => {
                 if let (Some(l), Some(t)) = (i32_at(0), i32_at(4)) {
                     bounds = Some((l, t));
+                    box_size = i32_at(8).zip(i32_at(12)).map(|(r, b)| {
+                        (f64::from(r) - f64::from(l), f64::from(b) - f64::from(t))
+                    });
                 }
             }
             0x2d => balloon = le_u32(data, 0),
             0x32 => image_offscreen = i32_at(0).filter(|&v| v > 0).map(i64::from),
+            0x3a => angle = i32_at(0).map_or(0.0, |v| f64::from(v) / 10.0 - 180.0),
+            0x3f => image_size = i32_at(0).zip(i32_at(4)).map(|(w, h)| (f64::from(w), f64::from(h))),
             _ => {}
         }
         off += 8 + size as usize;
@@ -2139,8 +2158,24 @@ fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
         left,
         top,
         image_offscreen,
+        image_offset: box_size
+            .zip(image_size)
+            .map_or((0, 0), |(box_size, size)| turned_image_offset(angle, box_size, size)),
         balloon,
     })
+}
+
+/// CSP turns a text around the center of its box and stores the rendering cut to the turned text.
+/// Returns the top-left of that rendering, from the top-left of the box.
+fn turned_image_offset(angle: f64, (box_w, box_h): (f64, f64), (w, h): (f64, f64)) -> (i32, i32) {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (cx, cy) = (box_w / 2.0, box_h / 2.0);
+    let left = (w * cos).min(0.0) + (-h * sin).min(0.0);
+    let top = (w * sin).min(0.0) + (h * cos).min(0.0);
+    (
+        (cx - (cx * cos - cy * sin) + left).round() as i32,
+        (cy - (cx * sin + cy * cos) + top).round() as i32,
+    )
 }
 
 /// Builds the app's `TextLayerData` (src/types/editor.ts) for an imported CSP text. The CSP font
@@ -2807,7 +2842,10 @@ pub fn parse_clip_with_skipped(
         // The Story Information layer is not drawn: its page number and author are not needed
         let more_texts: Vec<_> = texts.filter(|_| layer_type != 800).collect();
         let (render_offscreen, offset_x, offset_y) = match (&text, text_image.flatten()) {
-            (Some(t), Some(img)) => (Some(img), t.left, t.top),
+            (Some(t), Some(img)) => {
+                let (x, y) = t.image_origin();
+                (Some(img), x, y)
+            }
             // The rendering found for the layer can be the one of another text
             (Some(t), None) if !more_texts.is_empty() => (None, t.left, t.top),
             _ => (resolve_render(row, main_id), offset_x, offset_y),
@@ -3131,8 +3169,8 @@ pub fn parse_clip_with_skipped(
                 let text = LayerPlan { balloon: None, id: format!("{}-text", plan.id), ..part("Text") };
                 let others = more_texts.into_iter().enumerate().map(|(i, (t, image))| LayerPlan {
                     id: format!("{}-text-{}", plan.id, i + 2),
-                    offset_x: t.left,
-                    offset_y: t.top,
+                    offset_x: t.image_origin().0,
+                    offset_y: t.image_origin().1,
                     text: Some(t),
                     balloon: None,
                     render_offscreen: image,
@@ -8571,7 +8609,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let speech = build_text_attributes("Test Comic Regular", 1200, [100, 40, 164, 72], 2000);
-        let story = build_text_attributes("Tahoma Regular", 600, [10, 200, 74, 232], 3000);
+        let mut story = build_text_attributes("Tahoma Regular", 600, [10, 200, 74, 232], 3000);
+        // Turned by a quarter: the rendering starts 16 px further right and higher
+        story.extend([0x3au32, 4, 2700, 0x3f, 8, 64, 32].iter().flat_map(|v| v.to_le_bytes()));
         conn.execute(
             "INSERT INTO Layer VALUES (3, 'Speech', 0, 0, 4, 0, 1, 2, 1, 1, CAST('Hi\r\nthere' AS BLOB), ?1)",
             rusqlite::params![speech.as_slice()],
@@ -8627,6 +8667,10 @@ pub(crate) mod tests {
         let story = doc.layers.iter().find(|l| l.name == "Story").unwrap();
         assert_eq!(story.layer_type, "text");
         assert!(!story.visible);
+        assert_eq!(story.text_data.as_ref().unwrap()["x"], 10);
+        let tile = story.tiles.iter().find(|t| (t.tx, t.ty) == (0, 0)).unwrap();
+        let i = (184 * TILE_SIZE + 26) * 4;
+        assert_eq!(&tile.rgba[i..i + 4], &[0, 0, 0, 255]);
     }
 
     fn text_row(text: &str, attributes: Vec<u8>) -> SqlRow {
@@ -8638,6 +8682,37 @@ pub(crate) mod tests {
 
     fn first_text(row: &SqlRow) -> Option<CspText> {
         parse_csp_text_layer(row).into_iter().next()
+    }
+
+    #[test]
+    fn test_turned_texts_are_placed_around_the_center_of_their_box() {
+        // (angle x 10, box size, size before turning) of real files. CSP's previews show the same places
+        let offset = |angle: i32, (w, h): (i32, i32), size: [i32; 2]| {
+            let mut attrs = build_text_attributes("Test Regular", 1200, [100, 40, 100 + w, 40 + h], 2000);
+            for (id, data) in [(0x3au32, &[angle][..]), (0x3f, &size)] {
+                attrs.extend(id.to_le_bytes());
+                attrs.extend((data.len() as u32 * 4).to_le_bytes());
+                attrs.extend(data.iter().flat_map(|v| v.to_le_bytes()));
+            }
+            let text = first_text(&text_row("Hi", attrs)).unwrap();
+            assert_eq!((text.left, text.top), (100, 40));
+            let (x, y) = text.image_origin();
+            (x - 100, y - 40)
+        };
+        assert_eq!(offset(1800, (2133, 522), [2133, 546]), (0, 0));
+        assert_eq!(offset(1591, (773, 500), [773, 625]), (-64, -121));
+        assert_eq!(offset(1543, (933, 510), [933, 523]), (-64, -177));
+        // Quarter and half turns, both ways
+        assert_eq!(offset(2700, (60, 20), [60, 20]), (20, -20));
+        assert_eq!(offset(900, (60, 20), [60, 20]), (20, -20));
+        assert_eq!(offset(0, (60, 20), [60, 30]), (0, -10));
+        assert_eq!(offset(3600, (60, 20), [60, 30]), (0, -10));
+        // Damaged values
+        for v in [i32::MIN, i32::MAX] {
+            offset(v, (60, 20), [v, v]);
+        }
+        let attrs = build_text_attributes("Test Regular", 1200, [100, 40, 160, 60], 2000);
+        assert_eq!(first_text(&text_row("Hi", attrs)).unwrap().image_origin(), (100, 40));
     }
 
     #[test]
