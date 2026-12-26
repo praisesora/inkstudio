@@ -27,6 +27,7 @@ import {
   computeBatchLock,
   computeBatchVisibility,
   isBackgroundLayerId,
+  isLayerEffectivelyLocked,
 } from './layerTreeOps';
 import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
 import { documentStoreActions } from '../../stores';
@@ -377,6 +378,7 @@ export function useLayerPropertiesAndMasks(
       const prev = layersRef.current;
       const target = prev.find((l) => l.id === layerId);
       if (!target || (!target.hasMask && !target.maskCanvas)) return;
+      if (isLayerEffectivelyLocked(prev, layerId)) return;
 
       const next = prev.map((l) =>
         l.id === layerId

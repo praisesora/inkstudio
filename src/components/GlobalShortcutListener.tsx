@@ -121,6 +121,7 @@ export interface GlobalShortcutListenerProps {
   handleClearSelection: () => void;
   handleClearActiveLayer?: () => void;
   handleDeleteSelectedLayer: () => void;
+  handleDeleteSelectedLayers?: () => void;
   handleCancelTransform: () => void;
   handleCancelText: () => void;
   handleApplyTransform: () => void;
@@ -566,6 +567,15 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         },
         'layer.selectPixels': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleSelectLayerPixels?.();
+        },
+        'layer.delete': () => {
+          const p = propsRef.current;
+          if (!p.hasOpenDocument || p.transformSession?.active) return;
+          if (p.handleDeleteSelectedLayers) {
+            p.handleDeleteSelectedLayers();
+          } else {
+            p.handleDeleteSelectedLayer();
+          }
         },
         'edit.flipLayerHorizontal': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleQuickTransformLayer?.('flip-h');

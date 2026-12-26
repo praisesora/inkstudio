@@ -55,7 +55,11 @@ import { ADJUSTMENT_TYPES } from '../utils/adjustmentTypes';
 import type { ToneLayerSettings } from '../types/editor';
 import { ToneSettingsPanel } from './tone/ToneSettingsPanel';
 import { BLEND_MODES } from '../utils/canvasUtils';
-import { isBackgroundLayerId } from '../hooks/layerManager/layerTreeOps';
+import {
+  areDeleteTargetsBlockedByLock,
+  isBackgroundLayerId,
+  isLayerEffectivelyLocked,
+} from '../hooks/layerManager/layerTreeOps';
 import {
   DEFAULT_LAYER_FILTER_CRITERIA,
   LAYER_COLOR_LABEL_PRESETS,
@@ -1270,20 +1274,36 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
             icon={<Copy className="w-3 h-3" />}
           />
         )}
-        <IconButton
-          size="xs"
-          variant="danger"
-          disabled={!activeLayer}
-          onClick={() => {
-            if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
-              onDeleteSelectedLayers();
-            } else if (activeLayerId) {
-              onDeleteLayer(activeLayerId);
-            }
-          }}
-          title={t('Delete Layer')}
-          icon={<Trash2 className="w-3 h-3" />}
-        />
+        {(() => {
+          const actionBarDeleteTargets =
+            selectedLayerIds && selectedLayerIds.length > 1
+              ? selectedLayerIds
+              : activeLayerId
+                ? [activeLayerId]
+                : [];
+          const isActionBarDeleteLocked = areDeleteTargetsBlockedByLock(
+            layers,
+            actionBarDeleteTargets,
+            activeLayerId
+          );
+          return (
+            <IconButton
+              size="xs"
+              variant="danger"
+              disabled={!activeLayer || isActionBarDeleteLocked}
+              onClick={() => {
+                if (isActionBarDeleteLocked) return;
+                if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
+                  onDeleteSelectedLayers();
+                } else if (activeLayerId) {
+                  onDeleteLayer(activeLayerId);
+                }
+              }}
+              title={isActionBarDeleteLocked ? t('Unlock layer to delete') : t('Delete Layer')}
+              icon={<Trash2 className="w-3 h-3" />}
+            />
+          );
+        })()}
         <IconButton
           size="xs"
           data-testid="layers-action-bar-position-toggle"
@@ -2998,6 +3018,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
           const isMultiSelection = Boolean(
             selectedLayerIds && selectedLayerIds.length > 1 && selectedLayerIds.includes(targetLayer.id)
           );
+          const targetEffectivelyLocked = isLayerEffectivelyLocked(layers, targetLayer.id);
+          const contextDeleteTargets = isMultiSelection ? selectedLayerIds! : [targetLayer.id];
+          const isContextDeleteLocked = areDeleteTargetsBlockedByLock(
+            layers,
+            contextDeleteTargets,
+            targetLayer.id
+          );
 
           // Portal to <body>: each dock column is its own stacking context (z-10), so a
           // menu rendered inside it is painted under the neighbouring column.
@@ -3158,11 +3185,18 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       </button>
                       <button
                         type="button"
+                        disabled={targetEffectivelyLocked}
+                        title={targetEffectivelyLocked ? t('Unlock layer to delete') : undefined}
                         onClick={() => {
+                          if (targetEffectivelyLocked) return;
                           onRemoveLayerMask?.(targetLayer.id);
                           setContextMenu(null);
                         }}
-                        className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-danger/15 text-ui-danger cursor-pointer"
+                        className={`w-full text-left px-2.5 py-1 rounded-ui-xs ${
+                          targetEffectivelyLocked
+                            ? 'text-ui-disabled cursor-not-allowed'
+                            : 'hover:bg-ui-danger/15 text-ui-danger cursor-pointer'
+                        }`}
                       >
                         {t('Delete Mask')}
                       </button>
@@ -3407,15 +3441,22 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
               {targetLayer.id !== 'layer-bg' && (
                 <button
                   type="button"
+                  disabled={isContextDeleteLocked}
+                  title={isContextDeleteLocked ? t('Unlock layer to delete') : undefined}
                   onClick={() => {
-                    if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
+                    if (isContextDeleteLocked) return;
+                    if (onDeleteSelectedLayers && isMultiSelection) {
                       onDeleteSelectedLayers();
                     } else {
                       onDeleteLayer(targetLayer.id);
                     }
                     setContextMenu(null);
                   }}
-                  className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-danger/15 text-ui-danger cursor-pointer"
+                  className={`w-full text-left px-2.5 py-1 rounded-ui-xs ${
+                    isContextDeleteLocked
+                      ? 'text-ui-disabled cursor-not-allowed'
+                      : 'hover:bg-ui-danger/15 text-ui-danger cursor-pointer'
+                  }`}
                 >
                   {t('Delete')}
                 </button>

@@ -196,6 +196,7 @@ export const JA_LAYERS: TranslationDictionary = {
   'Layer Styles (fx)': 'レイヤースタイル (fx)',
   'Duplicate Layer (Ctrl+J)': 'レイヤーを複製 (Ctrl+J)',
   'Delete Layer': 'レイヤーを削除',
+  'Unlock layer to delete': '削除するにはレイヤーのロックを解除してください',
   'Drop image to import layer': '画像をドロップしてレイヤーとして読み込み',
   'Exit Solo Mode': '単独表示を解除',
   'Solo / Isolate Layer': 'このレイヤーのみ表示（単独表示）',
@@ -629,6 +630,7 @@ export const JA_LAYERS: TranslationDictionary = {
 
   // Shape, Liquify, Fill, Frame, Pen, Gradient, Retouch, Vector
   'Layer is locked': 'レイヤーがロックされています',
+  'Group is locked': 'グループがロックされています',
   'Select an unlocked, visible raster layer to draw shapes':
     '図形を描くには表示中・ロック解除済みのラスターレイヤーを選択してください',
   'Select a raster layer to use the Fill tool': '塗りつぶしツールを使うにはラスターレイヤーを選択してください',

@@ -388,6 +388,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Clone active layer': 'Duplica la capa activa',
   'Group Selected Layers': 'Agrupar las capas seleccionadas',
   'Place selected layers in a folder': 'Coloca las capas seleccionadas en una carpeta',
+  'Delete the active or selected unlocked layers': 'Elimina las capas activas o seleccionadas que no estén bloqueadas',
   'Undo': 'Deshacer',
   'Undo last canvas action': 'Deshace la última acción en el lienzo',
   'Redo': 'Rehacer',
