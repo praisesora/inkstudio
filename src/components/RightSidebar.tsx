@@ -55,7 +55,11 @@ import { ADJUSTMENT_TYPES } from '../utils/adjustmentTypes';
 import type { ToneLayerSettings } from '../types/editor';
 import { ToneSettingsPanel } from './tone/ToneSettingsPanel';
 import { BLEND_MODES } from '../utils/canvasUtils';
-import { isBackgroundLayerId } from '../hooks/layerManager/layerTreeOps';
+import {
+  isBackgroundLayerId,
+  normalizeLayerTreeOrder,
+  resolveLayerDropTarget,
+} from '../hooks/layerManager/layerTreeOps';
 import {
   DEFAULT_LAYER_FILTER_CRITERIA,
   LAYER_COLOR_LABEL_PRESETS,
@@ -307,6 +311,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: string;
     eyeIconClass: string;
     alwaysShowSubMeta: boolean;
+    dropLineBaseLeftPx: number;
   }
 > = {
   compact: {
@@ -318,6 +323,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: 'w-6 -my-0.5 -ml-1',
     eyeIconClass: 'w-3.5 h-3.5',
     alwaysShowSubMeta: false,
+    dropLineBaseLeftPx: 32,
   },
   standard: {
     thumbPx: 34,
@@ -328,6 +334,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: 'w-7 -my-1 -ml-1',
     eyeIconClass: 'w-4 h-4',
     alwaysShowSubMeta: false,
+    dropLineBaseLeftPx: 36,
   },
   large: {
     thumbPx: 46,
@@ -338,6 +345,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: 'w-8 -my-1.5 -ml-1.5',
     eyeIconClass: 'w-[18px] h-[18px]',
     alwaysShowSubMeta: true,
+    dropLineBaseLeftPx: 42,
   },
 };
 
@@ -433,6 +441,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   const [dropIndicator, setDropIndicator] = useState<{
     id: string;
     position: 'above' | 'below' | 'inside';
+    visualRowId?: string;
+    targetDepth?: number;
   } | null>(null);
 
   // Tucked collapsible accordions for advanced layer settings
@@ -844,7 +854,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     () => (soloLayerId ? layers.find((l) => l.id === soloLayerId) ?? null : null),
     [layers, soloLayerId]
   );
-  const filterResult = useMemo(() => filterLayerTree(layers, layerFilter), [layers, layerFilter]);
+  const displayLayers = useMemo(() => normalizeLayerTreeOrder(layers), [layers]);
+  const filterResult = useMemo(
+    () => filterLayerTree(displayLayers, layerFilter),
+    [displayLayers, layerFilter]
+  );
   const hasSecondaryFilter = layerFilter.colorLabel !== 'all' || layerFilter.kind !== 'all';
   const resetLayerFilter = () => {
     setLayerFilter(DEFAULT_LAYER_FILTER_CRITERIA);
@@ -863,7 +877,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   );
 
   // Build ancestor depth + collapsed visibility map for nested folder trees
-  const layerMapById = new Map(layers.map((l) => [l.id, l]));
+  const layerMapById = new Map(displayLayers.map((l) => [l.id, l]));
   const getLayerTreeInfo = (layer: LayerItem): { depth: number; hiddenByAncestor: boolean } => {
     let depth = 0;
     let hiddenByAncestor = false;
@@ -899,7 +913,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     startX: 0,
     startY: 0,
   });
-  const dropIndicatorRef = useRef<{ id: string; position: 'above' | 'below' | 'inside' } | null>(null);
+  const dropIndicatorRef = useRef<{
+    id: string;
+    position: 'above' | 'below' | 'inside';
+    visualRowId?: string;
+    targetDepth?: number;
+  } | null>(null);
   const justDraggedRef = useRef<boolean>(false);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -1144,14 +1163,27 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
       const rect = row.getBoundingClientRect();
       const yRatio = Math.max(0, Math.min(1, (moveEvt.clientY - rect.top) / Math.max(1, rect.height)));
-      let position: 'above' | 'below' | 'inside';
-      if (isFolderLikeLayer(targetLayer)) {
-        position = yRatio > 0.25 && yRatio < 0.75 ? 'inside' : yRatio <= 0.25 ? 'above' : 'below';
-      } else {
-        position = yRatio <= 0.5 ? 'above' : 'below';
-      }
+      const rowNodes = layerListContainerRef.current?.querySelectorAll?.('[data-layer-id]');
+      const isLastVisibleRow =
+        Boolean(rowNodes && rowNodes.length > 0 && rowNodes[rowNodes.length - 1] === row);
 
-      const nextIndicator = { id: targetId, position };
+      const resolved = resolveLayerDropTarget({
+        layers: normalizeLayerTreeOrder(currentLayers),
+        draggedIds,
+        hoveredLayerId: targetId,
+        yRatio,
+        isLastVisibleRow,
+        isPastBottomEdge: moveEvt.clientY > rect.bottom + 4,
+        visibleLayerIds: filterResult.isActive ? filterResult.visibleLayerIds : null,
+      });
+      if (!resolved) return;
+
+      const nextIndicator = {
+        id: resolved.targetId,
+        position: resolved.position,
+        visualRowId: resolved.visualRowId !== resolved.targetId ? resolved.visualRowId : undefined,
+        targetDepth: resolved.targetDepth,
+      };
       dropIndicatorRef.current = nextIndicator;
       setDropIndicator(nextIndicator);
     };
@@ -2083,7 +2115,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       </button>
                     </div>
                   )}
-                  {layers.map((layer) => {
+                  {displayLayers.map((layer) => {
                     const { depth, hiddenByAncestor } = getLayerTreeInfo(layer);
                     if (filterResult.isActive) {
                       if (!filterResult.visibleLayerIds.has(layer.id)) return null;
@@ -2099,19 +2131,29 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                     const isActive = layer.id === activeLayerId;
                     const isSelected = selectedLayerIds ? selectedLayerIds.includes(layer.id) : isActive;
                     const isFolder = isFolderLikeLayer(layer);
+                    const isExpandedWithChildren =
+                      isFolder &&
+                      !layer.collapsed &&
+                      displayLayers.some(
+                        (l) =>
+                          l.parentId === layer.id &&
+                          (!filterResult.isActive || filterResult.visibleLayerIds.has(l.id))
+                      );
                     const isFrameFolder = layer.type === 'frame-folder';
-                    const isTarget = dropIndicator?.id === layer.id;
+                    const isTarget = Boolean(
+                      dropIndicator && (dropIndicator.visualRowId ?? dropIndicator.id) === layer.id
+                    );
                     const isExternalTarget =
                       Boolean(externalFileDropIndicator?.active) &&
                       externalFileDropIndicator?.targetLayerId === layer.id;
                     const isDropInside =
-                      (isTarget && dropIndicator.position === 'inside') ||
+                      (isTarget && dropIndicator?.position === 'inside') ||
                       (isExternalTarget && externalFileDropIndicator?.position === 'inside');
                     const isDropAbove =
-                      (isTarget && dropIndicator.position === 'above') ||
+                      (isTarget && dropIndicator?.position === 'above') ||
                       (isExternalTarget && externalFileDropIndicator?.position === 'above');
                     const isDropBelow =
-                      (isTarget && dropIndicator.position === 'below') ||
+                      (isTarget && dropIndicator?.position === 'below') ||
                       (isExternalTarget && externalFileDropIndicator?.position === 'below');
                     const isBeingDragged =
                       draggedLayerId === layer.id ||
@@ -2151,6 +2193,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         key={layer.id}
                         data-layer-id={layer.id}
                         data-layer-folder={isFolder ? 'true' : 'false'}
+                        data-layer-expanded={isExpandedWithChildren ? 'true' : 'false'}
                         data-layer-depth={depth}
                         data-layer-active={isActive ? 'true' : 'false'}
                         data-layer-color-label={layer.colorLabel || 'none'}
@@ -2224,12 +2267,38 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                           />
                         )}
 
-                        {isDropAbove && (
-                          <div className="absolute -top-0.5 left-0 right-0 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent" />
-                        )}
-                        {isDropBelow && (
-                          <div className="absolute -bottom-0.5 left-0 right-0 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent" />
-                        )}
+                        {isDropAbove && (() => {
+                          const dropDepth = isTarget ? (dropIndicator?.targetDepth ?? depth) : depth;
+                          const leftPx =
+                            dropDepth > 0 ? thumbMetrics.dropLineBaseLeftPx + dropDepth * 12 : 0;
+                          return (
+                            <div
+                              data-drop-depth={dropDepth}
+                              style={{ left: `${leftPx}px`, right: 0 }}
+                              className="absolute -top-0.5 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent"
+                            >
+                              {dropDepth > 0 && (
+                                <span className="absolute -left-1 -top-[2px] w-1.5 h-1.5 rounded-full bg-ui-accent" />
+                              )}
+                            </div>
+                          );
+                        })()}
+                        {isDropBelow && (() => {
+                          const dropDepth = isTarget ? (dropIndicator?.targetDepth ?? depth) : depth;
+                          const leftPx =
+                            dropDepth > 0 ? thumbMetrics.dropLineBaseLeftPx + dropDepth * 12 : 0;
+                          return (
+                            <div
+                              data-drop-depth={dropDepth}
+                              style={{ left: `${leftPx}px`, right: 0 }}
+                              className="absolute -bottom-0.5 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent"
+                            >
+                              {dropDepth > 0 && (
+                                <span className="absolute -left-1 -top-[2px] w-1.5 h-1.5 rounded-full bg-ui-accent" />
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {/* Fixed Left-Aligned Visibility Eye Rail (Drag to swipe across layers · Alt+Click = Solo) */}
                         <button
