@@ -407,6 +407,8 @@ pub fn hydrate_assembled_document(
             meta.layer_color_enabled = al.layer_color_enabled;
             meta.layer_color = al.layer_color.clone();
             meta.layer_sub_color = al.layer_sub_color.clone();
+            meta.color_label = al.color_label;
+            meta.is_reference = al.is_reference.then_some(true);
             if let Some(tone) = al.tone {
                 meta.tone_enabled = Some(true);
                 meta.is_tone_layer = Some(tone.density.is_some());
@@ -3180,6 +3182,8 @@ mod tests {
                 comic_frames: Some(vec![frame.clone()]),
                 text_data: None,
                 tone: None,
+                color_label: None,
+                is_reference: false,
             }],
         };
 
@@ -3298,6 +3302,8 @@ mod tests {
                 comic_frames: None,
                 text_data: Some(text_data.clone()),
                 tone: None,
+                color_label: None,
+                is_reference: false,
             }],
         };
 
@@ -3344,6 +3350,8 @@ mod tests {
             comic_frames: None,
             text_data: None,
             tone: None,
+            color_label: None,
+            is_reference: false,
         };
         let parsed = ParsedDocumentAssembled {
             width: 64,
@@ -3424,6 +3432,8 @@ mod tests {
                     comic_frames: None,
                     text_data: None,
                     tone: None,
+                    color_label: None,
+                    is_reference: false,
                 },
                 AssembledLayer {
                     id: "csp-mono".to_string(),
@@ -3453,6 +3463,8 @@ mod tests {
                     comic_frames: None,
                     text_data: None,
                     tone: None,
+                    color_label: None,
+                    is_reference: false,
                 },
             ],
         };

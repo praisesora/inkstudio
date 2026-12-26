@@ -5,7 +5,7 @@ use crate::doc_wire::{
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use ink_engine::document::{ComicFrame, Point2D, ToneDotShape};
+use ink_engine::document::{ComicFrame, LayerColorLabel, Point2D, ToneDotShape};
 use rayon::prelude::*;
 use rusqlite::{config::DbConfig, types::Value, Connection, DatabaseName};
 use serde::Serialize;
@@ -1056,6 +1056,36 @@ const CSP_TONE_SHAPES: [ToneDotShape; 24] = [
     ToneDotShape::Clubs,
     ToneDotShape::Spades,
 ];
+
+/// The palette color of a layer as the label of the app that is nearest to it. CSP allows any color.
+fn csp_color_label(row: &SqlRow) -> Option<LayerColorLabel> {
+    if get_i64(row, &["LayerUsePaletteColor"], 0) == 0 {
+        return None;
+    }
+    let keys = ["LayerPaletteRed", "LayerPaletteGreen", "LayerPaletteBlue"];
+    let [r, g, b] = keys.map(|key| f64::from(normalize_color_channel_u64(get_i64(row, &[key], 0).max(0) as u64)));
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min < 32.0 {
+        return Some(LayerColorLabel::Gray);
+    }
+    let hue = 60.0
+        * if max == r {
+            ((g - b) / (max - min)).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / (max - min) + 2.0
+        } else {
+            (r - g) / (max - min) + 4.0
+        };
+    Some(match hue as u32 {
+        0..15 | 330.. => LayerColorLabel::Red,
+        15..40 => LayerColorLabel::Orange,
+        40..75 => LayerColorLabel::Yellow,
+        75..155 => LayerColorLabel::Green,
+        155..200 => LayerColorLabel::Cyan,
+        200..255 => LayerColorLabel::Blue,
+        255..330 => LayerColorLabel::Purple,
+    })
+}
 
 /// Tone effect of a layer: section `EffectTone` of `LayerEffectInfo`, big endian. After the name:
 /// u32 on, f64 resolution of the frequency, u32 dot shape, u32 density source (2 = fixed),
@@ -2642,6 +2672,8 @@ pub fn parse_clip_with_skipped(
         mask_offscreen: Option<OffscreenRecord>,
         render_offscreen: Option<OffscreenRecord>,
         row: &'a SqlRow,
+        /// Set on one layer only when the CSP layer becomes several.
+        is_reference: bool,
         is_bottom_most_root: bool,
         is_frame_border_overlay: bool,
         frame_panels: Option<&'a [FramePanel]>,
@@ -2912,6 +2944,7 @@ pub fn parse_clip_with_skipped(
                     frame_panels: if comic_frame_offscreen.is_some() { None } else { frame_panels },
                     render_offscreen: comic_frame_offscreen,
                     row,
+                    is_reference: false,
                     is_bottom_most_root: false,
                     is_frame_border_overlay: true,
                     frame_origin,
@@ -2954,6 +2987,7 @@ pub fn parse_clip_with_skipped(
             mask_offscreen: mask_offscreen.filter(|_| !native_frames && !vector_mask),
             render_offscreen,
             row,
+            is_reference: get_i64(row, &["ReferLayer"], 0) != 0,
             is_bottom_most_root,
             is_frame_border_overlay: false,
             frame_panels,
@@ -3125,6 +3159,7 @@ pub fn parse_clip_with_skipped(
                     blend_mode: "normal".to_string(),
                     clipped: false,
                     mask_offscreen: None,
+                    is_reference: false,
                     is_bottom_most_root: false,
                     ..plan.clone()
                 };
@@ -3285,6 +3320,8 @@ pub fn parse_clip_with_skipped(
                     mask,
                     text_data: None,
                     tone: None,
+                    color_label: csp_color_label(plan.row),
+                    is_reference: plan.is_reference,
                 };
             }
 
@@ -3473,6 +3510,8 @@ pub fn parse_clip_with_skipped(
                 }
                 .to_string(),
                 tone: parse_csp_layer_tone(plan.row, dpi).filter(|_| !plan.is_frame_border_overlay),
+                color_label: csp_color_label(plan.row),
+                is_reference: plan.is_reference,
                 text_data: plan.text.as_ref().map(|t| csp_text_to_text_data(t, dpi)),
                 id: plan.id,
                 name: plan.name,
@@ -8023,6 +8062,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_palette_colors_become_the_nearest_label() {
+        let label_of = |on: i64, rgb: [i64; 3]| {
+            let mut row = SqlRow::from([("LayerUsePaletteColor".to_string(), Value::Integer(on))]);
+            for (key, v) in ["LayerPaletteRed", "LayerPaletteGreen", "LayerPaletteBlue"].iter().zip(rgb) {
+                row.insert(key.to_string(), Value::Integer(v * 0x0101_0101));
+            }
+            csp_color_label(&row)
+        };
+        // The colors that CSP offers first
+        assert_eq!(label_of(1, [255, 90, 90]), Some(LayerColorLabel::Red));
+        assert_eq!(label_of(1, [120, 120, 255]), Some(LayerColorLabel::Blue));
+        // The app's own swatches
+        for (rgb, label) in [
+            ([0xe0, 0x55, 0x55], LayerColorLabel::Red),
+            ([0xe5, 0x8a, 0x3c], LayerColorLabel::Orange),
+            ([0xdf, 0xbe, 0x3a], LayerColorLabel::Yellow),
+            ([0x4c, 0xae, 0x6b], LayerColorLabel::Green),
+            ([0x38, 0xb2, 0xac], LayerColorLabel::Cyan),
+            ([255, 90, 120], LayerColorLabel::Red),
+            ([0, 0, 0], LayerColorLabel::Gray),
+            ([255, 255, 255], LayerColorLabel::Gray),
+        ] {
+            assert_eq!(label_of(1, rgb), Some(label), "{rgb:?}");
+        }
+        assert_eq!(label_of(0, [255, 90, 90]), None);
+        // Damaged values
+        assert_eq!(label_of(1, [-1, i64::MAX / 0x0101_0101, 0]), Some(LayerColorLabel::Green));
+        assert_eq!(csp_color_label(&SqlRow::new()), None);
+    }
+
+    #[test]
+    fn test_labels_and_reference_layers_reach_the_ink_file() {
+        let parsed = parse_balloon_document(
+            "INSERT INTO Layer VALUES (4, 'Group', 1, 5, 6, 0, 1, 0, 0, NULL, 256, 0, NULL, NULL);
+             INSERT INTO Layer VALUES (5, 'Lines', 0, 0, 0, 1, 1, 0, 0, NULL, 256, 0, NULL, NULL);
+             INSERT INTO Layer VALUES (6, 'Plain', 0, 0, 0, 1, 1, 0, 0, NULL, 256, 0, NULL, NULL);
+             ALTER TABLE Layer ADD COLUMN ReferLayer INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerUsePaletteColor INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerPaletteRed INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerPaletteGreen INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerPaletteBlue INTEGER;
+             UPDATE Layer SET ReferLayer = 1 WHERE MainId IN (3, 5);
+             UPDATE Layer SET LayerUsePaletteColor = 1, LayerPaletteRed = 4294967295,
+                 LayerPaletteGreen = 0, LayerPaletteBlue = 0 WHERE MainId IN (4, 5);",
+            &build_test_balloon(100),
+        );
+        let (doc, _) = crate::native_docs::hydrate_assembled_document(parsed, "d", "d", 1);
+        let bytes = ink_engine::io::serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let saved = ink_engine::io::parse_ink_document(&bytes, "d", "d", 1).unwrap();
+        for doc in [&doc, &saved] {
+            let marks = |name: &str| {
+                let meta = &doc.layers.iter().find(|l| l.meta.name == name).unwrap().meta;
+                (meta.color_label, meta.is_reference)
+            };
+            assert_eq!(marks("Group"), (Some(LayerColorLabel::Red), None));
+            assert_eq!(marks("Lines"), (Some(LayerColorLabel::Red), Some(true)));
+            assert_eq!(marks("Plain"), (None, None));
+            // Turning the mark off again takes one layer, not three
+            assert_eq!(marks("Speech"), (None, Some(true)));
+            assert_eq!(marks("Speech (Text)"), (None, None));
+            assert_eq!(marks("Speech (Balloon)"), (None, None));
+        }
+    }
+
+    #[test]
     fn test_tones_reach_the_document_and_the_ink_file() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -8262,9 +8366,11 @@ pub(crate) mod tests {
             assert_eq!(frame.stroke_color.as_deref(), Some(expected));
         }
 
-        // Folders with too many panels get a painted border
+        // Folders with too many panels get a painted border. The reference mark stays on the folder.
         let many = vectors.repeat(MAX_NATIVE_FRAMES + 1);
-        let doc = parse_clip_assembled(&build_clip(FrameClip::new(&many))).unwrap();
+        let sql = "ALTER TABLE Layer ADD COLUMN ReferLayer INTEGER; UPDATE Layer SET ReferLayer = 1;";
+        let doc = parse_clip_assembled(&build_clip(FrameClip { sql, ..FrameClip::new(&many) })).unwrap();
+        assert!(doc.layers.iter().all(|l| l.is_reference != l.name.ends_with("(Border)")));
         let border = doc.layers.iter().find(|l| l.name.ends_with("(Border)")).expect("border");
         let tile = border.tiles.iter().find(|t| (t.tx, t.ty) == (0, 0)).expect("border tile");
         let at = (50 * TILE_SIZE + 200) * 4;
