@@ -52,6 +52,7 @@ import {
   ChevronLeft,
   ChevronRight,
   RefreshCw,
+  Settings2,
 } from '../icons';
 import { CspBrush, MenuItem, MenuSection, ToolType, isBrushLikeTool } from '../types/editor';
 import { ThemePreset } from '../types/settings';
@@ -306,6 +307,8 @@ function renderPanelIcon(panelId: QuickAccessPanelTargetId): React.ReactNode {
       return <Info className={cls} />;
     case 'layers':
       return <Layers className={cls} />;
+    case 'layer-property':
+      return <Settings2 className={cls} />;
     case 'history':
       return <History className={cls} />;
     case 'quick-access':

@@ -11,7 +11,7 @@ import {
   removeLayerTintSwatch,
   saveLayerTintSwatches,
 } from '../layerTintSwatches';
-import { RightSidebar } from '../../components/RightSidebar';
+import { LayerPropertyPanel } from '../../components/LayerPropertyPanel';
 import { LayerItem } from '../../types/editor';
 
 class MemoryStorage {
@@ -260,7 +260,7 @@ describe('layerTintSwatches utility', () => {
   });
 });
 
-describe('RightSidebar Layer Tint custom swatches UI', () => {
+describe('LayerPropertyPanel Layer Tint custom swatches UI', () => {
   const storage = new MemoryStorage();
   const prevGlobals: Record<string, unknown> = {};
   let doc: MiniDoc;
@@ -407,21 +407,8 @@ describe('RightSidebar Layer Tint custom swatches UI', () => {
 
     root = createRoot(container as unknown as HTMLElement);
     act(() => {
-      root!.render(React.createElement(RightSidebar, props as never));
+      root!.render(React.createElement(LayerPropertyPanel, props as never));
     });
-
-    // Open the "Tone & Tint" disclosure if it is collapsed
-    const tintControls = findByTestId(container, 'layer-tint-controls');
-    if (!tintControls) {
-      const disclosureBtn = findAll(
-        container,
-        (el) => el.tagName === 'BUTTON' && el.textContent.includes('Tone & Tint')
-      )[0];
-      expect(disclosureBtn).toBeTruthy();
-      act(() => {
-        clickEl(disclosureBtn);
-      });
-    }
 
     return { onSetLayerColor, onSetLayerSubColor, props };
   }

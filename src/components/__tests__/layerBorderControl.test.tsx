@@ -1,21 +1,13 @@
-import type { ComponentProps } from 'react';
+import { Children, isValidElement, type ComponentProps, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { LayerItem, LayerStyles } from '../../types/editor';
 
 const shown = vi.hoisted(() => ({
-  toggle: null as null | { checked: boolean; disabled?: boolean; onChange: () => void },
   width: null as null | { value: number; max: number; disabled?: boolean; onChange: (value: number) => void },
 }));
 vi.mock('../ui', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  SectionDisclosure: ({ children, summary }: { children: unknown; summary?: string }) => (
-    <section data-summary={summary}>{children as never}</section>
-  ),
-  ToggleSwitch: (props: { label: string } & NonNullable<typeof shown.toggle>) => {
-    if (props.label === 'Border Effect') shown.toggle = props;
-    return null;
-  },
   ScrubSlider: (props: { label?: string } & NonNullable<typeof shown.width>) => {
     if (props.label === 'Width') shown.width = props;
     return null;
@@ -28,8 +20,20 @@ vi.mock('../../utils/nativeEngineBridge', async (importOriginal) => ({
 }));
 
 import { useLayerPropertiesAndMasks } from '../../hooks/layerManager/useLayerPropertiesAndMasks';
-import { LayerBorderControl } from '../LayerBorderControl';
-import { RightSidebar } from '../RightSidebar';
+import {
+  WORKSPACE_STORAGE_KEY,
+  createDefaultPersistedWorkspace,
+  loadWorkspaceState,
+} from '../../utils/workspacePresets';
+import { LayerPropertyPanel } from '../LayerPropertyPanel';
+
+interface ButtonProps {
+  'data-testid'?: string;
+  active: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  children?: ReactNode;
+}
 
 const layer = (type: LayerItem['type'], styles?: LayerStyles): LayerItem => ({
   id: 'layer',
@@ -43,57 +47,70 @@ const layer = (type: LayerItem['type'], styles?: LayerStyles): LayerItem => ({
   styles,
 });
 
+/** The markup of the panel and its Border Effect button, for a click. */
+const show = (layers: LayerItem[], onUpdateLayerStyles = vi.fn()) => {
+  shown.width = null;
+  const props = { layers, activeLayerId: 'layer', onUpdateLayerStyles } as unknown as ComponentProps<
+    typeof LayerPropertyPanel
+  >;
+  let tree: ReactNode = null;
+  const Probe = () => (tree = LayerPropertyPanel(props) as ReactNode);
+  const html = renderToStaticMarkup(<Probe />);
+  const find = (node: ReactNode): ButtonProps | null => {
+    for (const child of Children.toArray(node)) {
+      if (!isValidElement<ButtonProps>(child)) continue;
+      if (child.props['data-testid'] === 'layer-effect-border') return child.props;
+      const found = find(child.props.children);
+      if (found) return found;
+    }
+    return null;
+  };
+  return { html, button: find(tree), onUpdateLayerStyles };
+};
+
 beforeEach(() => {
-  shown.toggle = shown.width = null;
   native.update.mockClear();
 });
 
 it('changes the stroke and keeps the other styles', () => {
-  const onChange = vi.fn();
   const outerGlow = { enabled: true, color: '#ffe600', opacity: 1, blur: 5, spread: 0 };
-  renderToStaticMarkup(<LayerBorderControl styles={{ outerGlow }} onChange={onChange} />);
-  expect([shown.toggle!.checked, shown.width]).toEqual([false, null]);
-  shown.toggle!.onChange();
-  const on: LayerStyles = onChange.mock.lastCall![0];
+  const off = show([layer('raster', { outerGlow })]);
+  expect([off.button!.active, shown.width]).toEqual([false, null]);
+  off.button!.onClick();
+  const on: LayerStyles = off.onUpdateLayerStyles.mock.lastCall![1];
   expect(on).toEqual({
     outerGlow,
     stroke: { enabled: true, size: 4, color: '#ffffff', position: 'outside', opacity: 1 },
   });
 
   const inside: LayerStyles = { ...on, stroke: { ...on.stroke!, size: 11.8, position: 'inside' } };
-  const html = renderToStaticMarkup(<LayerBorderControl styles={inside} onChange={onChange} />);
-  expect(html).toContain('data-summary="11.8 px"');
-  expect(html).toContain('value="#ffffff"');
+  const shownOn = show([layer('raster', inside)]);
+  expect(shownOn.button!.active).toBe(true);
+  expect(shownOn.html).toContain('value="#ffffff"');
   expect([shown.width!.value, shown.width!.max]).toEqual([11.8, 100]);
   shown.width!.onChange(20.04);
-  expect(onChange.mock.lastCall![0]).toEqual({ outerGlow, stroke: { ...inside.stroke, size: 20 } });
-  shown.toggle!.onChange();
-  expect(onChange.mock.lastCall![0].stroke).toEqual({ ...inside.stroke, enabled: false });
+  expect(shownOn.onUpdateLayerStyles.mock.lastCall).toEqual([
+    'layer',
+    { outerGlow, stroke: { ...inside.stroke, size: 20 } },
+  ]);
+  shownOn.button!.onClick();
+  expect(shownOn.onUpdateLayerStyles.mock.lastCall![1].stroke).toEqual({
+    ...inside.stroke,
+    enabled: false,
+  });
 });
 
 it.each([
-  ['raster', true],
-  ['text', true],
-  ['folder', true],
-  ['frame-folder', true],
-  ['adjustment', false],
-] as const)('offers the border effect for a %s layer: %s', (type, offered) => {
-  const onUpdateLayerStyles = vi.fn();
-  const props = {
-    embeddedSection: 'layers',
-    hasOpenDocument: true,
-    layers: [layer(type)],
-    activeLayerId: 'layer',
-    historyList: [],
-    colorHistory: [],
-    onUpdateLayerStyles,
-  } as unknown as ComponentProps<typeof RightSidebar>;
-  const html = renderToStaticMarkup(<RightSidebar {...props} />);
-  expect(html.includes('layer-border-control')).toBe(offered);
-  shown.toggle?.onChange();
-  expect(onUpdateLayerStyles.mock.calls.map(([id, styles]) => [id, styles.stroke.enabled])).toEqual(
-    offered ? [['layer', true]] : []
-  );
+  ['raster', true, true],
+  ['text', true, true],
+  ['folder', true, false],
+  ['frame-folder', true, false],
+  ['adjustment', false, true],
+] as const)('offers the effects of a %s layer: border %s, colors %s', (type, border, colors) => {
+  const { html, button } = show([layer(type)]);
+  expect(button !== null).toBe(border);
+  for (const id of ['layer-effect-tone', 'layer-effect-tint', 'aria-label="Expression Color"'])
+    expect(html.includes(id)).toBe(colors);
 });
 
 it('is off for a locked layer and for a layer in a locked folder', () => {
@@ -101,23 +118,37 @@ it('is off for a locked layer and for a layer in a locked folder', () => {
     stroke: { enabled: true, size: 4, color: '#ffffff', position: 'outside', opacity: 1 },
   };
   const folder = { ...layer('folder'), id: 'group' };
-  const show = (layers: LayerItem[]) => {
-    const props = {
-      embeddedSection: 'layers',
-      hasOpenDocument: true,
-      layers,
-      activeLayerId: 'layer',
-      historyList: [],
-      colorHistory: [],
-      onUpdateLayerStyles: vi.fn(),
-    } as unknown as ComponentProps<typeof RightSidebar>;
-    renderToStaticMarkup(<RightSidebar {...props} />);
-    return [shown.toggle!.disabled, shown.width!.disabled];
+  const disabled = (layers: LayerItem[]) => {
+    const { button } = show(layers);
+    return [button!.disabled, shown.width!.disabled];
   };
   const art = layer('raster', styles);
-  expect(show([art])).toEqual([false, false]);
-  expect(show([{ ...art, locked: true }])).toEqual([true, true]);
-  expect(show([{ ...folder, locked: true }, { ...art, parentId: 'group' }])).toEqual([true, true]);
+  expect(disabled([art])).toEqual([false, false]);
+  expect(disabled([{ ...art, locked: true }])).toEqual([true, true]);
+  expect(disabled([{ ...folder, locked: true }, { ...art, parentId: 'group' }])).toEqual([true, true]);
+});
+
+it('joins the layers as a tab in a workspace saved before it existed', () => {
+  const saved = createDefaultPersistedWorkspace();
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => void store.set(key, value),
+    removeItem: (key: string) => void store.delete(key),
+  });
+  const without = JSON.parse(JSON.stringify(saved), (key, value) =>
+    Array.isArray(value) && (key === 'panelIds' || key === 'migratedPanels')
+      ? value.filter((id) => id !== 'layer-property')
+      : value
+  );
+  store.set(WORKSPACE_STORAGE_KEY, JSON.stringify(without));
+  const { layout } = loadWorkspaceState();
+  vi.unstubAllGlobals();
+  const group = [...layout.leftDocks, ...layout.rightDocks]
+    .flatMap((col) => col.groups)
+    .find((g) => g.panelIds.includes('layers'))!;
+  expect(group.panelIds).toContain('layer-property');
+  expect(group.activePanelId).toBe('layers');
 });
 
 it.each([

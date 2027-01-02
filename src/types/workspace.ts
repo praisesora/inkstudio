@@ -16,6 +16,7 @@ export type DockPanelId =
   | 'color-sets'
   | 'color-history'
   | 'layers'
+  | 'layer-property'
   | 'objects-3d'
   | 'history'
   | 'quick-access'
@@ -474,6 +475,7 @@ export const ALL_DOCK_PANEL_IDS: DockPanelId[] = [
   'color-sets',
   'color-history',
   'layers',
+  'layer-property',
   'objects-3d',
   'history',
   'quick-access',
@@ -646,6 +648,17 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     defaultFloatWidth: 272,
     defaultFloatHeight: 420,
     minFloatHeight: 200,
+  },
+  'layer-property': {
+    id: 'layer-property',
+    title: 'Layer Property',
+    shortTitle: 'Layer Prop',
+    defaultSide: 'right',
+    defaultWidth: 224,
+    maxWidth: 380,
+    defaultFloatWidth: 256,
+    defaultFloatHeight: 320,
+    minFloatHeight: 120,
   },
   history: {
     id: 'history',

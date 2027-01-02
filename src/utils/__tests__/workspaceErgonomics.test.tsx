@@ -676,7 +676,7 @@ describe('Pass 5: Workspace Archetypes, Left-Handed Mirror & Custom Workspaces',
       ['tool-property', 'brush-size'],
       ['color', 'color-sliders', 'color-sets', 'color-history'],
     ];
-    const right = [['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info'], ['layers', 'objects-3d']];
+    const right = [['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info'], ['layers', 'layer-property', 'objects-3d']];
     const { leftDocks, rightDocks } = getPresetLayout('clip-studio');
     expect(stack(leftDocks[1])).toEqual(brushes);
     expect(stack(rightDocks[1])).toEqual(right);

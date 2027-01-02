@@ -7,6 +7,7 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Tool': 'ツール',
   'Sub Tool': 'サブツール',
   'Tool Property': 'ツールプロパティ',
+  'Layer Property': 'レイヤープロパティ',
   'Brush Size': 'ブラシサイズ',
   'Navigator': 'ナビゲーター',
   'References': 'リファレンス',

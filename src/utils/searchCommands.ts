@@ -224,6 +224,7 @@ const PANEL_KEYWORDS: Record<DockPanelId, string[]> = {
   'color-sets': ['swatches', 'palette'],
   'color-history': ['recent colors', 'swatches'],
   layers: ['layer stack', 'opacity', 'blend mode', 'mask'],
+  'layer-property': ['border effect', 'outline', 'expression color', 'monochrome', 'screentone', 'tone', 'layer color', 'tint'],
   history: ['undo', 'redo', 'timeline', 'steps'],
   'quick-access': ['shortcuts', 'favorites', 'macros'],
   'auto-actions': ['macros', 'batch', 'record', 'play'],

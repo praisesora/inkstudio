@@ -171,7 +171,6 @@ export const ES_LAYERS: TranslationDictionary = {
   'Black': 'Negro',
   'White': 'Blanco',
   'Apply Expression Color': 'Aplicar color de expresión',
-  'Tone & Tint': 'Tramado y color de capa',
   'Tint': 'Color de capa',
   'New Screentone Layer...': 'Nueva capa de tramado...',
   'Frequency': 'Frecuencia',

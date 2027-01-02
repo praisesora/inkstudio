@@ -207,7 +207,7 @@ export const DEFAULT_ILLUSTRATION_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-layers-history',
-          panelIds: ['layers', 'objects-3d', 'history', 'auto-actions'],
+          panelIds: ['layers', 'layer-property', 'objects-3d', 'history', 'auto-actions'],
           activePanelId: 'layers',
           heightRatio: 0.48,
         },
@@ -297,7 +297,7 @@ export const MANGA_STUDIO_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-manga-layers',
-          panelIds: ['layers', 'objects-3d'],
+          panelIds: ['layers', 'layer-property', 'objects-3d'],
           activePanelId: 'layers',
           heightRatio: 0.5,
         },
@@ -349,7 +349,7 @@ export const MINIMALIST_TABLET_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-tablet-layers',
-          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'layers', 'objects-3d', 'history', 'auto-actions', 'quick-access'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'layers', 'layer-property', 'objects-3d', 'history', 'auto-actions', 'quick-access'],
           activePanelId: 'layers',
           heightRatio: 1,
         },
@@ -412,7 +412,7 @@ export const PHOTOSHOP_STUDIO_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-ps-layers',
-          panelIds: ['layers', 'objects-3d'],
+          panelIds: ['layers', 'layer-property', 'objects-3d'],
           activePanelId: 'layers',
           heightRatio: 0.42,
         },
@@ -494,7 +494,7 @@ export const CLIP_STUDIO_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-csp-layers',
-          panelIds: ['layers', 'objects-3d'],
+          panelIds: ['layers', 'layer-property', 'objects-3d'],
           activePanelId: 'layers',
           heightRatio: 0.72,
         },
@@ -543,7 +543,7 @@ export const ANIMATE_STUDIO_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-an-layers',
-          panelIds: ['layers', 'objects-3d'],
+          panelIds: ['layers', 'layer-property', 'objects-3d'],
           activePanelId: 'layers',
           heightRatio: 0.38,
         },
@@ -619,7 +619,7 @@ export const TOONZ_STUDIO_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-tz-layers',
-          panelIds: ['layers', 'objects-3d', 'navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'history', 'quick-access', 'auto-actions'],
+          panelIds: ['layers', 'layer-property', 'objects-3d', 'navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'history', 'quick-access', 'auto-actions'],
           activePanelId: 'layers',
           heightRatio: 0.44,
         },
@@ -2662,14 +2662,14 @@ function sanitizeCommandBarIds(raw: unknown): CommandActionId[] {
   return out;
 }
 
-const AUTO_MIGRATED_PANELS: DockPanelId[] = ['info', 'studio-3d', 'materials-3d', 'objects-3d'];
+const AUTO_MIGRATED_PANELS: DockPanelId[] = ['info', 'studio-3d', 'materials-3d', 'objects-3d', 'layer-property'];
 
 function attachMigratedPanelToLayout(
   layout: WorkspaceLayout,
   panelId: DockPanelId
 ): WorkspaceLayout {
   if (findPanelLocation(layout, panelId) || findFloatingPanelLocation(layout, panelId)) return layout;
-  const anchorId = (panelId === 'objects-3d' ? (['layers'] as const) : (['navigator', 'sub-view'] as const)).find(
+  const anchorId = (panelId === 'objects-3d' || panelId === 'layer-property' ? (['layers'] as const) : (['navigator', 'sub-view'] as const)).find(
     (id) => findPanelLocation(layout, id)
   );
   const anchor = anchorId && findPanelLocation(layout, anchorId);

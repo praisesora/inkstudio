@@ -7,6 +7,7 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Tool': 'Herramienta',
   'Sub Tool': 'Subherramienta',
   'Tool Property': 'Propiedades de la herramienta',
+  'Layer Property': 'Propiedades de capa',
   'Brush Size': 'Tamaño del pincel',
   'Navigator': 'Navegador',
   'References': 'Referencias',

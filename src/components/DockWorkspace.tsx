@@ -39,6 +39,7 @@ import {
   PersonStanding,
   Boxes,
   ExternalLink,
+  Settings2,
 } from '../icons';
 import { CanvasColorMode, CspBrush, MenuSection } from '../types/editor';
 import { ThemePreset } from '../types/settings';
@@ -90,6 +91,7 @@ import { renderLookIcon } from './customize/iconRegistry';
 import { SubToolPanel } from './ToolModeList';
 import { ToolPropertyInspector } from './ToolPropertyInspector';
 import { BrushSizePalette } from './BrushSizePalette';
+import { LayerPropertyPanel } from './LayerPropertyPanel';
 import { RightSidebar, RightSidebarColorSection, RightSidebarProps } from './RightSidebar';
 import { ColorSlider } from './ColorSlider';
 import { ColorSetsPanel } from './ColorSetsPanel';
@@ -172,6 +174,8 @@ function renderDefaultPanelIcon(panelId: DockPanelId, className: string): React.
       return <Clock className={className} />;
     case 'layers':
       return <Layers className={className} />;
+    case 'layer-property':
+      return <Settings2 className={className} />;
     case 'history':
       return <History className={className} />;
     case 'quick-access':
@@ -3566,6 +3570,8 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
               isNarrow={containerWidth < 144}
             />
           );
+        case 'layer-property':
+          return <LayerPropertyPanel {...layerSidebarProps} />;
         case 'history':
           return (
             <RightSidebar

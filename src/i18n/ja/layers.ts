@@ -171,7 +171,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'Black': '黒',
   'White': '白',
   'Apply Expression Color': 'プレビュー中の表現色を適用',
-  'Tone & Tint': 'トーン・レイヤーカラー',
   'Tint': 'レイヤーカラー',
   'New Screentone Layer...': '新規トーンレイヤー...',
   'Frequency': '線数',
