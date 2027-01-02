@@ -1,54 +1,36 @@
 import React from 'react';
 import {
-  ArrowLeft,
-  ArrowRight,
   Blend,
   BoxSelect,
   Compass,
   Contrast,
   Droplet,
   Eraser,
-  Expand,
   Frame,
-  Hand,
   Lasso,
   Layers,
-  Minimize2,
   Moon,
   MousePointer2,
   Paintbrush,
   PaintBucket,
   PencilLine,
   PenTool,
-  RotateCcw,
-  RotateCw,
   Sparkles,
   Spline,
   Square,
   SquareSplitHorizontal,
   Stamp,
   Sun,
-  Undo2,
   Waves,
 } from '../icons';
 import { isSelectionTool } from '../types/editor';
 import type { ToolSubToolTarget } from '../utils/toolModes';
 import type { ShapeSettings } from '../utils/shapeEngine';
 import type { GradientSettings } from '../utils/toolConfigs';
+import { LiquifyModeIcon } from './LiquifyModeIcon';
 import { SelectionToolIcon } from './SelectionToolIcon';
 
 type IconType = React.ComponentType<{ className?: string }>;
-
-const LIQUIFY: Record<Extract<ToolSubToolTarget, { tool: 'liquify' }>['settings']['mode'], IconType> = {
-  push: Hand,
-  expand: Expand,
-  pinch: Minimize2,
-  'push-left': ArrowLeft,
-  'push-right': ArrowRight,
-  'twirl-cw': RotateCw,
-  'twirl-ccw': RotateCcw,
-  reconstruct: Undo2,
-};
 
 const RETOUCH: Record<Extract<ToolSubToolTarget, { tool: 'retouch' }>['settings']['mode'], IconType> = {
   smudge: Waves,
@@ -119,8 +101,6 @@ const GRADIENTS: Record<GradientSettings['type'], string> = {
 
 function iconOf(target: ToolSubToolTarget): IconType | null {
   switch (target.tool) {
-    case 'liquify':
-      return LIQUIFY[target.settings.mode];
     case 'retouch':
       return RETOUCH[target.settings.mode];
     case 'fill':
@@ -165,6 +145,10 @@ export const ToolModeIcon: React.FC<{ target: ToolSubToolTarget }> = ({ target }
         style={{ background: GRADIENTS[target.settings.type] }}
       />
     );
+  }
+  if (target.tool === 'liquify') {
+    // Larger than the others: its lines are the picture
+    return <LiquifyModeIcon mode={target.settings.mode} className="w-4 h-4 shrink-0" />;
   }
   if (isSelectionTool(target.tool)) {
     return <SelectionToolIcon tool={target.tool} className={className} />;

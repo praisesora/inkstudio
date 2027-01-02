@@ -1,3 +1,5 @@
+import { liquifyArt } from './liquifyGrid';
+
 /**
  * Artwork of the solid icon pack on a 24x24 grid, drawn for InkStudio.
  *
@@ -290,6 +292,7 @@ export const SOLID_ART: Record<string, string> = {
 
   // Icons of the app itself
   Liquify: 'A3:M3 8.5c3-5 6-5 9 0s6 5 9 0|B3:M3 16.5c3-5 6-5 9 0s6 5 9 0',
+  ...liquifyArt(({ lines }) => `A2.4:${lines}`, 24, 5.5),
   PrimitiveCube: CUBE,
   PrimitiveSphere: `a:${DISC}M5.5 10.5Q6 6 10.5 5.5q1 1-.5 2-2 1-2.5 3-1 1.5-2 0z`,
   PrimitiveCapsule: 'b:M5.5 8.5a6.5 6.5 0 0 1 13 0v2.7h-13z|a:M5.5 12.8h13v2.7a6.5 6.5 0 0 1-13 0z',

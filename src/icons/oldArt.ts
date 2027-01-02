@@ -1,3 +1,5 @@
+import { liquifyArt } from './liquifyGrid';
+
 /**
  * Artwork of the old icon pack on a 16x16 grid.
  *
@@ -295,6 +297,8 @@ export const OLD_ART: Record<string, string> = {
 
   // Icons of the app itself
   Liquify: 'wk:#1.5 1.5 13 13|-b1.4:M2 9q4 3.5 12 0M2 5q5-2 12 1|-p1.4:M5.5 2q3 5 0 12M10 2q3 5 0 12',
+  // In the colors of Frame
+  ...liquifyArt(({ lines, cell }) => `l-:${cell}|-k3:${lines}|-Y1.4:${lines}`, 16, 4),
   PrimitiveCube: CUBE,
   PrimitiveSphere: 'bk:@8 8 6|l-:@6 5.5 2.2|w-:@5.5 5 .9',
   PrimitiveCapsule: 'nk:#4.5 1.5 7 13 3.5|-h1.8:M6.7 4.5v6',
