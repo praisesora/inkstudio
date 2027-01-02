@@ -138,6 +138,7 @@ export default defineConfig(() => ({
       input: {
         main: fileURLToPath(new URL("./index.html", import.meta.url)),
         splash: fileURLToPath(new URL("./splash.html", import.meta.url)),
+        navigator: fileURLToPath(new URL("./navigator.html", import.meta.url)),
       },
       output: {
         manualChunks(id: string) {

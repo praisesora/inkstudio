@@ -25,6 +25,7 @@ mod macos_menu;
 mod native_docs;
 mod native_engine;
 mod native_tools;
+mod navigator_window;
 mod os_hotkeys;
 mod page_canvas;
 mod portable;
@@ -1739,7 +1740,7 @@ async fn native_engine_render_navigator_preview(
 ) -> Result<tauri::ipc::Response, String> {
     let opts = ink_engine::FlattenOptions {
         view: None,
-        max_dim: Some(max_dim.unwrap_or(512).clamp(64, 1024)),
+        max_dim: Some(max_dim.unwrap_or(512).clamp(64, 2048)),
         region: None,
         fill_white_background: !show_checkerboard.unwrap_or(false),
         show_checkerboard: show_checkerboard.unwrap_or(false),
@@ -3005,7 +3006,7 @@ async fn native_engine_undo(
     let res = tauri::async_runtime::spawn_blocking(move || native_docs::undo(&doc_id))
         .await
         .map_err(|e| format!("Undo worker failed: {e}"))??;
-    native_tools::emit_history_selection(&app, &res);
+    native_tools::emit_history_step(&app, &res);
     Ok(res)
 }
 
@@ -3017,7 +3018,7 @@ async fn native_engine_redo(
     let res = tauri::async_runtime::spawn_blocking(move || native_docs::redo(&doc_id))
         .await
         .map_err(|e| format!("Redo worker failed: {e}"))??;
-    native_tools::emit_history_selection(&app, &res);
+    native_tools::emit_history_step(&app, &res);
     Ok(res)
 }
 
@@ -3030,7 +3031,7 @@ async fn native_engine_jump_history(
     let res = tauri::async_runtime::spawn_blocking(move || native_docs::jump_history(&doc_id, target_index))
         .await
         .map_err(|e| format!("Jump history worker failed: {e}"))??;
-    native_tools::emit_history_selection(&app, &res);
+    native_tools::emit_history_step(&app, &res);
     Ok(res)
 }
 
@@ -3046,7 +3047,7 @@ async fn native_engine_selective_undo(
     })
     .await
     .map_err(|e| format!("Selective undo worker failed: {e}"))??;
-    native_tools::emit_history_selection(&app, &res);
+    native_tools::emit_history_step(&app, &res);
     Ok(res)
 }
 
@@ -3061,7 +3062,7 @@ async fn native_engine_selective_redo(
     })
     .await
     .map_err(|e| format!("Selective redo worker failed: {e}"))??;
-    native_tools::emit_history_selection(&app, &res);
+    native_tools::emit_history_step(&app, &res);
     Ok(res)
 }
 
@@ -3951,6 +3952,14 @@ pub fn run() {
                     {
                         let _ = splash_window.destroy();
                     }
+                    if let Some(navigator) = window
+                        .app_handle()
+                        .get_webview_window(navigator_window::NAVIGATOR_WINDOW_LABEL)
+                    {
+                        let _ = navigator.destroy();
+                    }
+                } else if window.label() == navigator_window::NAVIGATOR_WINDOW_LABEL {
+                    navigator_window::on_destroyed(window.app_handle());
                 }
             }
         })
@@ -4037,6 +4046,9 @@ pub fn run() {
             native_engine_flush_gpu_pool,
             native_engine_flatten_document,
             native_engine_render_navigator_preview,
+            navigator_window::open_navigator_window,
+            navigator_window::close_navigator_window,
+            navigator_window::focus_main_from_navigator,
             native_engine_set_camera,
             native_engine_set_cursor,
             native_engine_set_cursor_shape,

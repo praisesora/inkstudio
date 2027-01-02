@@ -142,6 +142,9 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Detach & Float Tool Panel': 'Separar y flotar el panel de herramientas',
   'Reattach {title} to dock': 'Volver a acoplar {title}',
   'Reattach to Dock': 'Volver a acoplar',
+  'Move to Separate Window': 'Mover a una ventana aparte',
+  'Opens the Navigator in its own window, which can go to another monitor':
+    'Abre el navegador en su propia ventana, que se puede llevar a otro monitor',
   'Expand Panel': 'Expandir panel',
   'Collapse Panel': 'Contraer panel',
   'Hide / Collapse Panel': 'Ocultar / contraer panel',

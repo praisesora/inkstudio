@@ -38,6 +38,7 @@ import {
   BookOpen,
   PersonStanding,
   Boxes,
+  ExternalLink,
 } from '../icons';
 import { CanvasColorMode, CspBrush, MenuSection } from '../types/editor';
 import { ThemePreset } from '../types/settings';
@@ -96,6 +97,8 @@ import { ColorHistoryPanel } from './ColorHistoryPanel';
 import { QuickAccessPanel } from './QuickAccessPanel';
 import { QuickBrushPanel } from './QuickBrushPanel';
 import { NavigatorPanel, NavigatorPanelProps } from './NavigatorPanel';
+import { canOpenNavigatorWindow } from '../utils/navigatorWindow';
+import { openNavigatorWindow } from './NavigatorWindowHost';
 import type { Studio3DPanelProps } from './studio3d';
 import { InfoPanel } from './InfoPanel';
 import { AutoActionPanel, AutoActionPanelProps } from './AutoActionPanel';
@@ -680,6 +683,22 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                     <PinOff className="w-3 h-3 text-ui-accent" />
                     <span>{t('Detach & Float Palette')}</span>
                   </button>
+
+                  {activePanelId === 'navigator' && canOpenNavigatorWindow() && (
+                    <button
+                      type="button"
+                      data-testid="dock-separate-window"
+                      title={t('Opens the Navigator in its own window, which can go to another monitor')}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        openNavigatorWindow();
+                      }}
+                      className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+                    >
+                      <ExternalLink className="w-3 h-3 text-ui-accent" />
+                      <span>{t('Move to Separate Window')}</span>
+                    </button>
+                  )}
 
                   {canSplitActiveTab && (
                     <>

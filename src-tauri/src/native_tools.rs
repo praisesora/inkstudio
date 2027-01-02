@@ -79,11 +79,12 @@ fn emit_selection_event(app: &tauri::AppHandle, doc_id: String, selection: &Sele
     );
 }
 
-/// Tells the UI about the selection a history step (undo, redo, jump) left behind.
-pub(crate) fn emit_history_selection(
+/// Tells the UI that a history step (undo, redo, jump) was done, and the selection it left behind.
+pub(crate) fn emit_history_step(
     app: &tauri::AppHandle,
     res: &native_docs::NativeHistoryMutationResult,
 ) {
+    let _ = app.emit(native_engine::EVENT_HISTORY_STEP, &res.doc.id);
     if let Some(selection) = &res.selection {
         emit_selection_event(app, res.doc.id.clone(), selection);
     }

@@ -142,6 +142,9 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Detach & Float Tool Panel': 'ツールパネルを切り離してフローティング表示',
   'Reattach {title} to dock': '{title}をドックに戻す',
   'Reattach to Dock': 'ドックに戻す',
+  'Move to Separate Window': '別ウィンドウに移動',
+  'Opens the Navigator in its own window, which can go to another monitor':
+    'ナビゲーターを別のモニターに移動できる独立したウィンドウで開きます',
   'Expand Panel': 'パネルを展開',
   'Collapse Panel': 'パネルを折りたたむ',
   'Hide / Collapse Panel': 'パネルを折りたたむ',

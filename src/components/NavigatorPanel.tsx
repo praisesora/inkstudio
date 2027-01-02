@@ -20,6 +20,7 @@ import {
   subscribeNativeCanvasActive,
   subscribeNativeDocPixelsChanged,
   subscribeNativeHistory,
+  subscribeNativeHistoryStep,
   subscribeNativeStrokeCommitted,
 } from '../utils/nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
@@ -63,6 +64,33 @@ function navigatorObjectSig(value: unknown): string {
   return `#${id}`;
 }
 
+/**
+ * Compact structural visual signature for layers — intentionally EXCLUDES `thumbnailUrl`
+ * and `maskThumbnailUrl` so async thumbnail updates NEVER trigger redundant Navigator readbacks.
+ */
+export function getNavigatorLayersSig(layers: LayerItem[]): string {
+  if (!Array.isArray(layers)) return '';
+  return layers
+    .map(
+      (l) =>
+        `${l.id}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.clipped ? 1 : 0}:${l.maskEnabled ? 1 : 0}:${l.maskLinked ? 1 : 0}:${l.parentId ?? ''}:${l.type}` +
+        // Everything else that changes how the layer composites on the main canvas.
+        `:${l.hasMask ? 1 : 0}:${l.maskVersion ?? ''}` +
+        `:${l.toneEnabled ? 1 : 0}:${l.isToneLayer ? 1 : 0}:${l.toneFrequency ?? ''}:${l.toneAngle ?? ''}` +
+        `:${l.toneDotShape ?? ''}:${l.toneDensity ?? ''}:${l.toneDensityType ?? ''}` +
+        `:${l.toneNoiseSize ?? ''}:${l.toneNoiseFactor ?? ''}:${l.toneOffsetX ?? ''}:${l.toneOffsetY ?? ''}` +
+        `:${l.toneTextureId ?? ''}:${l.toneTextureScale ?? ''}:${l.toneTextureMix ?? ''}` +
+        `:${l.toneTextureInvert ? 1 : 0}:${l.toneReflectOpacity === false ? 0 : 1}:${l.toneWhite ? 1 : 0}:${l.tonePosterize ?? ''}` +
+        `:${l.layerColorEnabled ? 1 : 0}:${l.layerColor ?? ''}:${l.layerSubColor ?? ''}` +
+        `:${l.expressionColor ?? ''}:${l.monoThreshold ?? ''}` +
+        `:${l.monoExpressBlack === false ? 0 : 1}:${l.monoExpressWhite === false ? 0 : 1}` +
+        `:${navigatorObjectSig(l.adjustmentData)}:${navigatorObjectSig(l.styles)}` +
+        `:${navigatorObjectSig(l.textData)}:${navigatorObjectSig(l.vectorStrokes)}` +
+        `:${navigatorObjectSig(l.comicFrames)}`
+    )
+    .join('|');
+}
+
 /** Retries for a Navigator preview render that failed or came back empty. */
 const NAVIGATOR_PREVIEW_MAX_RETRIES = 3;
 const NAVIGATOR_PREVIEW_RETRY_BASE_MS = 600;
@@ -70,6 +98,7 @@ const NAVIGATOR_PREVIEW_RETRY_BASE_MS = 600;
 export const NAVIGATOR_PREVIEW_THROTTLE_MS = 200;
 const PREVIEW_PADDING = 8;
 const MAX_PREVIEW_LONG_EDGE = 256;
+const MAX_SHARP_PREVIEW_LONG_EDGE = 2048;
 const SLIDER_MAX = 1000;
 
 export interface DocPoint {
@@ -263,6 +292,12 @@ export interface NavigatorPanelProps {
   onToggleValueCheck?: () => void;
   themePreset?: ThemePreset;
   throttleMs?: number;
+  /** Stands in for `layers` in the Navigator window, which does not have them. */
+  layersSig?: string;
+  /** Tells when a stroke is running. */
+  strokes?: Pick<typeof recoveryService, 'isStrokeInProgress' | 'subscribeStrokeInProgress'>;
+  /** Renders the preview as large as it is shown, for a big window. */
+  isPreviewSharp?: boolean;
 }
 
 export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
@@ -294,6 +329,9 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     onToggleValueCheck,
     themePreset = 'modern',
     throttleMs = NAVIGATOR_PREVIEW_THROTTLE_MS,
+    layersSig,
+    strokes = recoveryService,
+    isPreviewSharp = false,
   }) => {
     const { t } = useI18n();
     const storePreviewMode = useWorkspaceStore((s) => s.navigatorPreviewMode);
@@ -362,6 +400,18 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       computePreviewBoxMetrics(200, 120, dimensions)
     );
     metricsRef.current = computePreviewBoxMetrics(stageSize.width, stageSize.height, dimensions);
+
+    // In steps, so that resizing the window does not ask for a new picture at every pixel
+    const shownLongEdge =
+      Math.max(metricsRef.current.drawW, metricsRef.current.drawH) * getEffectivePhysicalDpr();
+    const previewLongEdge = isPreviewSharp
+      ? Math.max(
+          MAX_PREVIEW_LONG_EDGE,
+          Math.min(MAX_SHARP_PREVIEW_LONG_EDGE, Math.ceil(shownLongEdge / 256) * 256)
+        )
+      : MAX_PREVIEW_LONG_EDGE;
+    const previewLongEdgeRef = useRef(previewLongEdge);
+    previewLongEdgeRef.current = previewLongEdge;
 
     const latestSceneRef = useRef({
       layers,
@@ -623,7 +673,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       } = latestSceneRef.current;
       const docW = Math.max(1, curDims.width);
       const docH = Math.max(1, curDims.height);
-      const scale = Math.min(1, MAX_PREVIEW_LONG_EDGE / Math.max(docW, docH));
+      const scale = Math.min(1, previewLongEdgeRef.current / Math.max(docW, docH));
       const targetW = Math.max(1, Math.round(docW * scale));
       const targetH = Math.max(1, Math.round(docH * scale));
 
@@ -651,7 +701,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         const activeDocId = useDocumentStore.getState().activeDocumentId;
         void renderNativeNavigatorPreview({
           docId: activeDocId,
-          maxDim: MAX_PREVIEW_LONG_EDGE,
+          maxDim: previewLongEdgeRef.current,
           showCheckerboard: curCheck,
         })
           .then((img) => {
@@ -715,29 +765,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       return false;
     }, []);
 
-    // Compact structural visual signature for layers — intentionally EXCLUDES `thumbnailUrl`
-    // and `maskThumbnailUrl` so async thumbnail updates NEVER trigger redundant Navigator readbacks.
-    const layersVisualSig = Array.isArray(layers)
-      ? layers
-          .map(
-            (l) =>
-              `${l.id}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.clipped ? 1 : 0}:${l.maskEnabled ? 1 : 0}:${l.maskLinked ? 1 : 0}:${l.parentId ?? ''}:${l.type}` +
-              // Everything else that changes how the layer composites on the main canvas.
-              `:${l.hasMask ? 1 : 0}:${l.maskVersion ?? ''}` +
-              `:${l.toneEnabled ? 1 : 0}:${l.isToneLayer ? 1 : 0}:${l.toneFrequency ?? ''}:${l.toneAngle ?? ''}` +
-              `:${l.toneDotShape ?? ''}:${l.toneDensity ?? ''}:${l.toneDensityType ?? ''}` +
-              `:${l.toneNoiseSize ?? ''}:${l.toneNoiseFactor ?? ''}:${l.toneOffsetX ?? ''}:${l.toneOffsetY ?? ''}` +
-              `:${l.toneTextureId ?? ''}:${l.toneTextureScale ?? ''}:${l.toneTextureMix ?? ''}` +
-              `:${l.toneTextureInvert ? 1 : 0}:${l.toneReflectOpacity === false ? 0 : 1}:${l.toneWhite ? 1 : 0}:${l.tonePosterize ?? ''}` +
-              `:${l.layerColorEnabled ? 1 : 0}:${l.layerColor ?? ''}:${l.layerSubColor ?? ''}` +
-              `:${l.expressionColor ?? ''}:${l.monoThreshold ?? ''}` +
-              `:${l.monoExpressBlack === false ? 0 : 1}:${l.monoExpressWhite === false ? 0 : 1}` +
-              `:${navigatorObjectSig(l.adjustmentData)}:${navigatorObjectSig(l.styles)}` +
-              `:${navigatorObjectSig(l.textData)}:${navigatorObjectSig(l.vectorStrokes)}` +
-              `:${navigatorObjectSig(l.comicFrames)}`
-          )
-          .join('|')
-      : '';
+    const layersVisualSig = layersSig ?? getNavigatorLayersSig(layers);
 
     const scheduleThrottledPreview = useCallback(
       (deferSync: boolean = true, effectiveThrottleOverride?: number) => {
@@ -745,7 +773,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
 
         // Skip GPU readbacks while a stroke is in progress or while the Navigator panel is collapsed/hidden;
         // remember that a refresh is needed so it flushes once drawing stops or panel becomes visible.
-        if (recoveryService.isStrokeInProgress() || isNavigatorHidden()) {
+        if (strokes.isStrokeInProgress() || isNavigatorHidden()) {
           pendingRefreshRef.current = true;
           if (previewTimerRef.current !== null) {
             clearTimeout(previewTimerRef.current);
@@ -772,7 +800,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         }
         previewTimerRef.current = setTimeout(() => {
           previewTimerRef.current = null;
-          if (recoveryService.isStrokeInProgress() || isNavigatorHidden()) {
+          if (strokes.isStrokeInProgress() || isNavigatorHidden()) {
             pendingRefreshRef.current = true;
             return;
           }
@@ -781,7 +809,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           renderPreviewNow();
         }, Math.max(16, waitMs));
       },
-      [isNavigatorHidden, renderPreviewNow, throttleMs]
+      [isNavigatorHidden, renderPreviewNow, strokes, throttleMs]
     );
     schedulePreviewRetryRef.current = (delayMs: number) => scheduleThrottledPreview(true, delayMs);
 
@@ -826,6 +854,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       showCheckerboard,
       canvasTextureSig,
       activeDocumentId,
+      previewLongEdge,
       scheduleThrottledPreview,
     ]);
 
@@ -849,6 +878,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       };
       const unsubStroke = subscribeNativeStrokeCommitted(triggerRefresh);
       const unsubHistory = subscribeNativeHistory(triggerRefresh);
+      const unsubHistoryStep = subscribeNativeHistoryStep(triggerRefresh);
       // Collaborators' tile / mask deltas change pixels without a local stroke or history entry.
       const unsubPixels = subscribeNativeDocPixelsChanged((ev) => {
         const activeId = useDocumentStore.getState().activeDocumentId;
@@ -858,7 +888,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       });
       const unsubPurge = performanceManager.subscribePurge(triggerRefresh);
       // Flush right at pen-up, not after the recovery service's ~1.5 s post-stroke grace window.
-      const unsubDrawing = recoveryService.subscribeStrokeInProgress((inProgress) => {
+      const unsubDrawing = strokes.subscribeStrokeInProgress((inProgress) => {
         if (!inProgress && pendingRefreshRef.current) {
           scheduleThrottledPreview(true);
         }
@@ -879,6 +909,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       return () => {
         unsubStroke();
         unsubHistory();
+        unsubHistoryStep();
         unsubPixels();
         unsubPurge();
         unsubDrawing();
@@ -891,7 +922,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           previewTimerRef.current = null;
         }
       };
-    }, [scheduleThrottledPreview]);
+    }, [scheduleThrottledPreview, strokes]);
 
     // Release all Navigator offscreen & DOM canvas backing stores and cancel stale async preview writes on unmount
     useEffect(() => {

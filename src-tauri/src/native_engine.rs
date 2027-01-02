@@ -147,6 +147,9 @@ pub const EVENT_PAGE_SCALE_CHANGED: &str = "native-engine://page-scale-changed";
 /// Document pixels changed outside local strokes / history (e.g. collaborators' tile deltas),
 /// so previews such as the Navigator must refresh. Payload: [`DocPixelsChangedPayload`].
 pub const EVENT_DOC_PIXELS_CHANGED: &str = "native-engine://doc-pixels-changed";
+/// An undo, redo or jump in the history was done. Only for previews: whoever asked for the step
+/// gets its result from the command. Payload: the document id.
+pub const EVENT_HISTORY_STEP: &str = "native-engine://history-step";
 /// A LOCAL non-brush tool (fill, shape, gradient, filter, liquify, transform, selection pixel
 /// op, merge, background colour, local dirty-rect ingest) changed pixels while a collaboration
 /// session is connected. Payload: `native_tools::CollabLocalPixelsPayload` (exact tile coords

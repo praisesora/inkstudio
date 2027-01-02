@@ -694,6 +694,7 @@ const EVENT_COLLAB_LIVE_STROKE_START = 'native-engine://collab-live-stroke-start
 const EVENT_COLLAB_LIVE_STROKE_CHUNK = 'native-engine://collab-live-stroke-chunk';
 const EVENT_COLLAB_LIVE_STROKE_CANCEL = 'native-engine://collab-live-stroke-cancel';
 const EVENT_DOC_PIXELS_CHANGED = 'native-engine://doc-pixels-changed';
+const EVENT_HISTORY_STEP = 'native-engine://history-step';
 const EVENT_COLLAB_LOCAL_PIXELS = 'native-engine://collab-local-pixels';
 const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
 const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
@@ -3511,6 +3512,11 @@ export function subscribeNativeQuickShape(cb: (ev: NativeQuickShapeEvent) => voi
 
 export function subscribeNativeHistory(cb: (ev: NativeHistoryEvent) => void): () => void {
   return subscribeTauriEvent<NativeHistoryEvent>(EVENT_HISTORY, cb);
+}
+
+/** An undo, redo or jump in the history of a document was done. */
+export function subscribeNativeHistoryStep(cb: (docId: string) => void): () => void {
+  return subscribeTauriEvent<string>(EVENT_HISTORY_STEP, cb);
 }
 
 export function subscribeNativeThumbnails(cb: (ev: NativeThumbnailsEvent) => void): () => void {

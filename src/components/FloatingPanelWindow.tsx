@@ -14,7 +14,10 @@ import {
   ChevronUp,
   Check,
   Keyboard,
+  ExternalLink,
 } from '../icons';
+import { canOpenNavigatorWindow } from '../utils/navigatorWindow';
+import { openNavigatorWindow } from './NavigatorWindowHost';
 import {
   openDockPanelShortcutRecorder,
   useDockPanelShortcutLabel,
@@ -633,6 +636,22 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 <Pin className="w-3 h-3 text-ui-accent" />
                 <span>{t('Reattach to Dock')}</span>
               </button>
+
+              {activePanelId === 'navigator' && canOpenNavigatorWindow() && (
+                <button
+                  type="button"
+                  data-testid="floating-separate-window"
+                  title={t('Opens the Navigator in its own window, which can go to another monitor')}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    openNavigatorWindow();
+                  }}
+                  className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+                >
+                  <ExternalLink className="w-3 h-3 text-ui-accent" />
+                  <span>{t('Move to Separate Window')}</span>
+                </button>
+              )}
 
               <button
                 type="button"

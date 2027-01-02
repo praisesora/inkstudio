@@ -1146,6 +1146,21 @@ export const workspaceStoreActions = {
     workspaceStoreActions.togglePanelVisibility(panelId);
   },
 
+  /** Takes a panel off the workspace and remembers its place for `restoreHiddenPanel`. */
+  hidePanelKeepingSlot(panelId: DockPanelId): void {
+    const slot = captureDockPanelSlot(useWorkspaceStore.getState().layout, panelId);
+    if (!slot) return;
+    hiddenDockPanelSlots.set(panelId, slot);
+    workspaceStoreActions.togglePanelVisibility(panelId);
+  },
+
+  /** Puts a hidden panel back where it was, or in its default place. */
+  restoreHiddenPanel(panelId: DockPanelId): void {
+    const { layout } = useWorkspaceStore.getState();
+    if (findFloatingPanelLocation(layout, panelId) || findPanelLocation(layout, panelId)) return;
+    workspaceStoreActions.toggleDockPanelFromShortcut(panelId);
+  },
+
   /**
    * Show/Hide shortcut for one dock panel. Hides the panel when it is on screen (remembering
    * where it was); otherwise brings it back to that same spot (floating window, dock group or
