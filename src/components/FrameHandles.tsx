@@ -213,9 +213,10 @@ interface FrameBackdropProps {
   testId: string;
   /**
    * Called while dragging with the change since the start. It stays the function of the render in
-   * which the drag started, so what it closes over is the state before the drag.
+   * which the drag started, so what it closes over is the state before the drag. `from` is where on
+   * the canvas it started.
    */
-  onDrag: (mode: FrameDragMode, change: FrameChange) => void;
+  onDrag: (mode: FrameDragMode, change: FrameChange, from: Point) => void;
   onDragEnd: (save: boolean) => void;
   /** Where on the canvas, in canvas pixels */
   onClickOutside: (point: Point) => void;
@@ -314,7 +315,7 @@ export const FrameBackdrop: React.FC<FrameBackdropProps> = ({
         change.rotation += Math.round((rotation - change.rotation) / 360) * 360;
       }
       rotation = change.rotation;
-      onDrag(mode, change);
+      onDrag(mode, change, from);
     };
     const onUp = (ev: PointerEvent) => {
       if (ev.pointerId !== pointerId) return;

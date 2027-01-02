@@ -1,5 +1,5 @@
 import React from 'react';
-import { Move, Pencil, Shapes, Trash2 } from '../icons';
+import { Link2, Move, Pencil, Shapes, Trash2 } from '../icons';
 import { useI18n } from '../i18n';
 import type { LayerItem, LayerMotion, LayerMotionPose, LayerSymbol } from '../types/editor';
 import { useLayerMotionStore } from '../stores/useLayerMotionStore';
@@ -175,6 +175,8 @@ interface MotionControlsProps {
   motion: LayerMotion;
   layerName: string;
   frame: number;
+  /** It is inside of a moving folder that can bend together with it */
+  canBend: boolean;
   onChange: (motion: LayerMotion) => void;
   onDelete: () => void;
 }
@@ -184,11 +186,13 @@ export const MotionControls: React.FC<MotionControlsProps> = ({
   motion: saved,
   layerName,
   frame,
+  canBend,
   onChange,
   onDelete,
 }) => {
   const { t } = useI18n();
   const motion = useLayerMotionStore((s) => s.draft) ?? saved;
+  const isBending = useLayerMotionStore((s) => s.isBending);
   const pose = getMotionPose(motion, frame);
   const change = (patch: Partial<LayerMotionPose>) => onChange(setMotionKey(motion, frame, patch));
 
@@ -252,6 +256,21 @@ export const MotionControls: React.FC<MotionControlsProps> = ({
         frame={frame}
         onChange={onChange}
       />
+      {canBend && (
+        <button
+          type="button"
+          data-testid="animation-motion-bend"
+          aria-pressed={isBending}
+          title={t(
+            'Drag this layer to bend it together with the moving folder around it, like a forearm with the upper arm. Put the round handle of each on its joint first'
+          )}
+          onClick={() => useLayerMotionStore.setState({ isBending: !isBending })}
+          className={trackButtonCls(isBending)}
+        >
+          <Link2 className="w-3 h-3" />
+          {t('Bend')}
+        </button>
+      )}
       <button
         type="button"
         data-testid="animation-motion-delete"

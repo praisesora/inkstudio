@@ -931,6 +931,7 @@ export const JA_MANGA_AND_3D: TranslationDictionary = {
   'Ease in': 'イーズイン',
   'Ease out': 'イーズアウト',
   'Hold, then jump': '停止して瞬時に切り替え',
+  'Drag this layer to bend it together with the moving folder around it, like a forearm with the upper arm. Put the round handle of each on its joint first': 'このレイヤーをドラッグすると、外側の動くフォルダーと一緒に前腕と上腕のように曲がります。先にそれぞれの丸いハンドルを関節の位置に置いてください',
   'Picture size': '画面サイズ',
   'Custom size': 'カスタムサイズ',
   'Update Animation Sound': 'アニメーションのサウンドを更新',

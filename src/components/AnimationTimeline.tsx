@@ -72,6 +72,7 @@ import {
   createLayerMotion,
   getCarrierLayerIds,
   getShownMotions,
+  getOuterMotions,
   replaceMotion,
 } from '../utils/layerMotion';
 import {
@@ -2920,6 +2921,9 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                 motion={selectedMotion}
                 layerName={layerNameById.get(selectedMotion.layerId) ?? ''}
                 frame={timeline.currentFrame}
+                canBend={
+                  getOuterMotions(timeline.motions ?? [], layers, selectedMotion.layerId).length > 0
+                }
                 onChange={changeMotion}
                 onDelete={() => deleteMotion(selectedMotion.layerId)}
               />

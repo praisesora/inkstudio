@@ -12,7 +12,7 @@ import { getFrameForNewCel, getOnionSkinFrames } from '../../utils/animationEngi
 import { expandOnionSkinFolders } from '../../utils/folderCels';
 import { useCelVisibility } from '../../hooks/useCelVisibility';
 import { planCelFolder } from '../../utils/celFolder';
-import { getCanvasPoses } from '../../utils/layerMotion';
+import { getCanvasPoses, replaceMotion } from '../../utils/layerMotion';
 import {
   RuntimePerformanceConfig,
   performanceManager,
@@ -210,14 +210,28 @@ export function useCompositorViewport({
   );
 
   const motionDraft = useLayerMotionStore((s) => s.draft);
+  const parentMotionDraft = useLayerMotionStore((s) => s.parentDraft);
   const layerPoses = useMemo(() => {
     if (!animationTimeline) return {};
     const selected =
       motionDraft ??
       animationTimeline.motions?.find((m) => m.layerId === selectedMotionLayerId) ??
       null;
-    return getCanvasPoses(animationTimeline, layers, activeLayerId ? [activeLayerId] : [], selected);
-  }, [animationTimeline, layers, activeLayerId, selectedMotionLayerId, motionDraft]);
+    const timeline = parentMotionDraft
+      ? {
+          ...animationTimeline,
+          motions: replaceMotion(animationTimeline.motions ?? [], parentMotionDraft),
+        }
+      : animationTimeline;
+    return getCanvasPoses(timeline, layers, activeLayerId ? [activeLayerId] : [], selected);
+  }, [
+    animationTimeline,
+    layers,
+    activeLayerId,
+    selectedMotionLayerId,
+    motionDraft,
+    parentMotionDraft,
+  ]);
 
   const autoCreateCels = useUiStore((s) => s.appSettings.autoCreateAnimationCels);
   const autoCreateCelForFrame = useMemo<number | null>(

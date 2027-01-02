@@ -154,6 +154,19 @@ export function getCarrierLayerIds(
   return carriers;
 }
 
+/** Moving folders around a layer, and moving layers it is clipped to, from the outside in. */
+export function getOuterMotions(
+  motions: readonly LayerMotion[],
+  layers: LayerItem[],
+  layerId: string
+): LayerMotion[] {
+  const byLayer = new Map(motions.map((motion) => [motion.layerId, motion]));
+  return [...getCarrierLayerIds(layers, [layerId])].flatMap((id) => {
+    const motion = id === layerId ? undefined : byLayer.get(id);
+    return motion ? [motion] : [];
+  });
+}
+
 /**
  * Poses for the canvas. The layers in `editedLayerIds` are shown where they were drawn, so that the
  * pen and every tool hit them, except while their motion is `selected` or the animation plays.

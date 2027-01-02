@@ -931,6 +931,7 @@ export const ES_MANGA_AND_3D: TranslationDictionary = {
   'Ease in': 'Suavizar inicio',
   'Ease out': 'Suavizar final',
   'Hold, then jump': 'Mantener y saltar',
+  'Drag this layer to bend it together with the moving folder around it, like a forearm with the upper arm. Put the round handle of each on its joint first': 'Arrastra esta capa para doblarla junto con la carpeta en movimiento que la contiene, como un antebrazo con el brazo. Antes, pon el control redondo de cada una en su articulación',
   'Picture size': 'Tamaño de la imagen',
   'Custom size': 'Tamaño personalizado',
   'Update Animation Sound': 'Actualizar sonido de la animación',
