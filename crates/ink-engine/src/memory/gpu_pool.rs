@@ -1188,6 +1188,13 @@ impl GpuTilePool {
         self.max_grow_capacity = cap.max(self.capacity);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_mask_max_capacity_for_test(&mut self, cap: u32) {
+        let min_cap = self.mask_atlas.as_ref().map_or(1, |a| a.capacity);
+        self.mask_max_capacity = cap.max(min_cap);
+        self.mask_desired_capacity = self.mask_desired_capacity.min(self.mask_max_capacity);
+    }
+
     #[inline]
     fn next_access_seq(&mut self) -> u64 {
         self.access_seq = self.access_seq.saturating_add(1);
@@ -1240,9 +1247,13 @@ impl GpuTilePool {
     /// Pins a mask atlas slot so LRU eviction will not evict it until unpinned.
     #[inline]
     pub fn pin_mask_slot(&mut self, slot: u32) {
+        let gen = self.in_flight_gen;
         if let Some(atlas) = self.mask_atlas.as_mut() {
             if let Some(rec) = atlas.slots.get_mut(slot as usize) {
                 rec.pin_count = rec.pin_count.saturating_add(1);
+                if gen != 0 {
+                    rec.in_flight_gen = gen;
+                }
             }
         }
     }
@@ -1263,20 +1274,26 @@ impl GpuTilePool {
         self.mask_max_capacity.max(current) as usize
     }
 
-    /// Mask tiles that fit without overwriting a pinned one.
+    /// Mask tiles that fit without overwriting a pinned or in-flight one.
     pub fn unpinned_mask_slots(&self) -> usize {
-        let pinned = self
-            .mask_atlas
-            .as_ref()
-            .map_or(0, |atlas| atlas.slots.iter().filter(|rec| rec.pin_count > 0).count());
-        self.mask_slot_limit() - pinned
+        let gen = self.in_flight_gen;
+        let protected = self.mask_atlas.as_ref().map_or(0, |atlas| {
+            atlas
+                .slots
+                .iter()
+                .filter(|rec| rec.is_protected(gen))
+                .count()
+        });
+        self.mask_slot_limit().saturating_sub(protected)
     }
 
-    /// Unpins every mask atlas slot. Draws that use them must be submitted before.
+    /// Unpins every mask atlas slot and clears mask in-flight protection.
+    /// Draws that use them must be submitted before calling this.
     pub fn unpin_all_mask_slots(&mut self) {
         if let Some(atlas) = self.mask_atlas.as_mut() {
             for rec in &mut atlas.slots {
                 rec.pin_count = 0;
+                rec.in_flight_gen = 0;
             }
         }
     }
@@ -1788,11 +1805,15 @@ impl GpuTilePool {
     /// Looks up a resident GPU mask tile slot and touches its monotonic LRU sequence.
     pub fn get_mask_slot(&mut self, key: &GpuTileKey) -> Option<u32> {
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         let atlas = self.mask_atlas.as_mut()?;
         let &slot = atlas.key_to_slot.get(key)?;
         let rec = &mut atlas.slots[slot as usize];
         rec.last_access_seq = seq;
         rec.ref_bit = true;
+        if gen != 0 {
+            rec.in_flight_gen = gen;
+        }
         Some(slot)
     }
 
@@ -1889,10 +1910,44 @@ impl GpuTilePool {
         true
     }
 
+    /// Pre-sizes the lazily-allocated `R8Unorm` mask atlas in a single allocation or GPU copy up
+    /// to `min_capacity` (clamped strictly to `mask_max_capacity`), avoiding cascading `+64`
+    /// multi-grow copies during multi-tile mask uploads such as Liquify.
+    pub fn reserve_mask_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        min_capacity: u32,
+    ) -> bool {
+        if min_capacity == 0 {
+            return false;
+        }
+        let current_cap = self.mask_atlas.as_ref().map_or(0, |a| a.capacity);
+        let max_layers = device
+            .limits()
+            .max_texture_array_layers
+            .max(MIN_POOL_CAPACITY)
+            .min(self.mask_max_capacity.max(current_cap));
+        if min_capacity <= current_cap || current_cap >= max_layers {
+            return false;
+        }
+        let rounded = min_capacity.div_ceil(MASK_GROW_STEP).saturating_mul(MASK_GROW_STEP);
+        let target_cap = rounded
+            .max(min_capacity)
+            .max(self.mask_desired_capacity)
+            .min(max_layers);
+        if self.mask_atlas.is_none() {
+            self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+            self.mask_atlas = Some(Self::create_mask_atlas_struct(device, target_cap));
+            return true;
+        }
+        self.grow_mask_atlas_to(device, queue, target_cap)
+    }
+
     /// Grows the lazily-allocated `R8Unorm` mask atlas texture array in bounded fixed steps (`+64`
     /// slots), strictly capped at `mask_max_capacity`.
     fn try_grow_mask_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        let Some(atlas) = self.mask_atlas.as_mut() else {
+        let Some(atlas) = self.mask_atlas.as_ref() else {
             return false;
         };
         let max_layers = device
@@ -1903,8 +1958,23 @@ impl GpuTilePool {
         if atlas.capacity >= max_layers {
             return false;
         }
+        let new_cap = atlas
+            .capacity
+            .saturating_add(MASK_GROW_STEP)
+            .min(max_layers);
+        self.grow_mask_atlas_to(device, queue, new_cap)
+    }
+
+    fn grow_mask_atlas_to(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        new_cap: u32,
+    ) -> bool {
+        let Some(atlas) = self.mask_atlas.as_mut() else {
+            return false;
+        };
         let old_cap = atlas.capacity;
-        let new_cap = old_cap.saturating_add(MASK_GROW_STEP).min(max_layers);
         if new_cap <= old_cap {
             return false;
         }
@@ -2679,11 +2749,15 @@ impl GpuTilePool {
         scratch: Option<&dyn ScratchBackend>,
     ) -> Result<u32, String> {
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         if let Some(atlas) = self.mask_atlas.as_mut() {
             if let Some(&slot) = atlas.key_to_slot.get(&key) {
                 let rec = &mut atlas.slots[slot as usize];
                 rec.last_access_seq = seq;
                 rec.ref_bit = true;
+                if gen != 0 {
+                    rec.in_flight_gen = gen;
+                }
                 if rec.version == tile.version {
                     return Ok(slot);
                 }
@@ -2738,6 +2812,7 @@ impl GpuTilePool {
         version: u64,
     ) -> u32 {
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         let cap = self.mask_desired_capacity;
         let atlas_id = &mut self.atlas_id;
         let atlas = self.mask_atlas.get_or_insert_with(|| {
@@ -2750,6 +2825,9 @@ impl GpuTilePool {
             rec.version = version;
             rec.last_access_seq = seq;
             rec.ref_bit = true;
+            if gen != 0 {
+                rec.in_flight_gen = gen;
+            }
             return existing;
         }
         if let Some(free_idx) = pop_free_slot(&atlas.slots, &mut atlas.free_slots) {
@@ -2757,6 +2835,8 @@ impl GpuTilePool {
             rec.key = Some(key);
             rec.solid_color = None;
             rec.version = version;
+            rec.pin_count = 0;
+            rec.in_flight_gen = gen;
             rec.last_access_seq = seq;
             rec.ref_bit = true;
             atlas.key_to_slot.insert(key, free_idx as u32);
@@ -2770,6 +2850,8 @@ impl GpuTilePool {
                 rec.key = Some(key);
                 rec.solid_color = None;
                 rec.version = version;
+                rec.pin_count = 0;
+                rec.in_flight_gen = gen;
                 rec.last_access_seq = seq;
                 rec.ref_bit = true;
                 atlas.key_to_slot.insert(key, free_idx as u32);
@@ -2777,9 +2859,9 @@ impl GpuTilePool {
             }
         }
         let atlas = self.mask_atlas.as_mut().expect("mask atlas exists");
-        let victim = match select_clock_victim(&mut atlas.slots, &mut atlas.clock_hand, 0) {
+        let victim = match select_clock_victim(&mut atlas.slots, &mut atlas.clock_hand, gen) {
             Some(v) => v,
-            None => select_oldest_pinned_fallback(&atlas.slots, 0),
+            None => select_oldest_pinned_fallback(&atlas.slots, gen),
         };
         if let Some(old) = atlas.slots[victim].key.take() {
             atlas.key_to_slot.remove(&old);
@@ -2788,6 +2870,8 @@ impl GpuTilePool {
         rec.key = Some(key);
         rec.solid_color = None;
         rec.version = version;
+        rec.pin_count = 0;
+        rec.in_flight_gen = gen;
         rec.last_access_seq = seq;
         rec.ref_bit = true;
         atlas.key_to_slot.insert(key, victim as u32);

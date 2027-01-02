@@ -2437,3 +2437,320 @@ fn test_gpu_selection_transform_affects_both_layer_and_linked_mask() {
     assert_eq!(read_mask_pixel(&doc, &lid, 40, 40), 0, "unlinked mask stayed fixed");
     assert_eq!(read_mask_pixel(&doc, &lid, 160, 140), 255, "unlinked mask did not move");
 }
+
+#[test]
+fn test_gpu_liquify_mask_tight_pool_no_tile_eviction_erasure() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 512, 1536, 1280) else {
+        return;
+    };
+    // Cap mask atlas strictly at 16 slots while populating 30 (6×5) distinct mask tiles
+    // — mirroring a 4K canvas (135 tiles) under the default Balanced VRAM preset (128 mask slots).
+    renderer.tile_pool_mut().set_mask_max_capacity_for_test(16);
+
+    let mut doc = make_doc("liq-mask-tight-pool", 1536, 1280, "white");
+    let lid = doc.active_layer_id.clone().unwrap();
+    fill_layer_rect(&mut doc, &lid, 0, 0, 1536, 1280, [0, 220, 120, 255]);
+    doc.add_layer_mask(&lid, 255, false).unwrap();
+
+    // Populate all 30 tiles (6×5) with non-default mask data so every tile resides in `mask_tiles`.
+    for ty in 0..5i32 {
+        for tx in 0..6i32 {
+            let mut mask8 = vec![255u8; TILE_SIZE * TILE_SIZE];
+            // Distinct non-default dot on every tile
+            mask8[10 * TILE_SIZE + 10] = 0;
+            if tx == 1 && ty == 1 {
+                // Target tile (1, 1) = doc [256..512, 256..512]:
+                // carve a crisp `0` cutout ("arrow") in the bottom-right corner [144..234, 144..234]
+                // = doc [400..490, 400..490].
+                for y in 144..234 {
+                    for x in 144..234 {
+                        mask8[y * TILE_SIZE + x] = 0;
+                    }
+                }
+            }
+            let td = TileData::from_raw_auto_compact(
+                TileFormat::Grayscale8Bit,
+                TileKind::Mask,
+                mask8,
+            );
+            doc.layer_mut(&lid)
+                .unwrap()
+                .grid
+                .mask_tiles
+                .insert(TileCoord::new(tx, ty), Arc::new(td));
+        }
+    }
+    doc.layer_mut(&lid).unwrap().grid.bump_mask_version();
+    assert_eq!(doc.layer(&lid).unwrap().grid.mask_tiles.len(), 30);
+
+    // Move Liquify into the TOP-LEFT corner of tile (1, 1) at (270, 270) -> (285, 285), radius=40.
+    // The brush stops at x <= 325, y <= 325 — 75 px away from the cutout at [400..490, 400..490].
+    renderer
+        .liquify_begin_with_target(&doc, false, Some(&[lid.clone()]), true)
+        .unwrap();
+    renderer
+        .liquify_step(
+            &doc,
+            None,
+            LiquifyStepParams {
+                from_x: 270.0,
+                from_y: 270.0,
+                to_x: 285.0,
+                to_y: 285.0,
+                pressure: 1.0,
+                settings: LiquifySettings {
+                    mode: LiquifyMode::Push,
+                    size: 80.0,
+                    strength: 0.9,
+                    hardness: 0.7,
+                    use_pressure: false,
+                    multi_layer: false,
+                },
+            },
+        )
+        .unwrap();
+
+    // 1. Live preview BEFORE commit: viewport (512×512) centered on tile (1, 1) = doc (384, 384).
+    //    `screen = (doc - doc_size * 0.5) * zoom + pan`, so for doc 1536×1280 (center 768, 640):
+    //    pan_x = 256 + (768 - 384) = 640.0, pan_y = 256 + (640 - 384) = 512.0.
+    //    Then doc (445, 445) -> viewport (317, 317) (inside cutout -> WHITE),
+    //    and  doc (350, 445) -> viewport (222, 317) (outside cutout -> GREEN).
+    let cfg = CompositorDisplayConfig::default();
+    let cam = CameraState {
+        pan_x: 640.0,
+        pan_y: 512.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 512,
+        height_px: 512,
+        dpr: 1.0,
+    };
+    let cursor = CursorConfig::default();
+    renderer.render_document_frame(&doc, None, &cfg, &vp, &cam, &[], false, false, &cursor, None, true);
+    let (rw, _rh, rgba_live) = renderer.readback_headless_rgba8().unwrap();
+    let idx_cutout = (317 * rw as usize + 317) * 4;
+    assert!(
+        rgba_live[idx_cutout] > 235
+            && rgba_live[idx_cutout + 1] > 235
+            && rgba_live[idx_cutout + 2] > 235,
+        "Live Liquify preview must preserve untouched cutout inside tile (1,1) under tight mask pool: got {:?}",
+        &rgba_live[idx_cutout..idx_cutout + 4]
+    );
+    let idx_revealed = (317 * rw as usize + 222) * 4;
+    assert!(
+        rgba_live[idx_revealed] < 25 && rgba_live[idx_revealed + 1] > 200,
+        "Revealed area beside cutout in tile (1,1) must remain green: got {:?}",
+        &rgba_live[idx_revealed..idx_revealed + 4]
+    );
+
+    // 2. Commit and verify CPU mask tiles are bit-exact in the untouched corner and zero pins leaked.
+    renderer.liquify_commit(&mut doc, None).unwrap();
+    assert_eq!(read_mask_pixel(&doc, &lid, 445, 445), 0);
+    assert_eq!(read_mask_pixel(&doc, &lid, 410, 410), 0);
+    assert_eq!(read_mask_pixel(&doc, &lid, 480, 480), 0);
+    assert_eq!(
+        renderer.tile_pool().unpinned_mask_slots(),
+        renderer.tile_pool().mask_slot_limit(),
+        "No mask slots should remain pinned after Liquify commit"
+    );
+}
+
+#[test]
+fn test_gpu_liquify_raster_tight_pool_no_tile_eviction_erasure() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some((device, queue)) = make_headless_wgpu_device() else {
+        return;
+    };
+    // 16-slot color pool (4 MiB) with 30 (6×5) non-solid painted raster tiles.
+    let mut pool = GpuTilePool::new(&device, 16 * 256 * 1024);
+    assert_eq!(pool.max_grow_capacity(), 16);
+
+    let mut doc = make_doc("liq-raster-tight-pool", 1536, 1280, "transparent");
+    let lid = doc.active_layer_id.clone().unwrap();
+
+    for ty in 0..5i32 {
+        for tx in 0..6i32 {
+            let mut rgba = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+            // Non-solid per-tile pattern so SolidColor dedup doesn't collapse tiles onto 1 slot.
+            for y in 0..16 {
+                for x in 0..16 {
+                    let i = (y * TILE_SIZE + x) * 4;
+                    rgba[i] = ((tx * 37 + 40) & 0xFF) as u8;
+                    rgba[i + 1] = ((ty * 43 + 40) & 0xFF) as u8;
+                    rgba[i + 2] = 200;
+                    rgba[i + 3] = 255;
+                }
+            }
+            if tx == 1 && ty == 1 {
+                // Blue block in top-left corner [4..28, 4..28] -> doc [260..284, 260..284]
+                for y in 4..28 {
+                    for x in 4..28 {
+                        let i = (y * TILE_SIZE + x) * 4;
+                        rgba[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+                    }
+                }
+                // Crisp RED block in untouched bottom-right corner [144..234, 144..234] -> doc [400..490, 400..490]
+                for y in 144..234 {
+                    for x in 144..234 {
+                        let i = (y * TILE_SIZE + x) * 4;
+                        rgba[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+                    }
+                }
+            }
+            let td = TileData::from_raw_auto_compact(
+                TileFormat::Color32Bit,
+                TileKind::Raster,
+                rgba,
+            );
+            doc.layer_mut(&lid)
+                .unwrap()
+                .grid
+                .tiles
+                .insert(TileCoord::new(tx, ty), Arc::new(td));
+        }
+    }
+    assert_eq!(doc.layer(&lid).unwrap().grid.tiles.len(), 30);
+
+    let mut eng = GpuLiquifyEngine::new(&device);
+    eng.begin_session(&device, &doc, false, Some(&[lid.clone()]))
+        .unwrap();
+    eng.apply_step(
+        &device,
+        &queue,
+        &mut pool,
+        &doc,
+        None,
+        None,
+        LiquifyStepParams {
+            from_x: 270.0,
+            from_y: 270.0,
+            to_x: 295.0,
+            to_y: 295.0,
+            pressure: 1.0,
+            settings: LiquifySettings {
+                mode: LiquifyMode::Push,
+                size: 80.0,
+                strength: 0.95,
+                hardness: 0.7,
+                use_pressure: false,
+                multi_layer: false,
+            },
+        },
+    )
+    .unwrap();
+    eng.commit_session(&device, &queue, &mut pool, &mut doc, None)
+        .unwrap();
+
+    // Untouched bottom-right red block must remain bit-exact [255, 0, 0, 255].
+    assert_eq!(
+        read_pixel(&doc, &lid, 445, 445),
+        [255, 0, 0, 255],
+        "Untouched raster pixels in tile (1,1) must survive tight-pool Liquify without eviction erasure"
+    );
+    assert_eq!(read_pixel(&doc, &lid, 410, 410), [255, 0, 0, 255]);
+    // Pushed blue pixels in top-left must actually have moved toward (290, 290).
+    let moved_blue = (284..308)
+        .filter(|&x| read_pixel(&doc, &lid, x, x)[2] > 150)
+        .count();
+    assert!(
+        moved_blue >= 3,
+        "Liquify Push should still warp touched pixels: moved_blue={moved_blue}"
+    );
+    assert_eq!(
+        pool.unpinned_slot_count(),
+        pool.capacity(),
+        "No color slots should remain pinned after Liquify commit"
+    );
+}
+
+#[test]
+fn test_gpu_liquify_unlinked_mask_live_preview_survives_mask_eviction() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(256, 256, 256, 256) else {
+        return;
+    };
+
+    let mut doc = make_doc("liq-unlinked-mask-evict", 256, 256, "white");
+    let lid = doc.active_layer_id.clone().unwrap();
+    fill_layer_rect(&mut doc, &lid, 0, 0, 256, 256, [0, 230, 0, 255]);
+    // Reveal-all (255) UNLINKED mask with a `0` cutout at [140..220, 140..220].
+    doc.add_layer_mask(&lid, 255, false).unwrap();
+    doc.layer_mut(&lid).unwrap().meta.mask_linked = Some(false);
+    doc.layer_mut(&lid)
+        .unwrap()
+        .grid
+        .write_mask8_rect(&vec![0u8; 80 * 80], RectI32::new(140, 140, 80, 80), None)
+        .unwrap();
+
+    // Begin live Liquify on the raster layer only (`target_mask = false`, mask unlinked).
+    renderer
+        .liquify_begin_with_target(&doc, false, Some(&[lid.clone()]), false)
+        .unwrap();
+    renderer
+        .liquify_step(
+            &doc,
+            None,
+            LiquifyStepParams {
+                from_x: 40.0,
+                from_y: 40.0,
+                to_x: 70.0,
+                to_y: 70.0,
+                pressure: 1.0,
+                settings: LiquifySettings {
+                    mode: LiquifyMode::Push,
+                    size: 60.0,
+                    strength: 0.9,
+                    hardness: 0.7,
+                    use_pressure: false,
+                    multi_layer: false,
+                },
+            },
+        )
+        .unwrap();
+
+    // Evict ALL cached GPU tiles & mask tiles right before rendering the live Liquify frame!
+    renderer.tile_pool_mut().flush_all();
+    renderer.invalidate_compositor_cache();
+
+    let cfg = CompositorDisplayConfig::default();
+    let cam = CameraState {
+        pan_x: 128.0,
+        pan_y: 128.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 256,
+        height_px: 256,
+        dpr: 1.0,
+    };
+    let cursor = CursorConfig::default();
+    renderer.render_document_frame(&doc, None, &cfg, &vp, &cam, &[], false, false, &cursor, None, true);
+    let (rw, _rh, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+    // (180, 180) is inside the unlinked `0` mask cutout -> MUST render WHITE, not GREEN!
+    let idx_cutout = (180 * rw as usize + 180) * 4;
+    assert!(
+        rgba[idx_cutout] > 235 && rgba[idx_cutout + 1] > 235 && rgba[idx_cutout + 2] > 235,
+        "Evicted unlinked mask must be re-uploaded for live Liquify preview (expected white cutout, got {:?})",
+        &rgba[idx_cutout..idx_cutout + 4]
+    );
+    // (100, 180) is outside the cutout -> MUST render GREEN!
+    let idx_green = (180 * rw as usize + 100) * 4;
+    assert!(
+        rgba[idx_green] < 25 && rgba[idx_green + 1] > 210 && rgba[idx_green + 2] < 25,
+        "Revealed area outside unlinked cutout must stay green (got {:?})",
+        &rgba[idx_green..idx_green + 4]
+    );
+}

@@ -9056,6 +9056,7 @@ fn render_layer_raw_tiles(
             None,
             0,
             false,
+            None,
             false,
             scissor,
         );
@@ -9904,10 +9905,213 @@ fn render_raster_layer_tiles_direct(
                     outer_clip,
                     mask_mode,
                     use_sparse_mask,
+                    liquify_mask_override.map(|(v, m, _)| (v, m)),
                     source_atop,
                     scissor,
                 );
             }
+        }
+
+        // Draw live warped RG16F-displaced tiles directly in-stack with full blend modes/masks/clipping!
+        let mask_default = layer.grid.mask_default_value as f32 / 255.0;
+        let doc_key = ctx.tile_pool.intern_doc(&ctx.doc.id);
+        let layer_key = ctx.tile_pool.intern_layer(&layer.meta.id);
+        let warped_mask_map_opt = match (use_sparse_mask, liquify_mask_override) {
+            (true, Some((_, wmm, _))) => Some(wmm),
+            _ => None,
+        };
+        let lookup_warped = |coord: TileCoord, dx: i32, dy: i32| -> i32 {
+            warped_map
+                .get(&TileCoord::new(coord.tx + dx, coord.ty + dy))
+                .map(|&s| s as i32)
+                .unwrap_or(-2)
+        };
+
+        if use_sparse_mask && warped_mask_map_opt.is_none() {
+            // Unlinked raster mask during live Liquify: ensure mask tiles (and ±1 neighbors)
+            // are uploaded & pinned in `ctx.tile_pool.mask_atlas` rather than silently falling
+            // back to `-1` (`mask_default`) on eviction.
+            let mut warped_coords: Vec<(TileCoord, u32)> =
+                warped_map.iter().map(|(&c, &s)| (c, s)).collect();
+            warped_coords.sort_unstable_by_key(|(c, _)| (c.ty, c.tx));
+            let max_doc_tx =
+                (ctx.doc.dimensions.width.max(1) as i32 - 1).div_euclid(TILE_SIZE as i32);
+            let max_doc_ty =
+                (ctx.doc.dimensions.height.max(1) as i32 - 1).div_euclid(TILE_SIZE as i32);
+            let slot_limit = ctx.tile_pool.mask_slot_limit().max(1);
+            let mut start = 0usize;
+            while start < warped_coords.len() {
+                let mut needed: HashSet<TileCoord> = HashSet::new();
+                let mut end = start;
+                while let Some(&(coord, _)) = warped_coords.get(end) {
+                    let mut missing: Vec<TileCoord> = Vec::new();
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let nc = TileCoord::new(coord.tx + dx, coord.ty + dy);
+                            if layer.grid.mask_tiles.contains_key(&nc) && !needed.contains(&nc) {
+                                missing.push(nc);
+                            }
+                        }
+                    }
+                    if end > start && needed.len() + missing.len() > slot_limit {
+                        break;
+                    }
+                    if needed.len() + missing.len() > slot_limit {
+                        missing.sort_unstable_by_key(|c| {
+                            let dx = (c.tx - coord.tx).abs();
+                            let dy = (c.ty - coord.ty).abs();
+                            (dx.max(dy), dx + dy, c.ty, c.tx)
+                        });
+                        let room = slot_limit.saturating_sub(needed.len());
+                        needed.extend(missing.into_iter().take(room));
+                    } else {
+                        needed.extend(missing);
+                    }
+                    end += 1;
+                }
+                if !needed.is_empty() && ctx.tile_pool.unpinned_mask_slots() < needed.len() {
+                    submit_and_unpin_masks(ctx.device, ctx.queue, ctx.arenas, encoder, ctx.tile_pool);
+                }
+                if !needed.is_empty() {
+                    ctx.tile_pool
+                        .reserve_mask_capacity(ctx.device, ctx.queue, needed.len() as u32);
+                }
+                let mut uploaded_mask_slots: HashMap<TileCoord, i32> =
+                    HashMap::with_capacity(needed.len());
+                for mcoord in needed {
+                    let mkey = GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: layer_key,
+                        lod: 0,
+                        coord: mcoord,
+                    };
+                    if let Some(mask_tile) = layer.grid.mask_tiles.get(&mcoord) {
+                        if let Ok(mslot) = ctx.tile_pool.ensure_mask_uploaded(
+                            ctx.device,
+                            ctx.queue,
+                            mkey,
+                            mask_tile,
+                            ctx.scratch,
+                        ) {
+                            ctx.tile_pool.pin_mask_slot(mslot);
+                            uploaded_mask_slots.insert(mcoord, mslot as i32);
+                        }
+                    }
+                }
+                let lookup_mask_neighbor = |pool: &mut GpuTilePool, tx: i32, ty: i32| -> i32 {
+                    if tx < 0 || ty < 0 || tx > max_doc_tx || ty > max_doc_ty {
+                        return -2;
+                    }
+                    let nc = TileCoord::new(tx, ty);
+                    if let Some(&s) = uploaded_mask_slots.get(&nc) {
+                        return s;
+                    }
+                    if !layer.grid.mask_tiles.contains_key(&nc) {
+                        return -1;
+                    }
+                    pool.get_mask_slot(&GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: layer_key,
+                        lod: 0,
+                        coord: nc,
+                    })
+                    .map(|s| s as i32)
+                    .unwrap_or(-2)
+                };
+                let mut chunk_instances: Vec<TileInstanceGpu> = Vec::with_capacity(end - start);
+                for &(coord, slot) in &warped_coords[start..end] {
+                    let mask_slice = if let Some(&ms) = uploaded_mask_slots.get(&coord) {
+                        ms
+                    } else if layer.grid.mask_tiles.contains_key(&coord) {
+                        ctx.tile_pool
+                            .get_mask_slot(&GpuTileKey {
+                                doc_id: doc_key,
+                                layer_id: layer_key,
+                                lod: 0,
+                                coord,
+                            })
+                            .map(|s| s as i32)
+                            .unwrap_or(-1)
+                    } else {
+                        -1
+                    };
+                    chunk_instances.push(TileInstanceGpu {
+                        tile_origin_doc: [
+                            (coord.tx * TILE_SIZE as i32) as f32,
+                            (coord.ty * TILE_SIZE as i32) as f32,
+                        ],
+                        tile_size_doc: [TILE_SIZE as f32, TILE_SIZE as f32],
+                        atlas_slice: slot as i32,
+                        mask_slice,
+                        mask_default,
+                        _pad: 0.0,
+                        neighbors_cardinal: [
+                            lookup_warped(coord, -1, 0),
+                            lookup_warped(coord, 1, 0),
+                            lookup_warped(coord, 0, -1),
+                            lookup_warped(coord, 0, 1),
+                        ],
+                        neighbors_diag: [
+                            lookup_warped(coord, -1, -1),
+                            lookup_warped(coord, 1, -1),
+                            lookup_warped(coord, -1, 1),
+                            lookup_warped(coord, 1, 1),
+                        ],
+                        mask_neighbors_cardinal: [
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx, coord.ty - 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx, coord.ty + 1),
+                        ],
+                        mask_neighbors_diag: [
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty - 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty - 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty + 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty + 1),
+                        ],
+                    });
+                }
+                if !chunk_instances.is_empty() {
+                    let backdrop_view = if needs_backdrop {
+                        &get_surface(ctx.targets, SurfaceId::BackdropScratch).view
+                    } else {
+                        &ctx.targets.dummy_transparent_rgba16f_view
+                    };
+                    let clip_view = outer_clip
+                        .map(|id| &get_surface(ctx.targets, id).view)
+                        .unwrap_or(&ctx.targets.dummy_white_rgba16f_view);
+                    let (doc_mask_view, _) = if mask_mode == 2 {
+                        ctx.doc_mask_cache
+                            .get_cached_view_with_id(&ctx.doc.id, &layer.meta.id)
+                            .unwrap_or((&ctx.targets.dummy_white_r8_view, 0))
+                    } else {
+                        (&ctx.targets.dummy_white_r8_view, 0)
+                    };
+                    draw_layer_tile_instances_with_atlas(
+                        ctx.device,
+                        ctx.queue,
+                        ctx.pipelines,
+                        ctx.arenas,
+                        ctx.targets,
+                        None,
+                        None,
+                        warped_view,
+                        ctx.tile_pool.mask_atlas_view(),
+                        encoder,
+                        &uniforms,
+                        &chunk_instances,
+                        dst,
+                        backdrop_view,
+                        clip_view,
+                        doc_mask_view,
+                        &tone_views,
+                        source_atop,
+                        scissor,
+                    );
+                }
+                start = end;
+            }
+            return;
         }
 
         let backdrop_view = if needs_backdrop {
@@ -9926,14 +10130,6 @@ fn render_raster_layer_tiles_direct(
             (&ctx.targets.dummy_white_r8_view, 0)
         };
 
-        // Draw live warped RG16F-displaced tiles directly in-stack with full blend modes/masks/clipping!
-        let mask_default = layer.grid.mask_default_value as f32 / 255.0;
-        let doc_key = ctx.tile_pool.intern_doc(&ctx.doc.id);
-        let layer_key = ctx.tile_pool.intern_layer(&layer.meta.id);
-        let warped_mask_map_opt = match (use_sparse_mask, liquify_mask_override) {
-            (true, Some((_, wmm, _))) => Some(wmm),
-            _ => None,
-        };
         let warped_instances: Vec<TileInstanceGpu> = warped_map
             .iter()
             .map(|(&coord, &slot)| {
@@ -9949,26 +10145,8 @@ fn render_raster_layer_tiles_direct(
                         [lm(-1, 0), lm(1, 0), lm(0, -1), lm(0, 1)],
                         [lm(-1, -1), lm(1, -1), lm(-1, 1), lm(1, 1)],
                     )
-                } else if use_sparse_mask {
-                    let ms = ctx
-                        .tile_pool
-                        .get_mask_slot(&GpuTileKey {
-                            doc_id: doc_key,
-                            layer_id: layer_key,
-                            lod: 0,
-                            coord,
-                        })
-                        .map(|s| s as i32)
-                        .unwrap_or(-1);
-                    (ms, [-2; 4], [-2; 4])
                 } else {
                     (-1, [-2; 4], [-2; 4])
-                };
-                let lookup_warped = |dx: i32, dy: i32| -> i32 {
-                    warped_map
-                        .get(&TileCoord::new(coord.tx + dx, coord.ty + dy))
-                        .map(|&s| s as i32)
-                        .unwrap_or(-2)
                 };
                 TileInstanceGpu {
                     tile_origin_doc: [
@@ -9981,16 +10159,16 @@ fn render_raster_layer_tiles_direct(
                     mask_default,
                     _pad: 0.0,
                     neighbors_cardinal: [
-                        lookup_warped(-1, 0),
-                        lookup_warped(1, 0),
-                        lookup_warped(0, -1),
-                        lookup_warped(0, 1),
+                        lookup_warped(coord, -1, 0),
+                        lookup_warped(coord, 1, 0),
+                        lookup_warped(coord, 0, -1),
+                        lookup_warped(coord, 0, 1),
                     ],
                     neighbors_diag: [
-                        lookup_warped(-1, -1),
-                        lookup_warped(1, -1),
-                        lookup_warped(-1, 1),
-                        lookup_warped(1, 1),
+                        lookup_warped(coord, -1, -1),
+                        lookup_warped(coord, 1, -1),
+                        lookup_warped(coord, -1, 1),
+                        lookup_warped(coord, 1, 1),
                     ],
                     mask_neighbors_cardinal: mask_nb_c,
                     mask_neighbors_diag: mask_nb_d,
@@ -10111,6 +10289,7 @@ fn render_raster_layer_tiles_direct(
                 outer_clip,
                 mask_mode,
                 use_sparse_mask,
+                Some((warped_mask_view, warped_mask_map)),
                 source_atop,
                 scissor,
             );
@@ -10154,6 +10333,7 @@ fn render_raster_layer_tiles_direct(
             outer_clip,
             mask_mode,
             use_sparse_mask,
+            None,
             source_atop,
             scissor,
         );
@@ -10181,6 +10361,7 @@ fn render_missing_tile_chunks(
     outer_clip: Option<SurfaceId>,
     mask_mode: u32,
     use_sparse_mask: bool,
+    liquify_mask_override: Option<(&wgpu::TextureView, &HashMap<TileCoord, u32>)>,
     source_atop: bool,
     scissor: ScissorRect,
 ) {
@@ -10230,7 +10411,7 @@ fn render_missing_tile_chunks(
 
         // 2. Upload & pin all tiles (and sparse mask tiles) needed for this chunk.
         let mut chunk_slots: HashMap<TileCoord, i32> = HashMap::with_capacity(chunk.len());
-        let mut chunk_entries: Vec<(TileCoord, i32, i32)> = Vec::with_capacity(chunk.len());
+        let mut chunk_entries: Vec<(TileCoord, i32, i32, bool)> = Vec::with_capacity(chunk.len());
 
         if ctx.view.lod == 0 {
             for &coord in chunk {
@@ -10263,8 +10444,41 @@ fn render_missing_tile_chunks(
                     s as i32
                 };
 
-                let mask_slice = if use_sparse_mask {
-                    if let Some(mask_tile) = layer.grid.mask_tiles.get(&coord) {
+                let (mask_slice, uses_warped_mask) = if use_sparse_mask {
+                    if let Some((_, wmm)) = liquify_mask_override {
+                        if let Some(&ms) = wmm.get(&coord) {
+                            (ms as i32, true)
+                        } else if let Some(mask_tile) = layer.grid.mask_tiles.get(&coord) {
+                            let mkey = GpuTileKey {
+                                doc_id: doc_key,
+                                layer_id: layer_key,
+                                lod: 0,
+                                coord,
+                            };
+                            match ctx.tile_pool.ensure_mask_uploaded(
+                                ctx.device,
+                                ctx.queue,
+                                mkey,
+                                mask_tile,
+                                ctx.scratch,
+                            ) {
+                                Ok(ms) => {
+                                    ctx.tile_pool.pin_mask_slot(ms);
+                                    (ms as i32, false)
+                                }
+                                Err(_) => {
+                                    if mask_default <= 0.001 {
+                                        continue;
+                                    }
+                                    (-1, false)
+                                }
+                            }
+                        } else if mask_default <= 0.001 {
+                            continue;
+                        } else {
+                            (-1, false)
+                        }
+                    } else if let Some(mask_tile) = layer.grid.mask_tiles.get(&coord) {
                         let mkey = GpuTileKey {
                             doc_id: doc_key,
                             layer_id: layer_key,
@@ -10280,26 +10494,26 @@ fn render_missing_tile_chunks(
                         ) {
                             Ok(ms) => {
                                 ctx.tile_pool.pin_mask_slot(ms);
-                                ms as i32
+                                (ms as i32, false)
                             }
                             Err(_) => {
                                 if mask_default <= 0.001 {
                                     continue;
                                 }
-                                -1
+                                (-1, false)
                             }
                         }
                     } else if mask_default <= 0.001 {
                         continue;
                     } else {
-                        -1
+                        (-1, false)
                     }
                 } else {
-                    -1
+                    (-1, false)
                 };
 
                 chunk_slots.insert(coord, atlas_slice);
-                chunk_entries.push((coord, atlas_slice, mask_slice));
+                chunk_entries.push((coord, atlas_slice, mask_slice, uses_warped_mask));
             }
         } else {
             let mono_thresh = layer_mono_mipmap_threshold(layer, ctx.view.color_mode);
@@ -10353,7 +10567,7 @@ fn render_missing_tile_chunks(
                     s as i32
                 };
                 chunk_slots.insert(pcoord, atlas_slice);
-                chunk_entries.push((pcoord, atlas_slice, -1));
+                chunk_entries.push((pcoord, atlas_slice, -1, false));
             }
         }
 
@@ -10363,13 +10577,17 @@ fn render_missing_tile_chunks(
 
         // 3. Protect this chunk's slots as in-flight for the newly created encoder, then build & draw.
         ctx.tile_pool.begin_frame_in_flight();
-        for &(_, atlas_slice, _) in &chunk_entries {
+        for &(_, atlas_slice, mask_slice, uses_warped_mask) in &chunk_entries {
             if atlas_slice >= 0 {
                 ctx.tile_pool.pin_slot(atlas_slice as u32);
+            }
+            if !uses_warped_mask && mask_slice >= 0 {
+                ctx.tile_pool.pin_mask_slot(mask_slice as u32);
             }
         }
 
         let mut chunk_instances = Vec::with_capacity(chunk_entries.len());
+        let mut warped_mask_chunk_instances = Vec::new();
         if ctx.view.lod == 0 {
             let lookup_neighbor = |pool: &mut GpuTilePool, tx: i32, ty: i32| -> i32 {
                 if tx < 0 || ty < 0 || tx > max_doc_tx || ty > max_doc_ty {
@@ -10420,39 +10638,72 @@ fn render_missing_tile_chunks(
                 .unwrap_or(-2)
             };
 
-            for &(coord, atlas_slice, mask_slice) in &chunk_entries {
-                chunk_instances.push(TileInstanceGpu {
-                    tile_origin_doc: [(coord.tx * span) as f32, (coord.ty * span) as f32],
-                    tile_size_doc: [span as f32, span as f32],
-                    atlas_slice,
-                    mask_slice,
-                    mask_default,
-                    _pad: 0.0,
-                    neighbors_cardinal: [
-                        lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty),
-                        lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty),
-                        lookup_neighbor(ctx.tile_pool, coord.tx, coord.ty - 1),
-                        lookup_neighbor(ctx.tile_pool, coord.tx, coord.ty + 1),
-                    ],
-                    neighbors_diag: [
-                        lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty - 1),
-                        lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty - 1),
-                        lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty + 1),
-                        lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty + 1),
-                    ],
-                    mask_neighbors_cardinal: [
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty),
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty),
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx, coord.ty - 1),
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx, coord.ty + 1),
-                    ],
-                    mask_neighbors_diag: [
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty - 1),
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty - 1),
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty + 1),
-                        lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty + 1),
-                    ],
-                });
+            for &(coord, atlas_slice, mask_slice, uses_warped_mask) in &chunk_entries {
+                if uses_warped_mask {
+                    let lm = |dx: i32, dy: i32| -> i32 {
+                        liquify_mask_override
+                            .and_then(|(_, wmm)| {
+                                wmm.get(&TileCoord::new(coord.tx + dx, coord.ty + dy))
+                            })
+                            .map(|&s| s as i32)
+                            .unwrap_or(-2)
+                    };
+                    warped_mask_chunk_instances.push(TileInstanceGpu {
+                        tile_origin_doc: [(coord.tx * span) as f32, (coord.ty * span) as f32],
+                        tile_size_doc: [span as f32, span as f32],
+                        atlas_slice,
+                        mask_slice,
+                        mask_default,
+                        _pad: 0.0,
+                        neighbors_cardinal: [
+                            lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty),
+                            lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty),
+                            lookup_neighbor(ctx.tile_pool, coord.tx, coord.ty - 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx, coord.ty + 1),
+                        ],
+                        neighbors_diag: [
+                            lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty - 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty - 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty + 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty + 1),
+                        ],
+                        mask_neighbors_cardinal: [lm(-1, 0), lm(1, 0), lm(0, -1), lm(0, 1)],
+                        mask_neighbors_diag: [lm(-1, -1), lm(1, -1), lm(-1, 1), lm(1, 1)],
+                    });
+                } else {
+                    chunk_instances.push(TileInstanceGpu {
+                        tile_origin_doc: [(coord.tx * span) as f32, (coord.ty * span) as f32],
+                        tile_size_doc: [span as f32, span as f32],
+                        atlas_slice,
+                        mask_slice,
+                        mask_default,
+                        _pad: 0.0,
+                        neighbors_cardinal: [
+                            lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty),
+                            lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty),
+                            lookup_neighbor(ctx.tile_pool, coord.tx, coord.ty - 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx, coord.ty + 1),
+                        ],
+                        neighbors_diag: [
+                            lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty - 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty - 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty + 1),
+                            lookup_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty + 1),
+                        ],
+                        mask_neighbors_cardinal: [
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx, coord.ty - 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx, coord.ty + 1),
+                        ],
+                        mask_neighbors_diag: [
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty - 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty - 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx - 1, coord.ty + 1),
+                            lookup_mask_neighbor(ctx.tile_pool, coord.tx + 1, coord.ty + 1),
+                        ],
+                    });
+                }
             }
         } else {
             let mono_thresh = layer_mono_mipmap_threshold(layer, ctx.view.color_mode);
@@ -10493,7 +10744,7 @@ fn render_missing_tile_chunks(
                         .unwrap_or(-2)
                 }
             };
-            for &(pcoord, atlas_slice, _) in &chunk_entries {
+            for &(pcoord, atlas_slice, _, _) in &chunk_entries {
                 chunk_instances.push(TileInstanceGpu {
                     tile_origin_doc: [(pcoord.tx * span) as f32, (pcoord.ty * span) as f32],
                     tile_size_doc: [span as f32, span as f32],
@@ -10536,26 +10787,53 @@ fn render_missing_tile_chunks(
         };
         let tile_bg_cache_key = Some((needs_backdrop, outer_clip, doc_mask_view_id));
 
-        draw_layer_tile_instances(
-            ctx.device,
-            ctx.queue,
-            ctx.pipelines,
-            ctx.arenas,
-            ctx.targets,
-            ctx.bg_cache.as_deref_mut(),
-            ctx.tile_pool,
-            encoder,
-            uniforms,
-            &chunk_instances,
-            dst,
-            backdrop_view,
-            clip_view,
-            doc_mask_view,
-            &tone_views,
-            tile_bg_cache_key,
-            source_atop,
-            scissor,
-        );
+        if !chunk_instances.is_empty() {
+            draw_layer_tile_instances(
+                ctx.device,
+                ctx.queue,
+                ctx.pipelines,
+                ctx.arenas,
+                ctx.targets,
+                ctx.bg_cache.as_deref_mut(),
+                ctx.tile_pool,
+                encoder,
+                uniforms,
+                &chunk_instances,
+                dst,
+                backdrop_view,
+                clip_view,
+                doc_mask_view,
+                &tone_views,
+                tile_bg_cache_key,
+                source_atop,
+                scissor,
+            );
+        }
+        if !warped_mask_chunk_instances.is_empty() {
+            if let Some((warped_mask_view, _)) = liquify_mask_override {
+                draw_layer_tile_instances_with_atlas(
+                    ctx.device,
+                    ctx.queue,
+                    ctx.pipelines,
+                    ctx.arenas,
+                    ctx.targets,
+                    None,
+                    None,
+                    ctx.tile_pool.atlas_view(),
+                    warped_mask_view,
+                    encoder,
+                    uniforms,
+                    &warped_mask_chunk_instances,
+                    dst,
+                    backdrop_view,
+                    clip_view,
+                    doc_mask_view,
+                    &tone_views,
+                    source_atop,
+                    scissor,
+                );
+            }
+        }
     }
 }
 

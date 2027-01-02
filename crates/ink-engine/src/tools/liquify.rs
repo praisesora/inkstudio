@@ -921,6 +921,10 @@ pub struct GpuLiquifyEngine {
     doc_height: u32,
     layers: Vec<LayerWarpState>,
     last_step_instant: Option<Instant>,
+    /// Conservative upper bound on the maximum `|dx|` / `|dy|` displacement (in document pixels)
+    /// accumulated anywhere in the active session's displacement field. Used to bound which base
+    /// source tiles are reachable from a target tile so Liquify never pins an entire 4K layer.
+    max_abs_disp: f32,
     pub total_steps_dispatched: u64,
 }
 
@@ -943,6 +947,7 @@ impl GpuLiquifyEngine {
             doc_height: 1,
             layers: Vec::new(),
             last_step_instant: None,
+            max_abs_disp: 0.0,
             total_steps_dispatched: 0,
         }
     }
@@ -1428,6 +1433,84 @@ impl GpuLiquifyEngine {
         ([min_tx, min_ty, grid_w, grid_h], grid)
     }
 
+    /// Collects existing source tile coords within `±pad_tiles` (Chebyshev) of `target`,
+    /// capped to `slot_limit` prioritizing the target tile itself and closest rings.
+    fn collect_reachable_source_coords<T, S: std::hash::BuildHasher>(
+        target: TileCoord,
+        source_map: &HashMap<TileCoord, T, S>,
+        pad_tiles: i32,
+        slot_limit: usize,
+    ) -> Vec<TileCoord> {
+        let cap = slot_limit.max(1);
+        let pad = pad_tiles.max(0);
+        let side = (pad as usize).saturating_mul(2).saturating_add(1);
+        let box_area = side.saturating_mul(side);
+        let mut coords = Vec::new();
+        if box_area <= source_map.len() {
+            for dy in -pad..=pad {
+                for dx in -pad..=pad {
+                    let c = TileCoord::new(target.tx + dx, target.ty + dy);
+                    if source_map.contains_key(&c) {
+                        coords.push(c);
+                    }
+                }
+            }
+        } else {
+            for &c in source_map.keys() {
+                if (c.tx - target.tx).abs() <= pad && (c.ty - target.ty).abs() <= pad {
+                    coords.push(c);
+                }
+            }
+        }
+        if coords.len() > cap {
+            coords.sort_unstable_by_key(|c| {
+                let dx = (c.tx - target.tx).abs();
+                let dy = (c.ty - target.ty).abs();
+                (dx.max(dy), dx + dy, c.ty, c.tx)
+            });
+            coords.truncate(cap);
+        }
+        coords
+    }
+
+    /// Partitions `targets` into spatial chunks whose reachable source tiles fit strictly within
+    /// `slot_limit` (guaranteeing zero pinned-slot eviction during Liquify warp/commit submits).
+    /// Returns `(target_indices, deduplicated_source_coords)` per chunk.
+    fn plan_source_chunks<T, S: std::hash::BuildHasher>(
+        targets: &[TileCoord],
+        source_map: &HashMap<TileCoord, T, S>,
+        pad_tiles: i32,
+        slot_limit: usize,
+    ) -> Vec<(Vec<usize>, Vec<TileCoord>)> {
+        let cap = slot_limit.max(1);
+        let mut chunks: Vec<(Vec<usize>, Vec<TileCoord>)> = Vec::new();
+        let mut cur_indices: Vec<usize> = Vec::new();
+        let mut cur_sources: HashSet<TileCoord> = HashSet::new();
+
+        for (idx, &t) in targets.iter().enumerate() {
+            let t_sources = Self::collect_reachable_source_coords(t, source_map, pad_tiles, cap);
+            let added = t_sources
+                .iter()
+                .filter(|c| !cur_sources.contains(*c))
+                .count();
+            if !cur_indices.is_empty() && cur_sources.len() + added > cap {
+                let mut src_vec: Vec<TileCoord> = cur_sources.drain().collect();
+                src_vec.sort_unstable_by_key(|c| (c.ty, c.tx));
+                chunks.push((std::mem::take(&mut cur_indices), src_vec));
+            }
+            cur_indices.push(idx);
+            cur_sources.extend(t_sources);
+        }
+
+        if !cur_indices.is_empty() {
+            let mut src_vec: Vec<TileCoord> = cur_sources.drain().collect();
+            src_vec.sort_unstable_by_key(|c| (c.ty, c.tx));
+            chunks.push((cur_indices, src_vec));
+        }
+
+        chunks
+    }
+
     fn alloc_disp_atlas(device: &wgpu::Device, cap: u32) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
         let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
@@ -1615,6 +1698,7 @@ impl GpuLiquifyEngine {
             })
             .collect();
         self.last_step_instant = None;
+        self.max_abs_disp = 0.0;
         self.hold = Some(crate::collab::LayerHold::new(&doc.id, target_ids.clone()));
         self.active = true;
         Ok(target_ids)
@@ -1721,6 +1805,24 @@ impl GpuLiquifyEngine {
             (subs, 1.0f32)
         };
         self.last_step_instant = Some(Instant::now());
+
+        let strength = step.settings.strength.clamp(0.01, 1.0);
+        let total_rate = sub_rate_scale * substeps as f32;
+        let step_disp_bound = match step.settings.mode {
+            LiquifyMode::Push => dist * strength * eff_pressure * 0.85,
+            LiquifyMode::PushLeft | LiquifyMode::PushRight => dist * strength * eff_pressure * 0.75,
+            LiquifyMode::Expand | LiquifyMode::Pinch => {
+                radius * 0.14 * strength * eff_pressure * total_rate
+            }
+            LiquifyMode::TwirlCw | LiquifyMode::TwirlCcw => {
+                radius * 0.32 * strength * eff_pressure * total_rate
+            }
+            LiquifyMode::Reconstruct => 0.0,
+        };
+        let max_doc_dim = self.doc_width.max(self.doc_height) as f32;
+        self.max_abs_disp = (self.max_abs_disp + step_disp_bound).min(max_doc_dim);
+        // Include +2px for the 4×4 Catmull-Rom bicubic kernel so border samples stay seamless.
+        let pad_tiles = ((self.max_abs_disp + 2.0) / TILE_SIZE as f32).ceil() as i32;
 
         let active_sel = selection.filter(|s| s.is_active());
         let sel_default = active_sel.map(|s| s.default_alpha_f32()).unwrap_or(1.0);
@@ -1946,198 +2048,208 @@ impl GpuLiquifyEngine {
             let layer_key = tile_pool.intern_layer(&ls.layer_id);
 
             if ls.warp_raster {
-                let mut base_entries: Vec<(TileCoord, i32)> =
-                    Vec::with_capacity(layer_node.grid.tiles.len());
-                let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(layer_node.grid.tiles.len());
-                tile_pool.reserve_color_capacity(
-                    device,
-                    queue,
-                    layer_node.grid.tiles.len() as u32,
+                let pinned_color = tile_pool
+                    .capacity()
+                    .saturating_sub(tile_pool.unpinned_slot_count())
+                    as usize;
+                let color_slot_limit = (tile_pool.max_grow_capacity() as usize)
+                    .saturating_sub(pinned_color)
+                    .max(1);
+                let chunks = Self::plan_source_chunks(
+                    &touched_coords,
+                    &layer_node.grid.tiles,
+                    pad_tiles,
+                    color_slot_limit,
                 );
-                for (&c, tile_arc) in &layer_node.grid.tiles {
-                    let key = GpuTileKey {
-                        doc_id: doc_key,
-                        layer_id: layer_key,
-                        lod: 0,
-                        coord: c,
-                    };
-                    if let Ok(base_slot) =
-                        tile_pool.ensure_tile_uploaded_growable(device, queue, key, tile_arc, scratch)
-                    {
-                        tile_pool.pin_slot(base_slot);
-                        pinned_base_slots.push(base_slot);
-                        base_entries.push((c, base_slot as i32));
+                for (chunk_target_indices, chunk_sources) in chunks {
+                    let mut base_entries: Vec<(TileCoord, i32)> =
+                        Vec::with_capacity(chunk_sources.len());
+                    let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(chunk_sources.len());
+                    tile_pool.reserve_color_capacity(device, queue, chunk_sources.len() as u32);
+                    let mut upload_err: Option<String> = None;
+                    for &c in &chunk_sources {
+                        let Some(tile_arc) = layer_node.grid.tiles.get(&c) else {
+                            continue;
+                        };
+                        let key = GpuTileKey {
+                            doc_id: doc_key,
+                            layer_id: layer_key,
+                            lod: 0,
+                            coord: c,
+                        };
+                        match tile_pool.ensure_tile_uploaded_growable(
+                            device, queue, key, tile_arc, scratch,
+                        ) {
+                            Ok(base_slot) => {
+                                tile_pool.pin_slot(base_slot);
+                                pinned_base_slots.push(base_slot);
+                                base_entries.push((c, base_slot as i32));
+                            }
+                            Err(e) => {
+                                upload_err = Some(e);
+                                break;
+                            }
+                        }
                     }
-                }
-                let (base_grid_info, base_grid_data) = Self::build_dense_tile_grid(&base_entries);
-                if base_grid_data.len() > gpu.base_grid_cap {
-                    gpu.base_grid_cap = base_grid_data
-                        .len()
-                        .next_power_of_two()
-                        .max(INITIAL_TILE_GRID_CAP);
-                    gpu.base_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("ink-liquify-base-tile-grid"),
-                        size: (gpu.base_grid_cap * std::mem::size_of::<i32>()) as u64,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                }
-                queue.write_buffer(&gpu.base_grid_buf, 0, bytemuck::cast_slice(&base_grid_data));
-
-                let mut warp_dst_slots: Vec<u32> = Vec::with_capacity(touched_coords.len());
-                let mut warp_bytes = vec![0u8; touched_coords.len() * stride];
-                for &coord in touched_coords.iter() {
-                    let Some(dst_slot) = ls.get_or_alloc(device, queue, coord) else {
-                        continue;
-                    };
-                    ls.before_tiles
-                        .entry(coord)
-                        .or_insert_with(|| layer_node.grid.tiles.get(&coord).cloned());
-                    let i = warp_dst_slots.len();
-                    warp_dst_slots.push(dst_slot);
-                    let disp_slot = self
-                        .disp_coord_to_slot
-                        .get(&coord)
-                        .map(|&s| s as f32)
-                        .unwrap_or(-1.0);
-                    let wu = WarpUniforms {
-                        tile_info: [
-                            (coord.tx * TILE_SIZE as i32) as f32,
-                            (coord.ty * TILE_SIZE as i32) as f32,
-                            disp_slot,
-                            0.0,
-                        ],
-                        doc_out: [doc_w as f32, doc_h as f32, 0.0, 0.0],
-                        grid_info: base_grid_info,
-                    };
-                    let src = bytemuck::bytes_of(&wu);
-                    warp_bytes[i * stride..i * stride + src.len()].copy_from_slice(src);
-                }
-                queue.write_buffer(&gpu.warp_uniform_buf, 0, &warp_bytes);
-
-                let warp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ink-liquify-warp-bg"),
-                    layout: &gpu.warp_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &gpu.warp_uniform_buf,
-                                offset: 0,
-                                size: NonZeroU64::new(std::mem::size_of::<WarpUniforms>() as u64),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(tile_pool.atlas_view()),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&gpu.disp_atlas_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: gpu.base_grid_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&gpu.warp_scratch_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: gpu.readback_storage_buf.as_entire_binding(),
-                        },
-                    ],
-                });
-
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("ink-liquify-step-batch-enc"),
-                });
-                if !disp_encoded {
-                    encode_disp_passes(&mut enc);
-                    disp_encoded = true;
-                }
-                for (i, &dst_slot) in warp_dst_slots.iter().enumerate() {
-                    let dyn_off = (i as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
-                    {
-                        let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-liquify-warp-pass"),
-                            timestamp_writes: None,
+                    if let Some(e) = upload_err {
+                        for s in pinned_base_slots {
+                            tile_pool.unpin_slot(s);
+                        }
+                        return Err(e);
+                    }
+                    let (base_grid_info, base_grid_data) =
+                        Self::build_dense_tile_grid(&base_entries);
+                    if base_grid_data.len() > gpu.base_grid_cap {
+                        gpu.base_grid_cap = base_grid_data
+                            .len()
+                            .next_power_of_two()
+                            .max(INITIAL_TILE_GRID_CAP);
+                        gpu.base_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("ink-liquify-base-tile-grid"),
+                            size: (gpu.base_grid_cap * std::mem::size_of::<i32>()) as u64,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
                         });
-                        cp.set_pipeline(&gpu.warp_pipe);
-                        cp.set_bind_group(0, &warp_bg, &[dyn_off]);
-                        cp.dispatch_workgroups(16, 16, 1);
                     }
-                    enc.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &gpu.warp_scratch_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &ls.warped_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: dst_slot,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: TILE_SIZE as u32,
-                            height: TILE_SIZE as u32,
-                            depth_or_array_layers: 1,
-                        },
+                    queue.write_buffer(
+                        &gpu.base_grid_buf,
+                        0,
+                        bytemuck::cast_slice(&base_grid_data),
                     );
-                }
-                queue.submit(Some(enc.finish()));
-                for s in pinned_base_slots {
-                    tile_pool.unpin_slot(s);
+
+                    let mut warp_dst_slots: Vec<u32> =
+                        Vec::with_capacity(chunk_target_indices.len());
+                    let mut warp_bytes = vec![0u8; chunk_target_indices.len() * stride];
+                    for &t_idx in &chunk_target_indices {
+                        let coord = touched_coords[t_idx];
+                        let Some(dst_slot) = ls.get_or_alloc(device, queue, coord) else {
+                            continue;
+                        };
+                        ls.before_tiles
+                            .entry(coord)
+                            .or_insert_with(|| layer_node.grid.tiles.get(&coord).cloned());
+                        let i = warp_dst_slots.len();
+                        warp_dst_slots.push(dst_slot);
+                        let disp_slot = self
+                            .disp_coord_to_slot
+                            .get(&coord)
+                            .map(|&s| s as f32)
+                            .unwrap_or(-1.0);
+                        let wu = WarpUniforms {
+                            tile_info: [
+                                (coord.tx * TILE_SIZE as i32) as f32,
+                                (coord.ty * TILE_SIZE as i32) as f32,
+                                disp_slot,
+                                0.0,
+                            ],
+                            doc_out: [doc_w as f32, doc_h as f32, 0.0, 0.0],
+                            grid_info: base_grid_info,
+                        };
+                        let src = bytemuck::bytes_of(&wu);
+                        warp_bytes[i * stride..i * stride + src.len()].copy_from_slice(src);
+                    }
+                    if !warp_dst_slots.is_empty() {
+                        queue.write_buffer(
+                            &gpu.warp_uniform_buf,
+                            0,
+                            &warp_bytes[..warp_dst_slots.len() * stride],
+                        );
+
+                        let warp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ink-liquify-warp-bg"),
+                            layout: &gpu.warp_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &gpu.warp_uniform_buf,
+                                        offset: 0,
+                                        size: NonZeroU64::new(
+                                            std::mem::size_of::<WarpUniforms>() as u64,
+                                        ),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        tile_pool.atlas_view(),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &gpu.disp_atlas_view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: gpu.base_grid_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &gpu.warp_scratch_view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: gpu.readback_storage_buf.as_entire_binding(),
+                                },
+                            ],
+                        });
+
+                        let mut enc =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("ink-liquify-step-batch-enc"),
+                            });
+                        if !disp_encoded {
+                            encode_disp_passes(&mut enc);
+                            disp_encoded = true;
+                        }
+                        for (i, &dst_slot) in warp_dst_slots.iter().enumerate() {
+                            let dyn_off = (i as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
+                            {
+                                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("ink-liquify-warp-pass"),
+                                    timestamp_writes: None,
+                                });
+                                cp.set_pipeline(&gpu.warp_pipe);
+                                cp.set_bind_group(0, &warp_bg, &[dyn_off]);
+                                cp.dispatch_workgroups(16, 16, 1);
+                            }
+                            enc.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &gpu.warp_scratch_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &ls.warped_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: 0,
+                                        y: 0,
+                                        z: dst_slot,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: TILE_SIZE as u32,
+                                    height: TILE_SIZE as u32,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+                        queue.submit(Some(enc.finish()));
+                    }
+                    for s in pinned_base_slots {
+                        tile_pool.unpin_slot(s);
+                    }
                 }
             }
 
             if ls.warp_mask {
-                let mut base_mask_entries: Vec<(TileCoord, i32)> =
-                    Vec::with_capacity(layer_node.grid.mask_tiles.len());
-                let mut pinned_mask_slots: Vec<u32> =
-                    Vec::with_capacity(layer_node.grid.mask_tiles.len());
-                for (&c, mask_arc) in &layer_node.grid.mask_tiles {
-                    let mkey = GpuTileKey {
-                        doc_id: doc_key,
-                        layer_id: layer_key,
-                        lod: 0,
-                        coord: c,
-                    };
-                    if let Ok(mslot) =
-                        tile_pool.ensure_mask_uploaded(device, queue, mkey, mask_arc, scratch)
-                    {
-                        tile_pool.pin_mask_slot(mslot);
-                        pinned_mask_slots.push(mslot);
-                        base_mask_entries.push((c, mslot as i32));
-                    }
-                }
-                let (mask_grid_info, mask_grid_data) =
-                    Self::build_dense_tile_grid(&base_mask_entries);
-                if mask_grid_data.len() > gpu.base_mask_grid_cap {
-                    gpu.base_mask_grid_cap = mask_grid_data
-                        .len()
-                        .next_power_of_two()
-                        .max(INITIAL_TILE_GRID_CAP);
-                    gpu.base_mask_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("ink-liquify-base-mask-tile-grid"),
-                        size: (gpu.base_mask_grid_cap * std::mem::size_of::<i32>()) as u64,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                }
-                queue.write_buffer(
-                    &gpu.base_mask_grid_buf,
-                    0,
-                    bytemuck::cast_slice(&mask_grid_data),
-                );
-
                 if touched_coords.len() > gpu.mask_warp_uniform_cap {
                     gpu.mask_warp_uniform_cap = touched_coords.len().next_power_of_two().max(64);
                     gpu.mask_warp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2148,133 +2260,212 @@ impl GpuLiquifyEngine {
                     });
                 }
 
+                let mask_slot_limit = tile_pool.unpinned_mask_slots().max(1);
+                let chunks = Self::plan_source_chunks(
+                    &touched_coords,
+                    &layer_node.grid.mask_tiles,
+                    pad_tiles,
+                    mask_slot_limit,
+                );
                 let mask_default_f = ls.mask_default_value as f32 / 255.0;
-                let mut mask_dst_slots: Vec<u32> = Vec::with_capacity(touched_coords.len());
-                let mut mask_warp_bytes = vec![0u8; touched_coords.len() * stride];
-                for &coord in touched_coords.iter() {
-                    let Some(dst_slot) = ls.get_or_alloc_mask(device, queue, coord) else {
-                        continue;
-                    };
-                    ls.before_mask_tiles
-                        .entry(coord)
-                        .or_insert_with(|| layer_node.grid.mask_tiles.get(&coord).cloned());
-                    let i = mask_dst_slots.len();
-                    mask_dst_slots.push(dst_slot);
-                    let disp_slot = self
-                        .disp_coord_to_slot
-                        .get(&coord)
-                        .map(|&s| s as f32)
-                        .unwrap_or(-1.0);
-                    let mwu = MaskWarpUniforms {
-                        tile_info: [
-                            (coord.tx * TILE_SIZE as i32) as f32,
-                            (coord.ty * TILE_SIZE as i32) as f32,
-                            disp_slot,
-                            mask_default_f,
-                        ],
-                        doc_info: [doc_w as f32, doc_h as f32, 0.0, 0.0],
-                        grid_info: mask_grid_info,
-                    };
-                    let src = bytemuck::bytes_of(&mwu);
-                    mask_warp_bytes[i * stride..i * stride + src.len()].copy_from_slice(src);
-                }
-                queue.write_buffer(&gpu.mask_warp_uniform_buf, 0, &mask_warp_bytes);
 
-                let mask_warp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ink-liquify-mask-warp-bg"),
-                    layout: &gpu.mask_warp_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &gpu.mask_warp_uniform_buf,
-                                offset: 0,
-                                size: NonZeroU64::new(
-                                    std::mem::size_of::<MaskWarpUniforms>() as u64,
-                                ),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                tile_pool.mask_atlas_view(),
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&gpu.disp_atlas_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: gpu.base_mask_grid_buf.as_entire_binding(),
-                        },
-                    ],
-                });
-
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("ink-liquify-mask-step-batch-enc"),
-                });
-                if !disp_encoded {
-                    encode_disp_passes(&mut enc);
-                    disp_encoded = true;
-                }
-                if let Some(ref warped_mask_tex) = ls.warped_mask_tex {
-                    for (i, &dst_slot) in mask_dst_slots.iter().enumerate() {
-                        let dyn_off = (i as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
+                for (chunk_target_indices, chunk_sources) in chunks {
+                    let mut base_mask_entries: Vec<(TileCoord, i32)> =
+                        Vec::with_capacity(chunk_sources.len());
+                    let mut pinned_mask_slots: Vec<u32> = Vec::with_capacity(chunk_sources.len());
+                    tile_pool.reserve_mask_capacity(device, queue, chunk_sources.len() as u32);
+                    let mut upload_err: Option<String> = None;
+                    for &c in &chunk_sources {
+                        let Some(mask_arc) = layer_node.grid.mask_tiles.get(&c) else {
+                            continue;
+                        };
+                        let mkey = GpuTileKey {
+                            doc_id: doc_key,
+                            layer_id: layer_key,
+                            lod: 0,
+                            coord: c,
+                        };
+                        match tile_pool
+                            .ensure_mask_uploaded(device, queue, mkey, mask_arc, scratch)
                         {
-                            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("ink-liquify-mask-warp-pass"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &gpu.mask_warp_scratch_view,
-                                    depth_slice: None,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                                            r: mask_default_f as f64,
-                                            g: 0.0,
-                                            b: 0.0,
-                                            a: 1.0,
-                                        }),
-                                        store: wgpu::StoreOp::Store,
-                                    },
-                                })],
-                                depth_stencil_attachment: None,
-                                timestamp_writes: None,
-                                occlusion_query_set: None,
-                                multiview_mask: None,
-                            });
-                            rp.set_pipeline(&gpu.mask_warp_pipe);
-                            rp.set_bind_group(0, &mask_warp_bg, &[dyn_off]);
-                            rp.draw(0..3, 0..1);
+                            Ok(mslot) => {
+                                tile_pool.pin_mask_slot(mslot);
+                                pinned_mask_slots.push(mslot);
+                                base_mask_entries.push((c, mslot as i32));
+                            }
+                            Err(e) => {
+                                upload_err = Some(e);
+                                break;
+                            }
                         }
-                        enc.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &gpu.mask_warp_scratch_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: warped_mask_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d {
-                                    x: 0,
-                                    y: 0,
-                                    z: dst_slot,
-                                },
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d {
-                                width: TILE_SIZE as u32,
-                                height: TILE_SIZE as u32,
-                                depth_or_array_layers: 1,
-                            },
-                        );
                     }
-                }
-                queue.submit(Some(enc.finish()));
-                for s in pinned_mask_slots {
-                    tile_pool.unpin_mask_slot(s);
+                    if let Some(e) = upload_err {
+                        for s in pinned_mask_slots {
+                            tile_pool.unpin_mask_slot(s);
+                        }
+                        return Err(e);
+                    }
+                    let (mask_grid_info, mask_grid_data) =
+                        Self::build_dense_tile_grid(&base_mask_entries);
+                    if mask_grid_data.len() > gpu.base_mask_grid_cap {
+                        gpu.base_mask_grid_cap = mask_grid_data
+                            .len()
+                            .next_power_of_two()
+                            .max(INITIAL_TILE_GRID_CAP);
+                        gpu.base_mask_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("ink-liquify-base-mask-tile-grid"),
+                            size: (gpu.base_mask_grid_cap * std::mem::size_of::<i32>()) as u64,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                    }
+                    queue.write_buffer(
+                        &gpu.base_mask_grid_buf,
+                        0,
+                        bytemuck::cast_slice(&mask_grid_data),
+                    );
+
+                    let mut mask_dst_slots: Vec<u32> =
+                        Vec::with_capacity(chunk_target_indices.len());
+                    let mut mask_warp_bytes = vec![0u8; chunk_target_indices.len() * stride];
+                    for &t_idx in &chunk_target_indices {
+                        let coord = touched_coords[t_idx];
+                        let Some(dst_slot) = ls.get_or_alloc_mask(device, queue, coord) else {
+                            continue;
+                        };
+                        ls.before_mask_tiles
+                            .entry(coord)
+                            .or_insert_with(|| layer_node.grid.mask_tiles.get(&coord).cloned());
+                        let i = mask_dst_slots.len();
+                        mask_dst_slots.push(dst_slot);
+                        let disp_slot = self
+                            .disp_coord_to_slot
+                            .get(&coord)
+                            .map(|&s| s as f32)
+                            .unwrap_or(-1.0);
+                        let mwu = MaskWarpUniforms {
+                            tile_info: [
+                                (coord.tx * TILE_SIZE as i32) as f32,
+                                (coord.ty * TILE_SIZE as i32) as f32,
+                                disp_slot,
+                                mask_default_f,
+                            ],
+                            doc_info: [doc_w as f32, doc_h as f32, 0.0, 0.0],
+                            grid_info: mask_grid_info,
+                        };
+                        let src = bytemuck::bytes_of(&mwu);
+                        mask_warp_bytes[i * stride..i * stride + src.len()].copy_from_slice(src);
+                    }
+                    if !mask_dst_slots.is_empty() {
+                        queue.write_buffer(
+                            &gpu.mask_warp_uniform_buf,
+                            0,
+                            &mask_warp_bytes[..mask_dst_slots.len() * stride],
+                        );
+
+                        let mask_warp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ink-liquify-mask-warp-bg"),
+                            layout: &gpu.mask_warp_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &gpu.mask_warp_uniform_buf,
+                                        offset: 0,
+                                        size: NonZeroU64::new(
+                                            std::mem::size_of::<MaskWarpUniforms>() as u64,
+                                        ),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        tile_pool.mask_atlas_view(),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &gpu.disp_atlas_view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: gpu.base_mask_grid_buf.as_entire_binding(),
+                                },
+                            ],
+                        });
+
+                        let mut enc =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("ink-liquify-mask-step-batch-enc"),
+                            });
+                        if !disp_encoded {
+                            encode_disp_passes(&mut enc);
+                            disp_encoded = true;
+                        }
+                        if let Some(ref warped_mask_tex) = ls.warped_mask_tex {
+                            for (i, &dst_slot) in mask_dst_slots.iter().enumerate() {
+                                let dyn_off = (i as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
+                                {
+                                    let mut rp =
+                                        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("ink-liquify-mask-warp-pass"),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: &gpu.mask_warp_scratch_view,
+                                                    depth_slice: None,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                                                            r: mask_default_f as f64,
+                                                            g: 0.0,
+                                                            b: 0.0,
+                                                            a: 1.0,
+                                                        }),
+                                                        store: wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            timestamp_writes: None,
+                                            occlusion_query_set: None,
+                                            multiview_mask: None,
+                                        });
+                                    rp.set_pipeline(&gpu.mask_warp_pipe);
+                                    rp.set_bind_group(0, &mask_warp_bg, &[dyn_off]);
+                                    rp.draw(0..3, 0..1);
+                                }
+                                enc.copy_texture_to_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: &gpu.mask_warp_scratch_tex,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: warped_mask_tex,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d {
+                                            x: 0,
+                                            y: 0,
+                                            z: dst_slot,
+                                        },
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::Extent3d {
+                                        width: TILE_SIZE as u32,
+                                        height: TILE_SIZE as u32,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                            }
+                        }
+                        queue.submit(Some(enc.finish()));
+                    }
+                    for s in pinned_mask_slots {
+                        tile_pool.unpin_mask_slot(s);
+                    }
                 }
             }
         }
@@ -2318,8 +2509,8 @@ impl GpuLiquifyEngine {
         let mut dirty_union = RectI32::empty();
         let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
 
+        let pad_tiles = ((self.max_abs_disp + 2.0) / TILE_SIZE as f32).ceil() as i32;
         self.active = false;
-        self.hold = None;
         self.hold = None;
         let layers_taken = std::mem::take(&mut self.layers);
         let Some(ref mut gpu) = self.gpu else {
@@ -2356,149 +2547,194 @@ impl GpuLiquifyEngine {
 
                 if let Some(layer_node) = doc.layer(&ls.layer_id) {
                     let mono_thresh = layer_node.meta.mono_threshold.unwrap_or(128);
-                    let mut base_entries: Vec<(TileCoord, i32)> =
-                        Vec::with_capacity(layer_node.grid.tiles.len());
-                    let mut pinned_base_slots: Vec<u32> =
-                        Vec::with_capacity(layer_node.grid.tiles.len());
                     let doc_key = tile_pool.intern_doc(&doc.id);
                     let layer_key = tile_pool.intern_layer(&ls.layer_id);
-                    tile_pool.reserve_color_capacity(
-                        device,
-                        queue,
-                        layer_node.grid.tiles.len() as u32,
+                    let pinned_color = tile_pool
+                        .capacity()
+                        .saturating_sub(tile_pool.unpinned_slot_count())
+                        as usize;
+                    let color_slot_limit = (tile_pool.max_grow_capacity() as usize)
+                        .saturating_sub(pinned_color)
+                        .max(1);
+                    let chunks = Self::plan_source_chunks(
+                        &coords,
+                        &layer_node.grid.tiles,
+                        pad_tiles,
+                        color_slot_limit,
                     );
-                    for (&c, tile_arc) in &layer_node.grid.tiles {
-                        let key = GpuTileKey {
-                            doc_id: doc_key,
-                            layer_id: layer_key,
-                            lod: 0,
-                            coord: c,
-                        };
-                        if let Ok(base_slot) = tile_pool
-                            .ensure_tile_uploaded_growable(device, queue, key, tile_arc, scratch)
-                        {
-                            tile_pool.pin_slot(base_slot);
-                            pinned_base_slots.push(base_slot);
-                            base_entries.push((c, base_slot as i32));
-                        }
-                    }
-                    let (base_grid_info, base_grid_data) =
-                        Self::build_dense_tile_grid(&base_entries);
-                    if base_grid_data.len() > gpu.base_grid_cap {
-                        gpu.base_grid_cap = base_grid_data
-                            .len()
-                            .next_power_of_two()
-                            .max(INITIAL_TILE_GRID_CAP);
-                        gpu.base_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("ink-liquify-base-tile-grid"),
-                            size: (gpu.base_grid_cap * std::mem::size_of::<i32>()) as u64,
-                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        });
-                    }
-                    queue.write_buffer(&gpu.base_grid_buf, 0, bytemuck::cast_slice(&base_grid_data));
-
-                    if coords.len() > gpu.warp_uniform_cap {
-                        gpu.warp_uniform_cap = coords.len().next_power_of_two().max(64);
-                        gpu.warp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("ink-liquify-warp-uniforms-dyn"),
-                            size: gpu.warp_uniform_cap as u64 * LIQUIFY_UNIFORM_STRIDE,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        });
-                    }
-
-                    let stride = LIQUIFY_UNIFORM_STRIDE as usize;
-                    let mut warp_bytes = vec![0u8; coords.len() * stride];
-                    for (idx, &coord) in coords.iter().enumerate() {
-                        let disp_slot = self
-                            .disp_coord_to_slot
-                            .get(&coord)
-                            .map(|&s| s as f32)
-                            .unwrap_or(-1.0);
-                        let wu = WarpUniforms {
-                            tile_info: [
-                                (coord.tx * TILE_SIZE as i32) as f32,
-                                (coord.ty * TILE_SIZE as i32) as f32,
-                                disp_slot,
-                                0.0,
-                            ],
-                            doc_out: [
-                                self.doc_width as f32,
-                                self.doc_height as f32,
-                                idx as f32,
-                                1.0,
-                            ],
-                            grid_info: base_grid_info,
-                        };
-                        let src = bytemuck::bytes_of(&wu);
-                        warp_bytes[idx * stride..idx * stride + src.len()].copy_from_slice(src);
-                    }
-                    queue.write_buffer(&gpu.warp_uniform_buf, 0, &warp_bytes);
-
-                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("ink-liquify-commit-bg"),
-                        layout: &gpu.warp_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &gpu.warp_uniform_buf,
-                                    offset: 0,
-                                    size: NonZeroU64::new(
-                                        std::mem::size_of::<WarpUniforms>() as u64,
-                                    ),
-                                }),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(tile_pool.atlas_view()),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&gpu.disp_atlas_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: gpu.base_grid_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &gpu.warp_scratch_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: gpu.readback_storage_buf.as_entire_binding(),
-                            },
-                        ],
-                    });
-
+                    let total_chunks = chunks.len();
                     let total_bytes = (coords.len() * TILE_SIZE * TILE_SIZE * 4) as u64;
-                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("ink-liquify-commit-batch-enc"),
-                    });
-                    for idx in 0..coords.len() {
-                        let dyn_off = (idx as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
-                        let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-liquify-commit-pass"),
-                            timestamp_writes: None,
+                    let stride = LIQUIFY_UNIFORM_STRIDE as usize;
+
+                    for (chunk_idx, (chunk_target_indices, chunk_sources)) in
+                        chunks.into_iter().enumerate()
+                    {
+                        let mut base_entries: Vec<(TileCoord, i32)> =
+                            Vec::with_capacity(chunk_sources.len());
+                        let mut pinned_base_slots: Vec<u32> =
+                            Vec::with_capacity(chunk_sources.len());
+                        tile_pool.reserve_color_capacity(device, queue, chunk_sources.len() as u32);
+                        let mut upload_err: Option<String> = None;
+                        for &c in &chunk_sources {
+                            let Some(tile_arc) = layer_node.grid.tiles.get(&c) else {
+                                continue;
+                            };
+                            let key = GpuTileKey {
+                                doc_id: doc_key,
+                                layer_id: layer_key,
+                                lod: 0,
+                                coord: c,
+                            };
+                            match tile_pool.ensure_tile_uploaded_growable(
+                                device, queue, key, tile_arc, scratch,
+                            ) {
+                                Ok(base_slot) => {
+                                    tile_pool.pin_slot(base_slot);
+                                    pinned_base_slots.push(base_slot);
+                                    base_entries.push((c, base_slot as i32));
+                                }
+                                Err(e) => {
+                                    upload_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = upload_err {
+                            for s in pinned_base_slots {
+                                tile_pool.unpin_slot(s);
+                            }
+                            return Err(e);
+                        }
+                        let (base_grid_info, base_grid_data) =
+                            Self::build_dense_tile_grid(&base_entries);
+                        if base_grid_data.len() > gpu.base_grid_cap {
+                            gpu.base_grid_cap = base_grid_data
+                                .len()
+                                .next_power_of_two()
+                                .max(INITIAL_TILE_GRID_CAP);
+                            gpu.base_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("ink-liquify-base-tile-grid"),
+                                size: (gpu.base_grid_cap * std::mem::size_of::<i32>()) as u64,
+                                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                        }
+                        queue.write_buffer(
+                            &gpu.base_grid_buf,
+                            0,
+                            bytemuck::cast_slice(&base_grid_data),
+                        );
+
+                        if chunk_target_indices.len() > gpu.warp_uniform_cap {
+                            gpu.warp_uniform_cap =
+                                chunk_target_indices.len().next_power_of_two().max(64);
+                            gpu.warp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("ink-liquify-warp-uniforms-dyn"),
+                                size: gpu.warp_uniform_cap as u64 * LIQUIFY_UNIFORM_STRIDE,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                        }
+
+                        let mut warp_bytes = vec![0u8; chunk_target_indices.len() * stride];
+                        for (local_i, &global_idx) in chunk_target_indices.iter().enumerate() {
+                            let coord = coords[global_idx];
+                            let disp_slot = self
+                                .disp_coord_to_slot
+                                .get(&coord)
+                                .map(|&s| s as f32)
+                                .unwrap_or(-1.0);
+                            let wu = WarpUniforms {
+                                tile_info: [
+                                    (coord.tx * TILE_SIZE as i32) as f32,
+                                    (coord.ty * TILE_SIZE as i32) as f32,
+                                    disp_slot,
+                                    0.0,
+                                ],
+                                doc_out: [
+                                    self.doc_width as f32,
+                                    self.doc_height as f32,
+                                    global_idx as f32,
+                                    1.0,
+                                ],
+                                grid_info: base_grid_info,
+                            };
+                            let src = bytemuck::bytes_of(&wu);
+                            warp_bytes[local_i * stride..local_i * stride + src.len()]
+                                .copy_from_slice(src);
+                        }
+                        queue.write_buffer(&gpu.warp_uniform_buf, 0, &warp_bytes);
+
+                        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ink-liquify-commit-bg"),
+                            layout: &gpu.warp_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &gpu.warp_uniform_buf,
+                                        offset: 0,
+                                        size: NonZeroU64::new(
+                                            std::mem::size_of::<WarpUniforms>() as u64,
+                                        ),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        tile_pool.atlas_view(),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &gpu.disp_atlas_view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: gpu.base_grid_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &gpu.warp_scratch_view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: gpu.readback_storage_buf.as_entire_binding(),
+                                },
+                            ],
                         });
-                        cp.set_pipeline(&gpu.warp_pipe);
-                        cp.set_bind_group(0, &bg, &[dyn_off]);
-                        cp.dispatch_workgroups(16, 16, 1);
-                    }
-                    enc.copy_buffer_to_buffer(
-                        &gpu.readback_storage_buf,
-                        0,
-                        &gpu.readback_map_buf,
-                        0,
-                        total_bytes,
-                    );
-                    queue.submit(Some(enc.finish()));
-                    for s in pinned_base_slots {
-                        tile_pool.unpin_slot(s);
+
+                        let mut enc =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("ink-liquify-commit-batch-enc"),
+                            });
+                        for local_i in 0..chunk_target_indices.len() {
+                            let dyn_off = (local_i as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
+                            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("ink-liquify-commit-pass"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&gpu.warp_pipe);
+                            cp.set_bind_group(0, &bg, &[dyn_off]);
+                            cp.dispatch_workgroups(16, 16, 1);
+                        }
+                        if chunk_idx + 1 == total_chunks {
+                            enc.copy_buffer_to_buffer(
+                                &gpu.readback_storage_buf,
+                                0,
+                                &gpu.readback_map_buf,
+                                0,
+                                total_bytes,
+                            );
+                        }
+                        queue.submit(Some(enc.finish()));
+                        for s in pinned_base_slots {
+                            tile_pool.unpin_slot(s);
+                        }
                     }
 
                     let mut committed_tiles = Vec::with_capacity(coords.len());
@@ -2716,12 +2952,12 @@ impl GpuLiquifyEngine {
     pub fn cancel_session(&mut self) {
         self.active = false;
         self.hold = None;
-        self.hold = None;
         self.doc_id.clear();
         self.layers.clear();
         self.disp_coord_to_slot.clear();
         self.disp_next_slot = 0;
         self.last_step_instant = None;
+        self.max_abs_disp = 0.0;
         self.gpu = None;
     }
 
