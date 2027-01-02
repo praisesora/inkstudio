@@ -1034,6 +1034,7 @@ export function App() {
     activeLayer: layerMgr.activeLayer,
     activeLayerId: layerMgr.activeLayerId,
     selectedLayerIds: layerMgr.selectedLayerIds,
+    zoomRef: nav.navigation.zoomRef,
     flushPendingHistoryTasks: stableFlushPendingHistoryTasks,
     finishOpenText,
     updateLayerThumbnail: layerMgr.updateLayerThumbnail,

@@ -441,10 +441,8 @@ impl CpuSelectionOverlay {
 
         // 2. Project selection mask (+ live Select Pen / Select Eraser stroke) -> cached viewport
         //    edge pixels (only on cache miss).
-        let (shift_x, shift_y) = mask_opt
-            .and_then(|m| m.floating.as_ref())
-            .map(|fl| ((fl.x - fl.orig_x) as f32, (fl.y - fl.orig_y) as f32))
-            .unwrap_or((0.0, 0.0));
+        let (sx, sy) = mask_opt.map_or((0, 0), SparseSelectionMask::active_shift);
+        let (shift_x, shift_y) = (sx as f32, sy as f32);
         let mask_key = MaskCacheKey {
             doc_id_hash,
             mask_version: mask_opt.map_or(0, |m| m.version),
@@ -1181,6 +1179,55 @@ mod tests {
             0xFF00_DC00,
             "new floating position must show lifted pixels"
         );
+    }
+
+    #[test]
+    fn preview_offset_shifts_marching_ants_without_moving_layer_pixels() {
+        let (mut mgr, doc_id, layer_id) = make_doc_with_layer(256, 256, [0, 0, 0, 0]);
+        {
+            let doc = mgr.get_document_mut(&doc_id).unwrap();
+            let layer = doc.layer_mut(&layer_id).unwrap();
+            let mut tile = vec![0u8; 256 * 256 * 4];
+            for y in 20..60 {
+                for x in 20..60 {
+                    let i = (y * 256 + x) * 4;
+                    tile[i] = 0;
+                    tile[i + 1] = 220;
+                    tile[i + 2] = 0;
+                    tile[i + 3] = 255;
+                }
+            }
+            layer.grid.tiles.insert(
+                TileCoord::new(0, 0),
+                Arc::new(crate::tiles::TileData::from_raw(
+                    crate::tiles::TileFormat::Color32Bit,
+                    crate::tiles::TileKind::Raster,
+                    tile,
+                )),
+            );
+            select_rect(doc, RectI32::new(20, 20, 40, 40), SelectionCombineMode::Replace);
+            crate::selection::preview_selection_offset(doc, 100, 100);
+        }
+
+        let mut backend = CpuBackend::new(
+            &SurfaceTarget::Headless {
+                width: 256,
+                height: 256,
+            },
+            256,
+            256,
+            "test",
+        );
+        let params = centered_params(256, 256, 1.0, 0.0, false);
+        backend.render_frame(mgr.get_document(&doc_id), None, &params, None, 0.0);
+
+        // Layer pixels stayed put at [20..60] (never lifted!).
+        assert_eq!(backend.viewport.canvas[40 * 256 + 40], 0xFF00_DC00);
+        // Destination interior [120..160] stays paper white (no floating pixels!).
+        assert_eq!(backend.viewport.canvas[140 * 256 + 140], 0xFFFF_FFFF);
+        // Shifted marching ants render along y=120, x in 120..160.
+        let shifted_ants = (120..160).any(|x| backend.viewport.canvas[120 * 256 + x] != 0xFFFF_FFFF);
+        assert!(shifted_ants, "preview_offset must render marching ants at shifted position");
     }
 
     #[test]

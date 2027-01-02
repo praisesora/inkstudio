@@ -56,6 +56,90 @@ export function isPointInSelection(
   return true;
 }
 
+/** Screen-space grab half-width around the marching ants border for dragging the selection outline. */
+export const SELECTION_BORDER_HIT_RADIUS_CSS = 6;
+
+/** Converts the screen-space border grab radius into clamped document pixels for the current zoom. */
+export function computeSelectionBorderHitRadiusDoc(zoom: number): number {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0.05 ? zoom : 0.05;
+  return Math.max(1, Math.min(64, Math.ceil(SELECTION_BORDER_HIT_RADIUS_CSS / safeZoom)));
+}
+
+/** Fast bounding-box pre-filter expanded by `radiusDoc + 1` so points just outside the ants qualify. */
+export function isPointNearSelectionBounds(
+  x: number,
+  y: number,
+  selection: CanvasSelection | null,
+  radiusDoc: number
+): boolean {
+  if (!selection) return false;
+  const pad = Math.max(1, radiusDoc) + 1;
+  const b = selection.bounds;
+  return (
+    x >= b.x - pad &&
+    x <= b.x + b.width + pad &&
+    y >= b.y - pad &&
+    y <= b.y + b.height + pad
+  );
+}
+
+function pointToSegmentDistSq(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-9) {
+    const ox = px - ax;
+    const oy = py - ay;
+    return ox * ox + oy * oy;
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  const ox = px - cx;
+  const oy = py - cy;
+  return ox * ox + oy * oy;
+}
+
+/**
+ * Pure-TS border hit-test used when the native Rust engine is inactive (e.g. unit tests).
+ * Matches Rust's `hit_test_border` for rectangular and polygon lasso selections.
+ */
+export function isPointOnSelectionBorder(
+  x: number,
+  y: number,
+  selection: CanvasSelection | null,
+  radiusDoc: number
+): boolean {
+  if (!selection) return false;
+  const r = Math.max(1, radiusDoc);
+  const b = selection.bounds;
+  if (b.width <= 0 || b.height <= 0) return false;
+  if (selection.type === 'lasso' && selection.polygon && selection.polygon.length >= 3) {
+    if (!isPointNearSelectionBounds(x, y, selection, r)) return false;
+    const r2 = r * r;
+    const poly = selection.polygon;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      if (pointToSegmentDistSq(x, y, poly[j].x, poly[j].y, poly[i].x, poly[i].y) <= r2) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const inOuter =
+    x >= b.x - r && x <= b.x + b.width + r && y >= b.y - r && y <= b.y + b.height + r;
+  if (!inOuter) return false;
+  const strictlyInside =
+    x > b.x + r && x < b.x + b.width - r && y > b.y + r && y < b.y + b.height - r;
+  return !strictlyInside;
+}
+
 /**
  * Closest two freehand lasso points may be, in canvas pixels. Kept below one pixel so curves stay
  * smooth when zoomed in, where a canvas pixel covers many screen pixels.

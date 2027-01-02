@@ -4,6 +4,7 @@ import {
   PIPETTE_CURSOR_CSS,
   SELECT_ERASER_CURSOR_CSS,
   SELECT_LASSO_CURSOR_CSS,
+  SELECT_MOVE_CURSOR_CSS,
   SELECT_PEN_CURSOR_CSS,
   SELECT_RECT_CURSOR_CSS,
   SELECT_WAND_CURSOR_CSS,
@@ -167,5 +168,52 @@ describe('Selection tool high-contrast cursors', () => {
         heldModifierAction: 'eyedropper',
       }).cursor
     ).toBe(PIPETTE_CURSOR_CSS);
+  });
+
+  it('shows the Move Selection cursor on marching-ants hover for Rect, Lasso, and Wand in replace mode only', () => {
+    const tools: SelectionCombineCursorTool[] = ['select-rect', 'select-lasso', 'select-wand'];
+    for (const tool of tools) {
+      expect(
+        getCursorStyle({
+          ...baseParams,
+          tool,
+          selectionCombineMode: 'replace',
+          isHoveringSelectionMove: true,
+        }).cursor
+      ).toBe(SELECT_MOVE_CURSOR_CSS);
+
+      // Non-replace combine modes stay on their combine-badge cursor
+      for (const mode of ['add', 'subtract', 'intersect'] as const) {
+        expect(
+          getCursorStyle({
+            ...baseParams,
+            tool,
+            selectionCombineMode: mode,
+            isHoveringSelectionMove: true,
+          }).cursor
+        ).toBe(SELECTION_COMBINE_CURSORS[tool][mode]);
+      }
+
+      // Navigation / modifier overrides still win over Move Selection cursor
+      expect(
+        getCursorStyle({
+          ...baseParams,
+          tool,
+          selectionCombineMode: 'replace',
+          isHoveringSelectionMove: true,
+          isSpaceDown: true,
+        }).cursor
+      ).toBe('grab');
+    }
+
+    // Select Pen / Eraser never switch to Move Selection cursor
+    expect(
+      getCursorStyle({
+        ...baseParams,
+        tool: 'select-pen',
+        selectionCombineMode: 'replace',
+        isHoveringSelectionMove: true,
+      }).cursor
+    ).toBe(SELECT_PEN_CURSOR_CSS);
   });
 });

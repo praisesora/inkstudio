@@ -18,9 +18,11 @@ use ink_engine::selection::ops::{
 };
 use ink_engine::selection::{
     clear_outside_selection, clear_selection_pixels, copy_selection, cut_selection,
-    fill_selection_color, fill_selection_mask, move_selection_to_new_layer, paste_selection,
-    select_lasso, select_layer_alpha_for_target, select_magic_wand, select_rect, MaskFillRegion,
-    SelectionCombineMode, SelectionFillResult, SelectionMetaSnapshot, SparseSelectionMask, WandReferMode,
+    fill_selection_color, fill_selection_mask, hit_test_selection_border,
+    move_selection_to_new_layer, paste_selection, preview_selection_offset, select_lasso,
+    select_layer_alpha_for_target, select_magic_wand, select_rect, translate_selection_mask,
+    MaskFillRegion, SelectionCombineMode, SelectionFillResult, SelectionMetaSnapshot,
+    SparseSelectionMask, WandReferMode,
 };
 use ink_engine::tiles::{parse_hex_rgba8, RectI32, TileCoord};
 use ink_engine::engine::{VectorEdit, VectorEditMode, VectorEditResult};
@@ -1336,6 +1338,78 @@ pub async fn native_selection_get_state(
     })
     .await
     .map_err(|e| format!("Selection get state worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_selection_hit_test_border(
+    doc_id: Option<String>,
+    x: i32,
+    y: i32,
+    radius: i32,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let docs = documents_handle();
+        let mgr = docs.read();
+        let doc = mgr
+            .get_document(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        Ok(hit_test_selection_border(doc, x, y, radius))
+    })
+    .await
+    .map_err(|e| format!("Selection border hit-test worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_selection_preview_offset(
+    doc_id: Option<String>,
+    dx: i32,
+    dy: i32,
+) -> Result<SelectionMetaSnapshot, String> {
+    let snap = tauri::async_runtime::spawn_blocking(
+        move || -> Result<SelectionMetaSnapshot, String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            Ok(preview_selection_offset(doc, dx, dy))
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection preview offset worker failed: {e}"))??;
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn native_selection_translate(
+    app: tauri::AppHandle,
+    doc_id: Option<String>,
+    dx: i32,
+    dy: i32,
+) -> Result<SelectionMetaSnapshot, String> {
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            native_engine::barrier_flush_active_stroke(true);
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let snap = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                translate_selection_mask(doc, dx, dy)
+            };
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection translate worker failed: {e}"))??;
+    native_engine::sync_active_document();
+    emit_selection_event(&app, did, &snap);
+    Ok(snap)
 }
 
 // ============================================================================

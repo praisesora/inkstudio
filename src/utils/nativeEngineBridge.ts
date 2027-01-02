@@ -4015,6 +4015,47 @@ export async function nativeSelectionGetState(
   });
 }
 
+export async function nativeSelectionHitTestBorder(
+  x: number,
+  y: number,
+  radius: number,
+  docId?: string | null
+): Promise<boolean> {
+  if (!isTauriDesktopRuntime()) return false;
+  return invokeNative<boolean>('native_selection_hit_test_border', {
+    docId: docId ?? null,
+    x: Math.round(x),
+    y: Math.round(y),
+    radius: Math.max(1, Math.min(64, Math.round(radius))),
+  });
+}
+
+export async function nativeSelectionPreviewOffset(
+  dx: number,
+  dy: number,
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_preview_offset', {
+    docId: docId ?? null,
+    dx: Math.round(dx),
+    dy: Math.round(dy),
+  });
+}
+
+export async function nativeSelectionTranslate(
+  dx: number,
+  dy: number,
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_translate', {
+    docId: docId ?? null,
+    dx: Math.round(dx),
+    dy: Math.round(dy),
+  });
+}
+
 // --- 2. Interactive DX12 GPU Liquify ---
 
 export type NativeLiquifyMode =

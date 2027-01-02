@@ -834,12 +834,20 @@ fn combine_sparse_layer_mask_into_selection(
     Ok(snap)
 }
 
+/// Defensively clears any transient drag preview offset before non-preview pixel or mask ops.
+fn clear_preview_offset(doc: &mut Document) {
+    if let Some(ref mut sel) = doc.selection {
+        sel.preview_offset = (0, 0);
+    }
+}
+
 /// Clears pixels inside the active selection on `layer_id` with CoW Undo.
 pub fn clear_selection_pixels(
     doc: &mut Document,
     layer_id: &str,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<SelectionFillResult, String> {
+    clear_preview_offset(doc);
     let Some(sel) = doc.selection.clone() else {
         return Ok(SelectionFillResult {
             modified: false,
@@ -925,6 +933,7 @@ pub fn clear_outside_selection(
     layer_id: &str,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<SelectionFillResult, String> {
+    clear_preview_offset(doc);
     let Some(sel) = doc.selection.clone() else {
         return Ok(SelectionFillResult {
             modified: false,
@@ -1017,6 +1026,7 @@ pub fn fill_selection_color(
     opacity: f32,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<SelectionFillResult, String> {
+    clear_preview_offset(doc);
     let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
     let sel_opt = doc.selection.clone();
     let target_rect = sel_opt
@@ -1145,6 +1155,7 @@ pub fn fill_selection_mask(
     label: &str,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<SelectionFillResult, String> {
+    clear_preview_offset(doc);
     let unmodified = SelectionFillResult {
         modified: false,
         dirty_rect: RectI32::empty(),
@@ -1426,6 +1437,7 @@ pub fn lift_floating_selection(
     layer_id: &str,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<SelectionMetaSnapshot, String> {
+    clear_preview_offset(doc);
     let Some(sel) = doc.selection.clone() else {
         return Ok(SelectionMetaSnapshot::empty());
     };
@@ -1483,6 +1495,7 @@ pub fn lift_floating_selection(
     }
 
     if let Some(ref mut s) = doc.selection {
+        s.preview_offset = (0, 0);
         s.floating = Some(FloatingSelection {
             layer_id: layer_id.to_string(),
             orig_x: clip.x,
@@ -1628,15 +1641,7 @@ pub(crate) fn commit_floating_and_report(
     let dx = fl.x - fl.orig_x;
     let dy = fl.y - fl.orig_y;
     if dx != 0 || dy != 0 {
-        let old_bounds = sel.bounds;
-        let old_buf = sel.read_rect(old_bounds);
-        let shifted_rect = RectI32::new(
-            old_bounds.x + dx,
-            old_bounds.y + dy,
-            old_bounds.width,
-            old_bounds.height,
-        );
-        sel.combine_rect(shifted_rect, &old_buf, SelectionCombineMode::Replace);
+        sel.translate(dx, dy);
     }
 
     let (after, meta) = if sel.is_empty() {
@@ -1653,4 +1658,43 @@ pub(crate) fn commit_floating_and_report(
     }
     doc.selection = after;
     Ok((meta, written))
+}
+
+/// Returns true if `(x, y)` lies within `radius` document pixels of the active selection's
+/// marching-ants border.
+pub fn hit_test_selection_border(doc: &Document, x: i32, y: i32, radius: i32) -> bool {
+    doc.selection
+        .as_ref()
+        .is_some_and(|sel| sel.hit_test_border(x, y, radius))
+}
+
+/// Sets a transient live translation preview `(dx, dy)` on the selection outline (zero tile
+/// rewrites and zero layer pixel changes). Pass `(0, 0)` to cancel a preview.
+pub fn preview_selection_offset(doc: &mut Document, dx: i32, dy: i32) -> SelectionMetaSnapshot {
+    if let Some(ref mut sel) = doc.selection {
+        if sel.floating.is_none() {
+            sel.preview_offset = (dx, dy);
+            doc.dirty_for_render = true;
+        }
+        return sel.snapshot_meta();
+    }
+    SelectionMetaSnapshot::empty()
+}
+
+/// Translates ONLY the selection mask by `(dx, dy)` document pixels without modifying any layer
+/// pixels or recording a history step (consistent with all other pure selection operations).
+pub fn translate_selection_mask(doc: &mut Document, dx: i32, dy: i32) -> SelectionMetaSnapshot {
+    let Some(ref mut sel) = doc.selection else {
+        return SelectionMetaSnapshot::empty();
+    };
+    if sel.floating.is_some() {
+        return sel.snapshot_meta();
+    }
+    sel.translate(dx, dy);
+    doc.dirty_for_render = true;
+    if sel.is_empty() {
+        doc.selection = None;
+        return SelectionMetaSnapshot::empty();
+    }
+    sel.snapshot_meta()
 }

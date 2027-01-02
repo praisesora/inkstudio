@@ -28,6 +28,8 @@ struct SelProjectUniforms {
     flip: vec2<f32>,
     dpr: f32,
     default_val: f32,
+    shift_doc: vec2<f32>,
+    _pad0: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SelProjectUniforms;
@@ -80,11 +82,16 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SelTileInst) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let src_coord = in.doc_coord - u.shift_doc;
     if (
         in.doc_coord.x < 0.0 ||
         in.doc_coord.y < 0.0 ||
         in.doc_coord.x >= u.doc_size.x ||
-        in.doc_coord.y >= u.doc_size.y
+        in.doc_coord.y >= u.doc_size.y ||
+        src_coord.x < 0.0 ||
+        src_coord.y < 0.0 ||
+        src_coord.x >= u.doc_size.x ||
+        src_coord.y >= u.doc_size.y
     ) {
         discard;
     }
@@ -112,6 +119,8 @@ struct SelProjectUniforms {{
     flip: vec2<f32>,
     dpr: f32,
     default_val: f32,
+    shift_doc: vec2<f32>,
+    _pad0: vec2<f32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: SelProjectUniforms;
@@ -331,6 +340,8 @@ struct SelProjectUniforms {
     flip: [f32; 2],
     dpr: f32,
     default_val: f32,
+    shift_doc: [f32; 2],
+    _pad0: [f32; 2],
 }
 
 #[repr(C)]
@@ -1278,11 +1289,8 @@ impl GpuSelectionOverlay {
         let vp_h = vp_h.min(max_dim);
 
         let safe_dpr = dpr.max(0.05);
-        let (shift_x, shift_y) = mask
-            .floating
-            .as_ref()
-            .map(|fl| ((fl.x - fl.orig_x) as f32, (fl.y - fl.orig_y) as f32))
-            .unwrap_or((0.0, 0.0));
+        let (sx, sy) = mask.active_shift();
+        let (shift_x, shift_y) = (sx as f32, sy as f32);
 
         let cache_key = VpMaskCacheKey {
             synced_version: self.synced_version,
@@ -1430,6 +1438,8 @@ impl GpuSelectionOverlay {
             ],
             dpr: safe_dpr,
             default_val: self.default_value as f32 / 255.0,
+            shift_doc: [shift_x, shift_y],
+            _pad0: [0.0, 0.0],
         };
         queue.write_buffer(&pipelines.project_uniform_buf, 0, bytemuck::bytes_of(&proj_u));
 
@@ -1586,6 +1596,8 @@ impl GpuSelectionOverlay {
                     ],
                     dpr: safe_dpr,
                     default_val: 0.0,
+                    shift_doc: [0.0, 0.0],
+                    _pad0: [0.0, 0.0],
                 };
                 queue.write_buffer(&pipelines.project_uniform_buf, 0, bytemuck::bytes_of(&proj_u));
             }

@@ -122,6 +122,9 @@ pub struct SparseSelectionMask {
     pub version: u64,
     /// Optional lifted floating selection pixels (rendered on GPU, zero DOM canvas).
     pub floating: Option<FloatingSelection>,
+    /// Transient live translation preview `(dx, dy)` while dragging the selection outline
+    /// (zero tile rewrites during pointer-move; applied & cleared on commit).
+    pub preview_offset: (i32, i32),
 }
 
 impl SparseSelectionMask {
@@ -134,6 +137,7 @@ impl SparseSelectionMask {
             bounds: RectI32::empty(),
             version: allocate_tile_version(),
             floating: None,
+            preview_offset: (0, 0),
         }
     }
 
@@ -148,6 +152,7 @@ impl SparseSelectionMask {
             bounds: RectI32::new(0, 0, w, h),
             version: allocate_tile_version(),
             floating: None,
+            preview_offset: (0, 0),
         }
     }
 
@@ -161,6 +166,17 @@ impl SparseSelectionMask {
         self.version = allocate_tile_version();
     }
 
+    /// Active visual offset `(dx, dy)` applied to the rendered marching ants (from either a
+    /// lifted floating selection or a live outline-only drag preview).
+    #[inline]
+    pub fn active_shift(&self) -> (i32, i32) {
+        if let Some(ref fl) = self.floating {
+            (fl.x - fl.orig_x, fl.y - fl.orig_y)
+        } else {
+            self.preview_offset
+        }
+    }
+
     /// Lightweight clone containing only the sparse selection mask tiles & bounds (omitting
     /// `floating`), used during raster/mask stroke commits so floating pixel buffers are never cloned.
     pub fn clone_without_floating(&self) -> Self {
@@ -172,6 +188,7 @@ impl SparseSelectionMask {
             bounds: self.bounds,
             version: self.version,
             floating: None,
+            preview_offset: (0, 0),
         }
     }
 
@@ -192,9 +209,20 @@ impl SparseSelectionMask {
                 floating_layer_id: Some(fl.layer_id.clone()),
             }
         } else {
+            let (dx, dy) = self.preview_offset;
+            let bounds = if dx != 0 || dy != 0 {
+                RectI32::new(
+                    self.bounds.x.saturating_add(dx),
+                    self.bounds.y.saturating_add(dy),
+                    self.bounds.width,
+                    self.bounds.height,
+                )
+            } else {
+                self.bounds
+            };
             SelectionMetaSnapshot {
                 active: true,
-                bounds: self.bounds,
+                bounds,
                 version: self.version,
                 has_floating: false,
                 floating_x: None,
@@ -204,6 +232,174 @@ impl SparseSelectionMask {
                 floating_layer_id: None,
             }
         }
+    }
+
+    /// Returns true if `(x, y)` lies within `radius` document pixels of the selection's
+    /// marching-ants border (where selected `alpha >= 128` meets unselected `alpha < 128` or
+    /// the document boundary). Accounts for [`Self::active_shift`].
+    pub fn hit_test_border(&self, x: i32, y: i32, radius: i32) -> bool {
+        if self.bounds.is_empty() {
+            return false;
+        }
+        let r = radius.clamp(1, 64);
+        let (sx, sy) = self.active_shift();
+        let mx = x.saturating_sub(sx);
+        let my = y.saturating_sub(sy);
+        let pad = r + 1;
+        if mx < self.bounds.x.saturating_sub(pad)
+            || mx > self.bounds.right().saturating_add(pad)
+            || my < self.bounds.y.saturating_sub(pad)
+            || my > self.bounds.bottom().saturating_add(pad)
+        {
+            return false;
+        }
+        let side = (r * 2 + 1) as u32;
+        let rect = RectI32::new(mx - r, my - r, side, side);
+        let buf = self.read_rect(rect);
+        let r2 = r * r;
+        let w = side as usize;
+        let mut has_selected = false;
+        let mut has_unselected = false;
+        for dy in -r..=r {
+            let dy2 = dy * dy;
+            let row = ((dy + r) as usize) * w;
+            for dx in -r..=r {
+                if dx * dx + dy2 > r2 {
+                    continue;
+                }
+                if buf[row + (dx + r) as usize] >= 128 {
+                    has_selected = true;
+                } else {
+                    has_unselected = true;
+                }
+                if has_selected && has_unselected {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Translates the selection mask by `(dx, dy)` document pixels using bounded per-tile reads
+    /// (64 KB working memory even on 20K canvases), clipping cleanly to `[0..doc_width, 0..doc_height)`.
+    pub fn translate(&mut self, dx: i32, dy: i32) {
+        self.preview_offset = (0, 0);
+        if (dx == 0 && dy == 0) || self.bounds.is_empty() {
+            return;
+        }
+        let doc_rect = RectI32::new(0, 0, self.doc_width, self.doc_height);
+        let src = self.tiles_snapshot();
+        self.tiles.clear();
+        self.default_value = 0;
+
+        let dst_bounds = RectI32::new(
+            src.bounds.x.saturating_add(dx),
+            src.bounds.y.saturating_add(dy),
+            src.bounds.width,
+            src.bounds.height,
+        )
+        .intersect(doc_rect);
+        if dst_bounds.is_empty() {
+            self.bounds = RectI32::empty();
+            self.bump_version();
+            return;
+        }
+
+        let dw = self.doc_width as i32;
+        let dh = self.doc_height as i32;
+        let max_tx = pixel_to_tile_coord(dw - 1, 0);
+        let max_ty = pixel_to_tile_coord(dh - 1, 0);
+
+        if src.default_value == 0 {
+            let mut dst_coords = std::collections::HashSet::with_capacity(src.tiles.len() * 4);
+            for &coord in src.tiles.keys() {
+                let shifted = RectI32::new(
+                    coord.tx * TILE_SIZE_I32 + dx,
+                    coord.ty * TILE_SIZE_I32 + dy,
+                    TILE_SIZE as u32,
+                    TILE_SIZE as u32,
+                )
+                .intersect(doc_rect);
+                if shifted.is_empty() {
+                    continue;
+                }
+                let tx0 = pixel_to_tile_coord(shifted.x, 0).clamp(0, max_tx);
+                let tx1 = pixel_to_tile_coord(shifted.right() - 1, 0).clamp(0, max_tx);
+                let ty0 = pixel_to_tile_coord(shifted.y, 0).clamp(0, max_ty);
+                let ty1 = pixel_to_tile_coord(shifted.bottom() - 1, 0).clamp(0, max_ty);
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        dst_coords.insert(TileCoord::new(tx, ty));
+                    }
+                }
+            }
+            for coord in dst_coords {
+                let src_rect = RectI32::new(
+                    coord.tx * TILE_SIZE_I32 - dx,
+                    coord.ty * TILE_SIZE_I32 - dy,
+                    TILE_SIZE as u32,
+                    TILE_SIZE as u32,
+                );
+                let raw = src.read_rect(src_rect);
+                self.set_tile_raw(coord, raw);
+            }
+        } else {
+            let tx0 = pixel_to_tile_coord(dst_bounds.x, 0).clamp(0, max_tx);
+            let tx1 = pixel_to_tile_coord(dst_bounds.right() - 1, 0).clamp(0, max_tx);
+            let ty0 = pixel_to_tile_coord(dst_bounds.y, 0).clamp(0, max_ty);
+            let ty1 = pixel_to_tile_coord(dst_bounds.bottom() - 1, 0).clamp(0, max_ty);
+            for ty in ty0..=ty1 {
+                let dst_y0 = ty * TILE_SIZE_I32;
+                let dst_y_inside = dst_y0 >= 0 && dst_y0 + TILE_SIZE_I32 <= dh;
+                for tx in tx0..=tx1 {
+                    let coord = TileCoord::new(tx, ty);
+                    let dst_x0 = tx * TILE_SIZE_I32;
+                    let src_rect = RectI32::new(
+                        dst_x0 - dx,
+                        dst_y0 - dy,
+                        TILE_SIZE as u32,
+                        TILE_SIZE as u32,
+                    );
+                    let dst_inside = dst_y_inside && dst_x0 >= 0 && dst_x0 + TILE_SIZE_I32 <= dw;
+                    let src_inside = src_rect.x >= 0
+                        && src_rect.y >= 0
+                        && src_rect.right() <= dw
+                        && src_rect.bottom() <= dh;
+                    if dst_inside && src_inside {
+                        let stx0 = pixel_to_tile_coord(src_rect.x, 0);
+                        let stx1 = pixel_to_tile_coord(src_rect.right() - 1, 0);
+                        let sty0 = pixel_to_tile_coord(src_rect.y, 0);
+                        let sty1 = pixel_to_tile_coord(src_rect.bottom() - 1, 0);
+                        let mut any_override = false;
+                        'check: for sty in sty0..=sty1 {
+                            for stx in stx0..=stx1 {
+                                if src.tiles.contains_key(&TileCoord::new(stx, sty)) {
+                                    any_override = true;
+                                    break 'check;
+                                }
+                            }
+                        }
+                        if !any_override {
+                            let v = src.default_value;
+                            self.tiles.insert(
+                                coord,
+                                Arc::new(TileData::new_solid(
+                                    TileFormat::Grayscale8Bit,
+                                    TileKind::Mask,
+                                    [v, v, v, v],
+                                )),
+                            );
+                            continue;
+                        }
+                    }
+                    let raw = src.read_rect(src_rect);
+                    self.set_tile_raw(coord, raw);
+                }
+            }
+        }
+
+        self.recompute_bounds();
+        self.bump_version();
     }
 
     /// Samples a single pixel's selection coverage (`0..=255`) in O(1).
@@ -376,6 +572,7 @@ impl SparseSelectionMask {
 
     /// Writes a rectangular 8-bit mask buffer into the sparse selection grid using `mode`.
     pub fn combine_rect(&mut self, rect: RectI32, incoming: &[u8], mode: SelectionCombineMode) {
+        self.preview_offset = (0, 0);
         let doc_rect = RectI32::new(0, 0, self.doc_width, self.doc_height);
         if mode == SelectionCombineMode::Replace {
             self.default_value = 0;
@@ -607,6 +804,7 @@ impl SparseSelectionMask {
 
     /// Inverts the selection mask in O(allocated tiles) — zero full-canvas allocation!
     pub fn invert(&mut self) {
+        self.preview_offset = (0, 0);
         self.default_value = 255u8.saturating_sub(self.default_value);
         let coords: Vec<TileCoord> = self.tiles.keys().copied().collect();
         for coord in coords {
@@ -643,6 +841,7 @@ impl SparseSelectionMask {
     }
 
     fn expand_or_contract_banded(&mut self, pixels: i32, band_px: usize) {
+        self.preview_offset = (0, 0);
         if pixels == 0 || self.bounds.is_empty() {
             return;
         }
@@ -760,6 +959,7 @@ impl SparseSelectionMask {
     }
 
     fn feather_banded(&mut self, radius: f32, band_px: usize) {
+        self.preview_offset = (0, 0);
         if radius <= 0.1 || self.bounds.is_empty() {
             return;
         }
@@ -849,6 +1049,7 @@ impl SparseSelectionMask {
             bounds: self.bounds,
             version: self.version,
             floating: None,
+            preview_offset: (0, 0),
         }
     }
 
@@ -873,6 +1074,7 @@ impl SparseSelectionMask {
 
     /// Commits `256×256` 8-bit alpha tiles (from Select Pen / Select Eraser) onto this selection mask.
     pub fn apply_alpha_tiles(&mut self, alpha_tiles: &[(TileCoord, Vec<u8>)], erase: bool) {
+        self.preview_offset = (0, 0);
         if alpha_tiles.is_empty() {
             return;
         }

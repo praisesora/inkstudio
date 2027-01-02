@@ -18,7 +18,9 @@ import type { TileFormat } from '../../utils/tauriEnv';
 import {
   LASSO_MIN_SPACING_PX,
   computePolygonBounds,
-  isPointInSelection,
+  computeSelectionBorderHitRadiusDoc,
+  isPointNearSelectionBounds,
+  isPointOnSelectionBorder,
   selectionMetaToCanvasSelection,
   SelectionTileSnapshot,
 } from '../../utils/selectionUtils';
@@ -39,11 +41,12 @@ import {
   nativeSelectionFeather,
   nativeSelectionFillColor,
   nativeSelectionGetState,
+  nativeSelectionHitTestBorder,
   nativeSelectionInvert,
-  nativeSelectionLiftFloating,
-  nativeSelectionMoveFloating,
   nativeSelectionMoveToNewLayer,
   nativeSelectionPaste,
+  nativeSelectionPreviewOffset,
+  nativeSelectionTranslate,
   nativeTransformBegin,
   whenNativeVectorRasterIdle,
   isCpuCompatibilityModeError,
@@ -58,6 +61,7 @@ import {
 } from '../../utils/nativeEngineBridge';
 import { documentStoreActions, toolStoreActions, useDocumentStore, useToolStore } from '../../stores';
 import { resolveSelectionCombineMode } from '../../utils/toolParams';
+import { isSelectionCombineTool } from '../../utils/shortcutManager';
 import { multiplayerService } from '../../services/multiplayerService';
 import { whenLayerMoveIsDone } from '../../utils/layerMoveDrag';
 import { t } from '../../i18n';
@@ -67,7 +71,6 @@ import { guardCollabEdit } from '../../utils/collabEditGuard';
 import {
   getEffectiveLockReason,
   getLockToastMessage,
-  isLayerEffectivelyLocked,
   isLayerMaskDisabled,
   isMaskEditTargetActive,
   layerHasMask,
@@ -236,6 +239,7 @@ export interface UseSelectionToolsParams {
   activeLayer: LayerItem | undefined;
   activeLayerId: string;
   selectedLayerIds: string[];
+  zoomRef?: React.RefObject<number>;
   flushPendingHistoryTasks?: () => void;
   /** Closes the text editor; returns the layer if a text was stored. */
   finishOpenText?: () => LayerItem | undefined;
@@ -343,12 +347,45 @@ const whenLayerIsReady = (floating: Promise<unknown> | null, hasText: boolean) =
   return hasText ? whenTextIsStored(before) : before;
 };
 
+/** Screen pixels the pointer must travel on the marching ants border before a press becomes a drag. */
+const SELECTION_DRAG_THRESHOLD_PX = 3;
+
+type SelectionBorderDragState =
+  | {
+      phase: 'checking';
+      seq: number;
+      tool: 'select-rect' | 'select-lasso' | 'select-wand';
+      combineMode: NativeSelectionCombineMode;
+      docId: string | null;
+      startPt: { x: number; y: number };
+      origSelection: CanvasSelection;
+      latestPt: { x: number; y: number };
+      bufferedSamples: Array<{ x: number; y: number }>;
+      released: boolean;
+      releasedPt: { x: number; y: number } | null;
+    }
+  | {
+      phase: 'moving';
+      tool: 'select-rect' | 'select-lasso' | 'select-wand';
+      docId: string | null;
+      startPt: { x: number; y: number };
+      origSelection: CanvasSelection;
+      hasDragged: boolean;
+      hasSentPreview: boolean;
+      lastDx: number;
+      lastDy: number;
+      inFlight: Promise<void> | null;
+      pendingOffset: { dx: number; dy: number } | null;
+      cancelled: boolean;
+    };
+
 export function useSelectionTools({
   dimensions,
   layers,
   activeLayer,
   activeLayerId,
   selectedLayerIds,
+  zoomRef,
   flushPendingHistoryTasks,
   finishOpenText,
   updateLayerThumbnail,
@@ -357,17 +394,14 @@ export function useSelectionTools({
   showToast,
 }: UseSelectionToolsParams): UseSelectionToolsResult {
   const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
+  const activeTool = useToolStore((s) => s.tool);
   const [selection, setSelection] = useState<CanvasSelection | null>(null);
   const [transformSession, setTransformSession] = useState<TransformSession | null>(null);
 
   const isSelectionPenDrawingRef = useRef<boolean>(false);
-  const selectionDragRef = useRef<{
-    isDragging: boolean;
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-  } | null>(null);
+  const selectionDragRef = useRef<SelectionBorderDragState | null>(null);
+  const borderCheckSeqRef = useRef<number>(0);
+  const pendingBorderCommitRef = useRef<Promise<void>>(Promise.resolve());
   const selectRectStartRef = useRef<{ x: number; y: number; mode: NativeSelectionCombineMode } | null>(
     null
   );
@@ -400,6 +434,37 @@ export function useSelectionTools({
 
   const isMountedRef = useRef<boolean>(true);
 
+  const enqueueBorderCommit = useCallback((task: () => Promise<void>) => {
+    const next = pendingBorderCommitRef.current.then(task, task);
+    pendingBorderCommitRef.current = next.catch(() => {});
+    return next;
+  }, []);
+
+  const cancelActiveBorderDrag = useCallback(
+    (restoreOrig: boolean) => {
+      borderCheckSeqRef.current += 1;
+      const cur = selectionDragRef.current;
+      selectionDragRef.current = null;
+      if (!cur) return;
+      if (cur.phase === 'moving') {
+        cur.cancelled = true;
+        cur.pendingOffset = null;
+        if (restoreOrig) {
+          setSelection(cur.origSelection);
+        }
+        if (isNativeCanvasActive() && cur.hasSentPreview) {
+          const wait = cur.inFlight;
+          const docId = cur.docId;
+          void enqueueBorderCommit(async () => {
+            if (wait) await wait;
+            await nativeSelectionPreviewOffset(0, 0, docId).catch(() => {});
+          });
+        }
+      }
+    },
+    [enqueueBorderCommit]
+  );
+
   // Keep React selection action-bar metadata synchronized with native Rust SparseSelectionMask
   // (including SelectPen / SelectEraser strokes painted directly in DX12 and document tab switches!)
   useEffect(() => {
@@ -408,18 +473,23 @@ export function useSelectionTools({
       if (!isMountedRef.current) return;
       const curDocId = documentStore.getActiveDocumentId();
       if (curDocId && ev.docId && ev.docId !== curDocId) return;
+      const drag = selectionDragRef.current;
+      if (drag?.phase === 'moving' && (!ev.docId || !drag.docId || ev.docId === drag.docId)) {
+        return;
+      }
       setSelection(selectionMetaToCanvasSelection(ev.selection));
     });
     return () => {
+      cancelActiveBorderDrag(false);
       isMountedRef.current = false;
       unsub();
     };
-  }, []);
+  }, [cancelActiveBorderDrag]);
 
   useEffect(() => {
     selectRectStartRef.current = null;
     lassoPointsRef.current = [];
-    selectionDragRef.current = null;
+    cancelActiveBorderDrag(false);
     if (!activeDocumentId) {
       setSelection(null);
       return;
@@ -439,36 +509,48 @@ export function useSelectionTools({
     return () => {
       cancelled = true;
     };
-  }, [activeDocumentId]);
+  }, [activeDocumentId, cancelActiveBorderDrag]);
 
-  const restoreSelectionFromHistory = useCallback((sel: CanvasSelection | null) => {
-    selectRectStartRef.current = null;
-    lassoPointsRef.current = [];
-    selectionDragRef.current = null;
-    isSelectionPenDrawingRef.current = false;
-    setSelection(sel);
-  }, []);
+  const restoreSelectionFromHistory = useCallback(
+    (sel: CanvasSelection | null) => {
+      selectRectStartRef.current = null;
+      lassoPointsRef.current = [];
+      cancelActiveBorderDrag(false);
+      isSelectionPenDrawingRef.current = false;
+      setSelection(sel);
+    },
+    [cancelActiveBorderDrag]
+  );
 
-  const handleCommitFloatingSelection = useCallback(async (): Promise<void> => {
-    if (!selection?.floating) return;
+  const commitFloatingAndGetSelection = useCallback(async (): Promise<CanvasSelection | null> => {
+    if (!selection?.floating) return selection;
     const docId = documentStore.getActiveDocumentId();
     const lid = selection.floating.layerId || activeLayerId;
     try {
       const meta = await nativeSelectionCommitFloating(docId);
-      setSelection(selectionMetaToCanvasSelection(meta));
+      const next = selectionMetaToCanvasSelection(meta);
+      setSelection(next);
       if (lid) updateLayerThumbnail(lid, true);
+      return next;
     } catch {
-      // Ignore commit failure
+      return { ...selection, floating: null };
     }
   }, [selection, activeLayerId, updateLayerThumbnail]);
 
-  const handleDeselect = useCallback((_recordHistory?: boolean | unknown) => {
-    selectRectStartRef.current = null;
-    lassoPointsRef.current = [];
-    selectionDragRef.current = null;
-    setSelection(null);
-    void nativeDeselect(documentStore.getActiveDocumentId()).catch(() => {});
-  }, []);
+  const handleCommitFloatingSelection = useCallback(async (): Promise<void> => {
+    await commitFloatingAndGetSelection();
+  }, [commitFloatingAndGetSelection]);
+
+  const handleDeselect = useCallback(
+    (_recordHistory?: boolean | unknown) => {
+      selectRectStartRef.current = null;
+      lassoPointsRef.current = [];
+      cancelActiveBorderDrag(false);
+      setSelection(null);
+      void nativeDeselect(documentStore.getActiveDocumentId()).catch(() => {});
+    },
+    [cancelActiveBorderDrag]
+  );
 
   const handleClearSelection = useCallback(() => {
     if (!selection) return;
@@ -1009,9 +1091,323 @@ export function useSelectionTools({
 
   // --- Pointer Interactions for Selection Tools ---
 
+  const flushBorderPreviewOffset = useCallback(
+    (state: Extract<SelectionBorderDragState, { phase: 'moving' }>) => {
+      if (state.inFlight || !state.pendingOffset || state.cancelled) return;
+      const { dx, dy } = state.pendingOffset;
+      state.pendingOffset = null;
+      state.inFlight = nativeSelectionPreviewOffset(dx, dy, state.docId)
+        .then(() => {})
+        .catch(() => {})
+        .finally(() => {
+          state.inFlight = null;
+          if (selectionDragRef.current === state && !state.cancelled) {
+            flushBorderPreviewOffset(state);
+          }
+        });
+    },
+    []
+  );
+
+  const updateBorderMoveDrag = useCallback(
+    (state: Extract<SelectionBorderDragState, { phase: 'moving' }>, pt: { x: number; y: number }) => {
+      const zoom = Math.max(0.05, zoomRef?.current ?? 1);
+      if (!state.hasDragged) {
+        const screenDist = Math.hypot(pt.x - state.startPt.x, pt.y - state.startPt.y) * zoom;
+        if (screenDist < SELECTION_DRAG_THRESHOLD_PX) return;
+        state.hasDragged = true;
+      }
+      const dx = Math.round(pt.x - state.startPt.x);
+      const dy = Math.round(pt.y - state.startPt.y);
+      if (dx === state.lastDx && dy === state.lastDy) return;
+      state.lastDx = dx;
+      state.lastDy = dy;
+      const orig = state.origSelection;
+      setSelection({
+        ...orig,
+        bounds: {
+          ...orig.bounds,
+          x: orig.bounds.x + dx,
+          y: orig.bounds.y + dy,
+        },
+        polygon: orig.polygon
+          ? orig.polygon.map((p) => ({ x: p.x + dx, y: p.y + dy }))
+          : undefined,
+        floating: null,
+      });
+      if (isNativeCanvasActive()) {
+        state.hasSentPreview = true;
+        state.pendingOffset = { dx, dy };
+        flushBorderPreviewOffset(state);
+      }
+    },
+    [flushBorderPreviewOffset, zoomRef]
+  );
+
+  const finishBorderMoveDrag = useCallback(
+    (state: Extract<SelectionBorderDragState, { phase: 'moving' }>) => {
+      const { lastDx: dx, lastDy: dy, docId } = state;
+      state.pendingOffset = null;
+
+      // Click on marching ants without dragging (or dragged back to origin): no-op
+      if (!state.hasDragged || (dx === 0 && dy === 0)) {
+        if (isNativeCanvasActive() && state.hasSentPreview) {
+          const wait = state.inFlight;
+          void enqueueBorderCommit(async () => {
+            if (wait) await wait;
+            await nativeSelectionPreviewOffset(0, 0, docId).catch(() => {});
+          });
+        }
+        setSelection(state.origSelection);
+        return;
+      }
+
+      if (isNativeCanvasActive()) {
+        const wait = state.inFlight;
+        void enqueueBorderCommit(async () => {
+          if (wait) await wait;
+          const meta = await nativeSelectionTranslate(dx, dy, docId).catch(() => null);
+          if (meta && isMountedRef.current && selectionDragRef.current === null) {
+            setSelection(selectionMetaToCanvasSelection(meta));
+          }
+        });
+      } else {
+        const orig = state.origSelection;
+        const x0 = Math.max(0, orig.bounds.x + dx);
+        const y0 = Math.max(0, orig.bounds.y + dy);
+        const x1 = Math.min(dimensions.width, orig.bounds.x + orig.bounds.width + dx);
+        const y1 = Math.min(dimensions.height, orig.bounds.y + orig.bounds.height + dy);
+        if (x1 <= x0 || y1 <= y0) {
+          setSelection(null);
+        } else {
+          setSelection({
+            ...orig,
+            bounds: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
+            polygon: orig.polygon
+              ? orig.polygon.map((p) => ({ x: p.x + dx, y: p.y + dy }))
+              : undefined,
+            floating: null,
+          });
+        }
+      }
+    },
+    [dimensions.height, dimensions.width, enqueueBorderCommit]
+  );
+
+  // Escape or window blur cancels an active selection-outline drag and snaps the marching ants back.
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || !selectionDragRef.current) return;
+      if (selectionDragRef.current.phase === 'moving') {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      cancelActiveBorderDrag(true);
+    };
+    const onBlur = () => {
+      if (selectionDragRef.current) {
+        cancelActiveBorderDrag(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [cancelActiveBorderDrag]);
+
+  // Switching away from the active selection tool mid-drag cancels and resets preview_offset.
+  useEffect(() => {
+    if (selectionDragRef.current && selectionDragRef.current.tool !== activeTool) {
+      cancelActiveBorderDrag(true);
+    }
+  }, [activeTool, cancelActiveBorderDrag]);
+
+  const triggerMagicWandAt = useCallback(
+    (pt: { x: number; y: number }, combineMode: NativeSelectionCombineMode, docId: string | null) => {
+      const px = Math.floor(pt.x);
+      const py = Math.floor(pt.y);
+      if (px < 0 || px >= dimensions.width || py < 0 || py >= dimensions.height) return;
+      const { wandSettings } = useToolStore.getState();
+      const referMode: NativeWandReferMode =
+        wandSettings.referMode === 'all'
+          ? 'all'
+          : wandSettings.referMode === 'reference'
+            ? 'reference'
+            : 'active';
+      void nativeSelectMagicWand({
+        docId,
+        x: px,
+        y: py,
+        tolerance: wandSettings.tolerance ?? 32,
+        contiguous: wandSettings.contiguous ?? true,
+        antiAlias: wandSettings.antiAlias ?? true,
+        referMode,
+        mode: combineMode,
+      })
+        .then((meta) => {
+          if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
+        })
+        .catch(() => {});
+    },
+    [dimensions.height, dimensions.width]
+  );
+
+  const commitRectSelection = useCallback(
+    (
+      s: { x: number; y: number; mode: NativeSelectionCombineMode },
+      pt: { x: number; y: number },
+      docId: string | null
+    ) => {
+      const x0 = Math.max(0, Math.min(dimensions.width, Math.floor(Math.min(s.x, pt.x))));
+      const y0 = Math.max(0, Math.min(dimensions.height, Math.floor(Math.min(s.y, pt.y))));
+      const x1 = Math.max(0, Math.min(dimensions.width, Math.ceil(Math.max(s.x, pt.x))));
+      const y1 = Math.max(0, Math.min(dimensions.height, Math.ceil(Math.max(s.y, pt.y))));
+      const w = x1 - x0;
+      const h = y1 - y0;
+      if (w < 2 || h < 2) {
+        if (s.mode === 'replace') {
+          handleDeselect();
+        } else if (isNativeCanvasActive()) {
+          void nativeSelectionGetState(docId)
+            .then((meta) => {
+              if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (isNativeCanvasActive()) {
+        void nativeSelectRect({ docId, x: x0, y: y0, width: w, height: h, mode: s.mode })
+          .then((meta) => {
+            if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
+          })
+          .catch(() => {});
+      } else {
+        setSelection({
+          type: 'rect',
+          bounds: { x: x0, y: y0, width: w, height: h },
+        });
+      }
+    },
+    [dimensions.height, dimensions.width, handleDeselect]
+  );
+
+  const commitLassoSelection = useCallback(
+    (
+      rawPts: Array<{ x: number; y: number }>,
+      mode: NativeSelectionCombineMode,
+      docId: string | null
+    ) => {
+      const pts = rawPts.map((p): [number, number] => [p.x, p.y]);
+      if (pts.length < 3) {
+        if (mode === 'replace') {
+          handleDeselect();
+        } else if (isNativeCanvasActive()) {
+          void nativeSelectionGetState(docId)
+            .then((meta) => {
+              if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (isNativeCanvasActive()) {
+        void nativeSelectLasso({ docId, points: pts, antiAlias: true, mode })
+          .then((meta) => {
+            if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
+          })
+          .catch(() => {});
+      } else {
+        const polyBounds = computePolygonBounds(rawPts);
+        const x0 = Math.max(0, Math.min(dimensions.width, Math.floor(polyBounds.x)));
+        const y0 = Math.max(0, Math.min(dimensions.height, Math.floor(polyBounds.y)));
+        const x1 = Math.max(
+          0,
+          Math.min(dimensions.width, Math.ceil(polyBounds.x + polyBounds.width))
+        );
+        const y1 = Math.max(
+          0,
+          Math.min(dimensions.height, Math.ceil(polyBounds.y + polyBounds.height))
+        );
+        if (x1 - x0 < 2 || y1 - y0 < 2) {
+          if (mode === 'replace') handleDeselect();
+        } else {
+          setSelection({
+            type: 'lasso',
+            bounds: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
+            polygon: rawPts,
+          });
+        }
+      }
+    },
+    [dimensions.height, dimensions.width, handleDeselect]
+  );
+
+  const beginNewSelectionDraw = useCallback(
+    (
+      tool: 'select-rect' | 'select-lasso' | 'select-wand',
+      combineMode: NativeSelectionCombineMode,
+      startPt: { x: number; y: number },
+      docId: string | null,
+      bufferedSamples?: Array<{ x: number; y: number }>,
+      releasedPt?: { x: number; y: number } | null
+    ) => {
+      if (tool === 'select-wand') {
+        triggerMagicWandAt(startPt, combineMode, docId);
+        return;
+      }
+      if (tool === 'select-rect') {
+        const start = { x: startPt.x, y: startPt.y, mode: combineMode };
+        if (releasedPt) {
+          commitRectSelection(start, releasedPt, docId);
+          return;
+        }
+        selectRectStartRef.current = start;
+        const curPt =
+          bufferedSamples && bufferedSamples.length > 0
+            ? bufferedSamples[bufferedSamples.length - 1]
+            : startPt;
+        const x0 = Math.max(0, Math.min(dimensions.width, Math.floor(Math.min(start.x, curPt.x))));
+        const y0 = Math.max(0, Math.min(dimensions.height, Math.floor(Math.min(start.y, curPt.y))));
+        const x1 = Math.max(0, Math.min(dimensions.width, Math.ceil(Math.max(start.x, curPt.x))));
+        const y1 = Math.max(0, Math.min(dimensions.height, Math.ceil(Math.max(start.y, curPt.y))));
+        setSelection({
+          type: 'rect',
+          bounds: { x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0) },
+          isDraftPreview: true,
+        });
+        return;
+      }
+      if (tool === 'select-lasso') {
+        const pts: Array<{ x: number; y: number }> = [startPt];
+        if (bufferedSamples) {
+          for (const p of bufferedSamples) {
+            const last = pts[pts.length - 1];
+            if (Math.hypot(p.x - last.x, p.y - last.y) >= LASSO_MIN_SPACING_PX) pts.push(p);
+          }
+        }
+        if (releasedPt) {
+          commitLassoSelection(pts, combineMode, docId);
+          return;
+        }
+        lassoModeRef.current = combineMode;
+        lassoPointsRef.current = pts;
+        setSelection({
+          type: 'lasso',
+          bounds: computePolygonBounds(pts),
+          polygon: [...pts],
+          isDraftPreview: true,
+        });
+      }
+    },
+    [commitLassoSelection, commitRectSelection, dimensions.height, dimensions.width, triggerMagicWandAt]
+  );
+
   const handleSelectionPointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>, pt: { x: number; y: number }): boolean => {
-      const { tool, wandSettings, selectionMode } = useToolStore.getState();
+      const { tool, selectionMode } = useToolStore.getState();
       if (
         tool !== 'select-rect' &&
         tool !== 'select-lasso' &&
@@ -1030,39 +1426,128 @@ export function useSelectionTools({
       e.preventDefault();
       const combineMode = getCombineMode(selectionMode, e);
       const docId = documentStore.getActiveDocumentId();
+      const radiusDoc = computeSelectionBorderHitRadiusDoc(zoomRef?.current ?? 1);
 
-      // Drag inside existing selection (with no modifier keys) lifts floating selection on GPU
+      // Dragging on the marching ants border (in Replace mode) moves ONLY the selection mask.
       if (
         combineMode === 'replace' &&
+        isSelectionCombineTool(tool) &&
         selection &&
         !selection.isDraftPreview &&
-        isPointInSelection(pt.x, pt.y, selection) &&
-        tool !== 'select-wand'
+        isPointNearSelectionBounds(pt.x, pt.y, selection, radiusDoc)
       ) {
-        if (!activeLayer || activeLayer.type !== 'raster' || isLayerEffectivelyLocked(layers, activeLayerId)) {
+        const hadFloating = Boolean(selection.floating);
+        const committedSelection: CanvasSelection = hadFloating
+          ? { ...selection, floating: null }
+          : selection;
+
+        if (isNativeCanvasActive()) {
+          try {
+            (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore
+          }
+          const seq = ++borderCheckSeqRef.current;
+          const checking: Extract<SelectionBorderDragState, { phase: 'checking' }> = {
+            phase: 'checking',
+            seq,
+            tool,
+            combineMode,
+            docId,
+            startPt: pt,
+            origSelection: committedSelection,
+            latestPt: pt,
+            bufferedSamples: [],
+            released: false,
+            releasedPt: null,
+          };
+          selectionDragRef.current = checking;
+
+          const prepare = async (): Promise<boolean> => {
+            await pendingBorderCommitRef.current;
+            if (hadFloating) {
+              const committed = await commitFloatingAndGetSelection();
+              if (!committed) return false;
+              checking.origSelection = committed;
+            }
+            return nativeSelectionHitTestBorder(Math.round(pt.x), Math.round(pt.y), radiusDoc, docId);
+          };
+          void prepare()
+            .catch(() => false)
+            .then((onBorder) => {
+              if (!isMountedRef.current) return;
+              if (selectionDragRef.current !== checking || borderCheckSeqRef.current !== seq) {
+                return;
+              }
+              if (onBorder) {
+                const moving: Extract<SelectionBorderDragState, { phase: 'moving' }> = {
+                  phase: 'moving',
+                  tool: checking.tool,
+                  docId,
+                  startPt: checking.startPt,
+                  origSelection: checking.origSelection,
+                  hasDragged: false,
+                  hasSentPreview: false,
+                  lastDx: 0,
+                  lastDy: 0,
+                  inFlight: null,
+                  pendingOffset: null,
+                  cancelled: false,
+                };
+                selectionDragRef.current = moving;
+                const finalPt = checking.released
+                  ? (checking.releasedPt ?? checking.latestPt)
+                  : checking.bufferedSamples.length > 0
+                    ? checking.latestPt
+                    : null;
+                if (finalPt) {
+                  updateBorderMoveDrag(moving, finalPt);
+                }
+                if (checking.released) {
+                  selectionDragRef.current = null;
+                  finishBorderMoveDrag(moving);
+                }
+              } else {
+                selectionDragRef.current = null;
+                beginNewSelectionDraw(
+                  checking.tool,
+                  checking.combineMode,
+                  checking.startPt,
+                  checking.docId,
+                  checking.bufferedSamples,
+                  checking.released ? (checking.releasedPt ?? checking.latestPt) : null
+                );
+              }
+            });
           return true;
         }
-        if (!selection.floating && !guardCollabEdit(activeLayerId)) return true;
-        try {
-          (e.target as HTMLElement).setPointerCapture(e.pointerId);
-        } catch {
-          // Ignore
+
+        // Non-native fallback (unit tests): synchronous exact border check on rect / lasso polygon
+        if (isPointOnSelectionBorder(pt.x, pt.y, committedSelection, radiusDoc)) {
+          if (hadFloating) {
+            void handleCommitFloatingSelection();
+          }
+          try {
+            (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore
+          }
+          selectionDragRef.current = {
+            phase: 'moving',
+            tool,
+            docId,
+            startPt: pt,
+            origSelection: committedSelection,
+            hasDragged: false,
+            hasSentPreview: false,
+            lastDx: 0,
+            lastDy: 0,
+            inFlight: null,
+            pendingOffset: null,
+            cancelled: false,
+          };
+          return true;
         }
-        const origX = selection.floating ? selection.floating.x : selection.bounds.x;
-        const origY = selection.floating ? selection.floating.y : selection.bounds.y;
-        selectionDragRef.current = {
-          isDragging: true,
-          startX: pt.x,
-          startY: pt.y,
-          origX,
-          origY,
-        };
-        if (!selection.floating) {
-          void nativeSelectionLiftFloating(activeLayerId, docId)
-            .then((meta) => setSelection(selectionMetaToCanvasSelection(meta)))
-            .catch(() => {});
-        }
-        return true;
       }
 
       // Commit floating pixels before creating a brand-new selection
@@ -1070,68 +1555,25 @@ export function useSelectionTools({
         handleCommitFloatingSelection();
       }
 
-      if (tool === 'select-wand') {
-        const px = Math.floor(pt.x);
-        const py = Math.floor(pt.y);
-        if (px < 0 || px >= dimensions.width || py < 0 || py >= dimensions.height) return true;
-        const referMode: NativeWandReferMode =
-          wandSettings.referMode === 'all'
-            ? 'all'
-            : wandSettings.referMode === 'reference'
-              ? 'reference'
-              : 'active';
-        void nativeSelectMagicWand({
-          docId,
-          x: px,
-          y: py,
-          tolerance: wandSettings.tolerance ?? 32,
-          contiguous: wandSettings.contiguous ?? true,
-          antiAlias: wandSettings.antiAlias ?? true,
-          referMode,
-          mode: combineMode,
-        })
-          .then((meta) => setSelection(selectionMetaToCanvasSelection(meta)))
-          .catch(() => {});
-        return true;
+      if (tool !== 'select-wand') {
+        try {
+          (e.target as HTMLElement).setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore
+        }
       }
 
-      try {
-        (e.target as HTMLElement).setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore
-      }
-
-      if (tool === 'select-rect') {
-        selectRectStartRef.current = { x: pt.x, y: pt.y, mode: combineMode };
-        setSelection({
-          type: 'rect',
-          bounds: { x: Math.floor(pt.x), y: Math.floor(pt.y), width: 0, height: 0 },
-          isDraftPreview: true,
-        });
-        return true;
-      }
-
-      if (tool === 'select-lasso') {
-        lassoModeRef.current = combineMode;
-        lassoPointsRef.current = [pt];
-        setSelection({
-          type: 'lasso',
-          bounds: { x: Math.floor(pt.x), y: Math.floor(pt.y), width: 0, height: 0 },
-          polygon: [pt],
-          isDraftPreview: true,
-        });
-        return true;
-      }
-
-      return false;
+      beginNewSelectionDraw(tool, combineMode, pt, docId);
+      return true;
     },
     [
       selection,
-      activeLayer,
-      activeLayerId,
-      dimensions.width,
-      dimensions.height,
+      zoomRef,
+      commitFloatingAndGetSelection,
       handleCommitFloatingSelection,
+      updateBorderMoveDrag,
+      finishBorderMoveDrag,
+      beginNewSelectionDraw,
     ]
   );
 
@@ -1139,22 +1581,18 @@ export function useSelectionTools({
     (pt: { x: number; y: number }, samples?: Array<{ x: number; y: number }>): boolean => {
       const { tool } = useToolStore.getState();
 
-      if (selectionDragRef.current?.isDragging) {
-        const d = selectionDragRef.current;
-        const newX = Math.round(d.origX + (pt.x - d.startX));
-        const newY = Math.round(d.origY + (pt.y - d.startY));
-        void nativeSelectionMoveFloating(newX, newY, documentStore.getActiveDocumentId()).catch(
-          () => {}
-        );
-        setSelection((prev) =>
-          prev
-            ? {
-                ...prev,
-                bounds: { ...prev.bounds, x: newX, y: newY },
-                floating: prev.floating ? { ...prev.floating, x: newX, y: newY } : prev.floating,
-              }
-            : null
-        );
+      if (selectionDragRef.current) {
+        const drag = selectionDragRef.current;
+        if (drag.phase === 'checking') {
+          drag.latestPt = pt;
+          if (samples && samples.length > 0) {
+            drag.bufferedSamples.push(...samples);
+          } else {
+            drag.bufferedSamples.push(pt);
+          }
+          return true;
+        }
+        updateBorderMoveDrag(drag, pt);
         return true;
       }
 
@@ -1193,7 +1631,7 @@ export function useSelectionTools({
 
       return false;
     },
-    [dimensions.height, dimensions.width, scheduleLassoPreview]
+    [dimensions.height, dimensions.width, scheduleLassoPreview, updateBorderMoveDrag]
   );
 
   const handleSelectionPointerUp = useCallback(
@@ -1210,98 +1648,36 @@ export function useSelectionTools({
 
       const docId = documentStore.getActiveDocumentId();
 
-      if (selectionDragRef.current?.isDragging) {
+      if (selectionDragRef.current) {
+        const drag = selectionDragRef.current;
+        if (drag.phase === 'checking') {
+          drag.released = true;
+          drag.releasedPt = pt;
+          return true;
+        }
         selectionDragRef.current = null;
+        finishBorderMoveDrag(drag);
         return true;
       }
 
       if (selectRectStartRef.current) {
         const s = selectRectStartRef.current;
         selectRectStartRef.current = null;
-        const x0 = Math.max(0, Math.min(dimensions.width, Math.floor(Math.min(s.x, pt.x))));
-        const y0 = Math.max(0, Math.min(dimensions.height, Math.floor(Math.min(s.y, pt.y))));
-        const x1 = Math.max(0, Math.min(dimensions.width, Math.ceil(Math.max(s.x, pt.x))));
-        const y1 = Math.max(0, Math.min(dimensions.height, Math.ceil(Math.max(s.y, pt.y))));
-        const w = x1 - x0;
-        const h = y1 - y0;
-        if (w < 2 || h < 2) {
-          if (s.mode === 'replace') {
-            handleDeselect();
-          } else if (isNativeCanvasActive()) {
-            void nativeSelectionGetState(docId)
-              .then((meta) => {
-                if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
-              })
-              .catch(() => {});
-          }
-          return true;
-        }
-        if (isNativeCanvasActive()) {
-          void nativeSelectRect({ docId, x: x0, y: y0, width: w, height: h, mode: s.mode })
-            .then((meta) => {
-              if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
-            })
-            .catch(() => {});
-        } else {
-          setSelection({
-            type: 'rect',
-            bounds: { x: x0, y: y0, width: w, height: h },
-          });
-        }
+        commitRectSelection(s, pt, docId);
         return true;
       }
 
       if (lassoPointsRef.current.length > 0) {
         const rawPts = lassoPointsRef.current;
-        const pts = rawPts.map((p): [number, number] => [p.x, p.y]);
         const mode = lassoModeRef.current;
         lassoPointsRef.current = [];
-        if (pts.length < 3) {
-          if (mode === 'replace') {
-            handleDeselect();
-          } else if (isNativeCanvasActive()) {
-            void nativeSelectionGetState(docId)
-              .then((meta) => {
-                if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
-              })
-              .catch(() => {});
-          }
-          return true;
-        }
-        if (isNativeCanvasActive()) {
-          void nativeSelectLasso({ docId, points: pts, antiAlias: true, mode })
-            .then((meta) => {
-              if (isMountedRef.current) setSelection(selectionMetaToCanvasSelection(meta));
-            })
-            .catch(() => {});
-        } else {
-          const polyBounds = computePolygonBounds(rawPts);
-          const x0 = Math.max(0, Math.min(dimensions.width, Math.floor(polyBounds.x)));
-          const y0 = Math.max(0, Math.min(dimensions.height, Math.floor(polyBounds.y)));
-          const x1 = Math.max(
-            0,
-            Math.min(dimensions.width, Math.ceil(polyBounds.x + polyBounds.width))
-          );
-          const y1 = Math.max(
-            0,
-            Math.min(dimensions.height, Math.ceil(polyBounds.y + polyBounds.height))
-          );
-          if (x1 - x0 < 2 || y1 - y0 < 2) {
-            if (mode === 'replace') handleDeselect();
-          } else {
-            setSelection({
-              type: 'lasso',
-              bounds: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
-              polygon: rawPts,
-            });
-          }
-        }
+        commitLassoSelection(rawPts, mode, docId);
         return true;
       }
 
       return false;
     },
-    [dimensions.height, dimensions.width, handleDeselect]
+    [commitLassoSelection, commitRectSelection, finishBorderMoveDrag]
   );
 
   // Unused layers reference kept in signature for caller compatibility

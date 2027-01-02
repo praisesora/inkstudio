@@ -128,6 +128,22 @@ export const SELECT_LASSO_CURSOR_CSS = SELECTION_COMBINE_CURSORS['select-lasso']
 
 export const SELECT_WAND_CURSOR_CSS = SELECTION_COMBINE_CURSORS['select-wand'].replace;
 
+/**
+ * Dual-stroke black+white Move Selection cursor (pointer arrow + small dashed marquee box)
+ * shown when hovering over the marching ants border with a selection tool in Replace mode.
+ */
+export const SELECT_MOVE_CURSOR_CSS = (() => {
+  const arrow = `<path d='M5 3v15l4-3.5 2.5 5.5 2.2-1-2.5-5.3 4.8-.2z'/>`;
+  const marquee = `<path d='M18 18h3M24 18h3M27 21v3M24 27h3M18 27h3M18 21v3'/>`;
+  const svg =
+    `<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'>` +
+    `<g stroke='#000000' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round' fill='none'>${arrow}${marquee}</g>` +
+    `<path d='M5 3v15l4-3.5 2.5 5.5 2.2-1-2.5-5.3 4.8-.2z' fill='#ffffff' stroke='#000000' stroke-width='1.1' stroke-linejoin='round'/>` +
+    `<g stroke='#ffffff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'>${marquee}</g>` +
+    `</svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 5 3, move`;
+})();
+
 export const SELECT_PEN_CURSOR_CSS = buildDualStrokeCursorCss(
   `<path d='M17 28l1.2-4.2L25.5 16.5a1.8 1.8 0 0 1 2.5 2.5L20.7 26.3 17 28z'/><path d='M24.5 26.5h5M27 24v5'/>`
 );
@@ -471,6 +487,7 @@ export interface CursorStyleParams {
   tool: ToolType;
   fillMethod?: FillMethod;
   selectionCombineMode?: SelectionCombineCursorMode;
+  isHoveringSelectionMove?: boolean;
   activeLayerLocked?: boolean;
   liquifyTarget?: 'current' | 'selected' | 'visible';
   /** Cursor picked for the brush, `none` when only its outline shows */
@@ -643,6 +660,7 @@ export function getCursorStyle({
   tool,
   fillMethod,
   selectionCombineMode = 'replace',
+  isHoveringSelectionMove = false,
   activeLayerLocked = false,
   liquifyTarget,
   brushCursorCss = 'none',
@@ -696,6 +714,13 @@ export function getCursorStyle({
   }
   if (tool === 'easy-fill' || (tool === 'fill' && fillMethod === 'paint-unfilled')) {
     return { cursor: isOverCanvas ? 'none' : 'default' };
+  }
+  if (
+    isHoveringSelectionMove &&
+    selectionCombineMode === 'replace' &&
+    (tool === 'select-rect' || tool === 'select-lasso' || tool === 'select-wand')
+  ) {
+    return { cursor: SELECT_MOVE_CURSOR_CSS };
   }
   if (tool === 'select-rect') {
     return { cursor: SELECTION_COMBINE_CURSORS['select-rect'][selectionCombineMode] };

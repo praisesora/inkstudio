@@ -1,8 +1,16 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { t } from '../i18n';
 import { useActiveBrushCursor } from '../stores/useBrushCursorStore';
 import { isSizeStripQuiet, useDocumentStore, useToolStore, useUiStore, useWorkspaceStore, uiStoreActions } from '../stores';
 import { resolveSelectionCombineMode } from '../utils/toolParams';
+import { screenToCanvas } from '../utils/canvasUtils';
+import { documentStore } from '../utils/documentStore';
+import { isNativeCanvasActive, nativeSelectionHitTestBorder } from '../utils/nativeEngineBridge';
+import {
+  computeSelectionBorderHitRadiusDoc,
+  isPointNearSelectionBounds,
+  isPointOnSelectionBorder,
+} from '../utils/selectionUtils';
 import { getFrameForNewCel, isActiveLayerHiddenOnEmptyFrame } from '../utils/animationEngine';
 import { isInSymbol } from '../utils/layerSymbols';
 import {
@@ -356,6 +364,124 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
 
   const activeLayerEffectivelyLocked = isLayerEffectivelyLocked(layers, activeLayer?.id);
 
+  const [isHoveringSelectionMove, setIsHoveringSelectionMove] = useState(false);
+  const borderHoverRef = useRef<{
+    inFlight: boolean;
+    pending: { x: number; y: number; r: number } | null;
+    seq: number;
+  }>({ inFlight: false, pending: null, seq: 0 });
+
+  const canHoverSelectionBorder =
+    !isResizeCanvasOpen &&
+    !isSpaceDown &&
+    isSelectionCombineTool(effectiveTool) &&
+    resolveSelectionCombineMode(selectionMode, {
+      shiftKey: props.isShiftDown,
+      altKey: props.isAltDown,
+    }) === 'replace' &&
+    Boolean(props.selection && !props.selection.isDraftPreview);
+
+  useEffect(() => {
+    borderHoverRef.current.seq += 1;
+    borderHoverRef.current.pending = null;
+    setIsHoveringSelectionMove(false);
+    return () => {
+      borderHoverRef.current.seq += 1;
+      borderHoverRef.current.pending = null;
+    };
+  }, [
+    canHoverSelectionBorder,
+    props.selection?.nativeVersion,
+    props.selection?.bounds.x,
+    props.selection?.bounds.y,
+    props.selection?.bounds.width,
+    props.selection?.bounds.height,
+    liveZoom,
+    livePan.x,
+    livePan.y,
+    liveRotation,
+    liveFlipX,
+    liveFlipY,
+  ]);
+
+  const flushBorderHoverCheck = useCallback((seq: number) => {
+    const state = borderHoverRef.current;
+    if (state.inFlight || !state.pending) return;
+    const req = state.pending;
+    state.pending = null;
+    state.inFlight = true;
+    void nativeSelectionHitTestBorder(req.x, req.y, req.r, documentStore.getActiveDocumentId())
+      .catch(() => false)
+      .then((hit) => {
+        if (borderHoverRef.current.seq === seq) {
+          setIsHoveringSelectionMove(Boolean(hit));
+        }
+      })
+      .finally(() => {
+        borderHoverRef.current.inFlight = false;
+        if (borderHoverRef.current.seq === seq && borderHoverRef.current.pending) {
+          flushBorderHoverCheck(seq);
+        }
+      });
+  }, []);
+
+  const updateSelectionBorderHover = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (!canHoverSelectionBorder || e.buttons !== 0) return;
+      const sel = props.selection;
+      const vp = viewportRef.current;
+      if (!sel || !vp) {
+        setIsHoveringSelectionMove(false);
+        return;
+      }
+      const cam = navigation
+        ? navigation.getCameraState()
+        : { pan, zoom, rotation, flipX, flipY };
+      const pt = screenToCanvas(
+        e.clientX,
+        e.clientY,
+        vp.getBoundingClientRect(),
+        cam.pan,
+        cam.zoom,
+        cam.rotation,
+        dimensions,
+        cam.flipX,
+        cam.flipY
+      );
+      const radiusDoc = computeSelectionBorderHitRadiusDoc(cam.zoom);
+      if (!isPointNearSelectionBounds(pt.x, pt.y, sel, radiusDoc)) {
+        borderHoverRef.current.seq += 1;
+        borderHoverRef.current.pending = null;
+        setIsHoveringSelectionMove(false);
+        return;
+      }
+      if (!isNativeCanvasActive()) {
+        setIsHoveringSelectionMove(isPointOnSelectionBorder(pt.x, pt.y, sel, radiusDoc));
+        return;
+      }
+      const seq = borderHoverRef.current.seq;
+      borderHoverRef.current.pending = {
+        x: Math.round(pt.x),
+        y: Math.round(pt.y),
+        r: radiusDoc,
+      };
+      flushBorderHoverCheck(seq);
+    },
+    [
+      canHoverSelectionBorder,
+      props.selection,
+      viewportRef,
+      navigation,
+      pan,
+      zoom,
+      rotation,
+      flipX,
+      flipY,
+      dimensions,
+      flushBorderHoverCheck,
+    ]
+  );
+
   const cursorStyleBase = {
     isResizingBrush,
     heldModifierAction: effectiveHeldModifierAction,
@@ -369,6 +495,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     tool: effectiveTool,
     fillMethod: fillSettings?.method,
     selectionCombineMode,
+    isHoveringSelectionMove,
     activeLayerLocked: activeLayerEffectivelyLocked,
     liquifyTarget: liquifySettings ? resolveLiquifyTarget(liquifySettings) : undefined,
     brushCursorCss: brushCursor.css,
@@ -470,12 +597,18 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         ref={props.interactionRef}
         data-testid="canvas-interaction-surface"
         onPointerDown={handleCanvasPointerDown}
-        onPointerMove={handleCanvasPointerMove}
+        onPointerMove={(e) => {
+          handleCanvasPointerMove(e);
+          updateSelectionBorderHover(e);
+        }}
         onPointerUp={handleCanvasPointerUp}
         onPointerCancel={handleCanvasPointerCancel}
         onLostPointerCapture={handleCanvasLostPointerCapture}
         onPointerEnter={props.onPointerEnter}
         onPointerLeave={(e) => {
+          borderHoverRef.current.seq += 1;
+          borderHoverRef.current.pending = null;
+          setIsHoveringSelectionMove(false);
           handleCanvasPointerLeave(e);
           props.onPointerLeave?.();
         }}

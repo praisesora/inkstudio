@@ -17,10 +17,11 @@ use crate::io::image_codec::encode_rgba8_to_webp;
 use crate::memory::{InMemoryScratchBackend, MemoryBudgetConfig};
 use crate::selection::ops::{
     clear_outside_selection, clear_selection_pixels, commit_floating_selection, copy_selection,
-    cut_selection, fill_selection_color, fill_selection_mask, lift_floating_selection,
-    move_floating_selection, MaskFillRegion,
-    move_selection_to_new_layer, paste_selection, select_lasso, select_layer_alpha,
-    select_layer_alpha_for_target, select_magic_wand, select_rect,
+    cut_selection, fill_selection_color, fill_selection_mask, hit_test_selection_border,
+    lift_floating_selection, move_floating_selection, move_selection_to_new_layer,
+    paste_selection, preview_selection_offset, select_lasso, select_layer_alpha,
+    select_layer_alpha_for_target, select_magic_wand, select_rect, translate_selection_mask,
+    MaskFillRegion,
 };
 use crate::selection::{SelectionCombineMode, WandReferMode};
 use crate::stroke::{centripetal_catmull_rom_to_bezier, StrokePoint};
@@ -2249,4 +2250,84 @@ fn a_mask_survives_switching_the_transform_mode() {
         doc.undo();
         assert_eq!(all(&doc), before);
     }
+}
+
+#[test]
+fn selection_border_hit_test_and_mask_only_translate() {
+    let mut doc = make_doc("border-translate", 512, 512);
+    let lid = active_id(&doc);
+    fill_layer_rect(&mut doc, &lid, 40, 40, 100, 100, [180, 30, 90, 255]);
+    let history_before = doc.history.len();
+
+    // 1. Rect selection: border hit-test matches edges only, not deep interior or far outside.
+    let _ = select_rect(&mut doc, RectI32::new(40, 40, 100, 100), SelectionCombineMode::Replace);
+    assert!(hit_test_selection_border(&doc, 40, 80, 6), "left border hits");
+    assert!(hit_test_selection_border(&doc, 36, 80, 6), "just outside left border hits");
+    assert!(hit_test_selection_border(&doc, 139, 90, 6), "right border hits");
+    assert!(!hit_test_selection_border(&doc, 90, 90, 6), "deep interior must not hit");
+    assert!(!hit_test_selection_border(&doc, 20, 80, 6), "far outside must not hit");
+
+    // 2. Donut selection (rect with interior hole): inner hole border also hits.
+    let _ = select_rect(&mut doc, RectI32::new(70, 70, 40, 40), SelectionCombineMode::Subtract);
+    assert!(hit_test_selection_border(&doc, 70, 90, 4), "inner hole border hits");
+    assert!(!hit_test_selection_border(&doc, 90, 90, 4), "center of hole does not hit");
+    assert!(!hit_test_selection_border(&doc, 55, 90, 4), "mid-ring interior does not hit");
+
+    // 3. Preview offset shifts border hit-test & snapshot bounds without mutating layer pixels.
+    let prev = preview_selection_offset(&mut doc, 120, 80);
+    assert_eq!(prev.bounds, RectI32::new(160, 120, 100, 100));
+    assert!(hit_test_selection_border(&doc, 160, 170, 6), "shifted outer border hits");
+    assert!(!hit_test_selection_border(&doc, 40, 80, 6), "old border no longer hits during preview");
+    assert_eq!(read_pixel(&doc, &lid, 60, 60), [180, 30, 90, 255], "layer pixels untouched");
+
+    // Cancelling preview with (0, 0) restores original hit-test.
+    let reset = preview_selection_offset(&mut doc, 0, 0);
+    assert_eq!(reset.bounds, RectI32::new(40, 40, 100, 100));
+    assert!(hit_test_selection_border(&doc, 40, 80, 6));
+
+    // 4. Translating selection mask moves mask & hole without touching layer pixels or history.
+    let moved = translate_selection_mask(&mut doc, 150, 90);
+    assert!(moved.active && !moved.has_floating);
+    assert_eq!(moved.bounds, RectI32::new(190, 130, 100, 100));
+    assert_eq!(doc.selection.as_ref().unwrap().get_alpha(200, 140), 255);
+    assert_eq!(doc.selection.as_ref().unwrap().get_alpha(240, 180), 0, "inner hole preserved");
+    assert_eq!(doc.selection.as_ref().unwrap().get_alpha(50, 50), 0, "old area unselected");
+    assert_eq!(read_pixel(&doc, &lid, 60, 60), [180, 30, 90, 255], "source pixels untouched");
+    assert_eq!(read_pixel(&doc, &lid, 200, 140)[3], 0, "no pixels pasted at destination");
+    assert_eq!(doc.history.len(), history_before, "pure selection move records no history step");
+
+    // 5. Partial off-canvas translation clips cleanly; full off-canvas clears selection.
+    let clipped = translate_selection_mask(&mut doc, 260, 0);
+    assert_eq!(clipped.bounds, RectI32::new(450, 130, 62, 100));
+    let gone = translate_selection_mask(&mut doc, 100, 0);
+    assert!(!gone.active && doc.selection.is_none());
+
+    // 6. Select All (default_value == 255): canvas border hits, deep interior does not, translate works.
+    doc.selection = Some(crate::selection::SparseSelectionMask::new_all(512, 512));
+    assert!(hit_test_selection_border(&doc, 2, 256, 6), "Select All canvas edge hits");
+    assert!(!hit_test_selection_border(&doc, 256, 256, 6), "Select All interior does not hit");
+    let shifted_all = translate_selection_mask(&mut doc, 50, -30);
+    assert_eq!(shifted_all.bounds, RectI32::new(50, 0, 462, 482));
+    assert_eq!(doc.selection.as_ref().unwrap().get_alpha(10, 10), 0);
+    assert_eq!(doc.selection.as_ref().unwrap().get_alpha(300, 300), 255);
+
+    // 7. Non-preview pixel ops defensively clear any lingering preview_offset.
+    let _ = select_rect(&mut doc, RectI32::new(40, 40, 60, 60), SelectionCombineMode::Replace);
+    let _ = preview_selection_offset(&mut doc, 30, 20);
+    assert_eq!(doc.selection.as_ref().unwrap().preview_offset, (30, 20));
+    let _ = fill_selection_color(&mut doc, &lid, [10, 200, 50, 255], 1.0, None).unwrap();
+    assert_eq!(
+        doc.selection.as_ref().unwrap().preview_offset,
+        (0, 0),
+        "fill_selection_color must clear preview_offset"
+    );
+
+    let _ = preview_selection_offset(&mut doc, 15, -10);
+    assert_eq!(doc.selection.as_ref().unwrap().preview_offset, (15, -10));
+    let _ = lift_floating_selection(&mut doc, &lid, None).unwrap();
+    assert_eq!(
+        doc.selection.as_ref().unwrap().preview_offset,
+        (0, 0),
+        "lift_floating_selection must clear preview_offset"
+    );
 }
