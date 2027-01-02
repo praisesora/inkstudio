@@ -133,8 +133,10 @@ pub struct EnginePerfCounters {
     /// frames were measured.
     pub ns_input_to_refresh: AtomicU64,
     pub input_to_refresh_frames: AtomicU64,
-    /// Frames started late (see `frame_pacing`) that missed their refresh.
+    /// Frames timed for a refresh (see `frame_pacing`) that missed it.
     pub late_frames: AtomicU64,
+    /// Refreshes without a new frame while frames followed each other (Wayland only).
+    pub missed_refreshes: AtomicU64,
     /// Draws every frame right after the refresh instead of just before the next one.
     pub no_late_start: AtomicBool,
     /// Stamps every finished stroke again in full instead of only the tiles that changed.
@@ -173,6 +175,7 @@ pub struct EnginePerfStages {
     pub ns_input_to_refresh: u64,
     pub input_to_refresh_frames: u64,
     pub late_frames: u64,
+    pub missed_refreshes: u64,
 }
 
 #[inline]
@@ -732,6 +735,7 @@ impl EngineHandle {
             ns_input_to_refresh: c.ns_input_to_refresh.load(Ordering::Relaxed),
             input_to_refresh_frames: c.input_to_refresh_frames.load(Ordering::Relaxed),
             late_frames: c.late_frames.load(Ordering::Relaxed),
+            missed_refreshes: c.missed_refreshes.load(Ordering::Relaxed),
         }
     }
 
@@ -771,6 +775,7 @@ impl EngineHandle {
             &c.ns_input_to_refresh,
             &c.input_to_refresh_frames,
             &c.late_frames,
+            &c.missed_refreshes,
         ] {
             a.store(0, Ordering::Relaxed);
         }
@@ -1713,6 +1718,9 @@ impl EngineThreadState {
             newest_input_timestamp_ms: 0.0,
             ema_frame_time_ms: 0.0,
             ema_input_latency_ms: 0.0,
+            #[cfg(target_os = "linux")]
+            frame_pacer: crate::frame_pacing::FramePacer::for_compositor(),
+            #[cfg(not(target_os = "linux"))]
             frame_pacer: Default::default(),
             presented_input_ms: 0.0,
             ema_sync_readback_ms: 0.0,
@@ -5890,11 +5898,16 @@ impl EngineThreadState {
     }
 
     /// Called with the swapchain buffer in hand: waits so the input drain that follows reads the
-    /// pen as late as the display allows.
-    fn start_frame_late(&mut self, blocked_ms: f64) {
-        let Some(renderer) = self.renderer.0.as_ref() else { return };
+    /// pen as late as the display allows. Returns whether the frame closely follows another one.
+    fn start_frame_late(&mut self, blocked_ms: f64) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(follows_frame) = self.start_frame_after_shown() {
+            return follows_frame;
+        }
+        let follows_frame = crate::frame_pacing::blocked(blocked_ms);
+        let Some(renderer) = self.renderer.0.as_ref() else { return follows_frame };
         if renderer.is_software_adapter() {
-            return;
+            return follows_frame;
         }
         let now = clock::now_ms();
         let input_ms = std::mem::take(&mut self.presented_input_ms);
@@ -5905,7 +5918,7 @@ impl EngineThreadState {
             c.input_to_refresh_frames.fetch_add(1, Ordering::Relaxed);
         }
         if self.perf_counters.no_late_start.load(Ordering::Relaxed) {
-            return;
+            return follows_frame;
         }
         let late_before = self.frame_pacer.late_frames();
         let delay_ms = self.frame_pacer.delay_ms(now, blocked_ms, renderer.last_refresh());
@@ -5915,12 +5928,53 @@ impl EngineThreadState {
         if delay_ms > 0.0 {
             std::thread::sleep(Duration::from_secs_f64(delay_ms / 1000.0));
         }
+        follows_frame
     }
 
-    /// Measures how long the frame just presented took on the CPU and GPU. The wait costs nothing:
-    /// the next frame cannot start before the refresh anyway.
-    fn measure_frame_cost(&mut self, blocked_ms: f64, frame_start_ms: f64) {
-        if !self.frame_pacer.wants_cost(blocked_ms) {
+    /// [`Self::start_frame_late`] on a Wayland swapchain, which never blocks: first waits until
+    /// the previous frame is on screen, so frames do not queue up. `None` when the compositor does
+    /// not report shown frames.
+    #[cfg(target_os = "linux")]
+    fn start_frame_after_shown(&mut self) -> Option<bool> {
+        let renderer = self.renderer.0.as_mut()?;
+        let clock = renderer.presentation_mut()?;
+        clock.note_input(std::mem::take(&mut self.presented_input_ms));
+        let late_start = !self.perf_counters.no_late_start.load(Ordering::Relaxed);
+        let reports = if late_start {
+            // Frames that need more than a refresh keep overlapping, or the frame rate would halve.
+            clock.wait_for_shown(usize::from(!self.frame_pacer.fits_one_refresh()))
+        } else {
+            clock.poll()
+        };
+        if let Err(e) = reports {
+            eprintln!("[ink-engine] frames are no longer started late: {e}");
+            renderer.drop_presentation();
+            return None;
+        }
+        let c = &self.perf_counters;
+        let shown = clock.take_stats();
+        c.ns_input_to_refresh.fetch_add((shown.input_age_ms * 1e6) as u64, Ordering::Relaxed);
+        c.input_to_refresh_frames.fetch_add(shown.input_frames, Ordering::Relaxed);
+        c.missed_refreshes.fetch_add(shown.missed_refreshes, Ordering::Relaxed);
+        if !late_start {
+            return Some(false);
+        }
+        let now = clock::now_ms();
+        let follows_frame = clock.follows_shown_frame(now);
+        let late_before = self.frame_pacer.late_frames();
+        let delay_ms = self.frame_pacer.delay_after_shown_ms(now, follows_frame, clock.last_shown());
+        c.late_frames.fetch_add(self.frame_pacer.late_frames() - late_before, Ordering::Relaxed);
+        if delay_ms > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(delay_ms / 1000.0));
+        }
+        Some(follows_frame)
+    }
+
+    /// Measures how long the frame just presented took on the CPU and GPU. The wait costs nothing
+    /// when the next frame cannot start before the refresh anyway; overlapping frames are
+    /// measured less often because it holds them up.
+    fn measure_frame_cost(&mut self, follows_frame: bool, frame_start_ms: f64) {
+        if !self.frame_pacer.wants_cost(follows_frame) {
             return;
         }
         if let Some(renderer) = self.renderer.0.as_ref() {
@@ -5978,7 +6032,7 @@ impl EngineThreadState {
         };
 
         let blocked_ms = add_elapsed_ns(&self.perf_counters.ns_acquire, t_acquire) as f64 / 1e6;
-        self.start_frame_late(blocked_ms);
+        let follows_frame = self.start_frame_late(blocked_ms);
 
         // Measure pure CPU+GPU frame render time starting right after VSync acquire
         let frame_start_ms = clock::now_ms();
@@ -6184,7 +6238,7 @@ impl EngineThreadState {
                     self.presented_input_ms = self.newest_input_timestamp_ms;
                     self.newest_input_timestamp_ms = 0.0;
                 }
-                self.measure_frame_cost(blocked_ms, frame_start_ms);
+                self.measure_frame_cost(follows_frame, frame_start_ms);
 
                 self.total_frames = self.total_frames.saturating_add(1);
 

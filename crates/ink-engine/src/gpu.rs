@@ -389,6 +389,9 @@ enum OutputTarget {
 struct WaylandSurfaceBinding {
     handles: crate::types::LinuxRawSurfaceHandles,
     on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    /// `None` when the compositor does not report shown frames, and on software adapters, whose
+    /// frames are never started late.
+    presentation: Option<crate::presentation_time::PresentationClock>,
 }
 
 /// Offscreen `Bgra8Unorm` target plus the persistent readback buffer of an external-frame output.
@@ -1422,7 +1425,7 @@ impl GpuRenderer {
                 SurfaceTarget::RawWindow { handles, on_resize } => {
                     let surface = unsafe { Self::create_wayland_surface(&instance, handles) }
                         .map_err(|e| format!("Failed to create wgpu Vulkan Wayland surface: {e}"))?;
-                    wayland_binding = Some(WaylandSurfaceBinding { handles, on_resize });
+                    wayland_binding = Some(WaylandSurfaceBinding { handles, on_resize, presentation: None });
                     (Some(surface), None, None, None, None)
                 }
                 #[cfg(target_os = "linux")]
@@ -1565,6 +1568,12 @@ impl GpuRenderer {
                 } else {
                     "DirectComposition (DX12 Flip-Discard)".to_string()
                 };
+                #[cfg(target_os = "linux")]
+                if let Some(binding) = wayland_binding.as_mut().filter(|_| !is_software_adapter) {
+                    binding.presentation = crate::presentation_time::PresentationClock::new(binding.handles)
+                        .map_err(|e| eprintln!("[ink-engine] frames are not started late: {e}"))
+                        .ok();
+                }
                 #[cfg(target_os = "linux")]
                 let comp_label = if is_software_adapter {
                     format!("Wayland Subsurface (Vulkan {SOFTWARE_ADAPTER_LABEL} Software)")
@@ -2058,6 +2067,23 @@ impl GpuRenderer {
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn last_refresh(&self) -> Option<crate::frame_pacing::RefreshSample> {
         None
+    }
+
+    /// Reports of the compositor about the frames of the Wayland swapchain.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn presentation_mut(&mut self) -> Option<&mut crate::presentation_time::PresentationClock> {
+        match &mut self.output {
+            OutputTarget::Surface { wayland: Some(binding), .. } => binding.presentation.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Stops using the reports after the connection failed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn drop_presentation(&mut self) {
+        if let OutputTarget::Surface { wayland: Some(binding), .. } = &mut self.output {
+            binding.presentation = None;
+        }
     }
 
     /// Waits until the GPU has finished the last document frame, at most `timeout`.
@@ -6087,6 +6113,10 @@ impl GpuRenderer {
 
         if let Some(frame) = acquired_surface_tex {
             self.stage_wayland_destination();
+            #[cfg(target_os = "linux")]
+            if let Some(clock) = self.presentation_mut() {
+                clock.track_next_frame();
+            }
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {
@@ -6326,6 +6356,10 @@ impl GpuRenderer {
 
         if let Some(frame) = acquired_surface_tex {
             self.stage_wayland_destination();
+            #[cfg(target_os = "linux")]
+            if let Some(clock) = self.presentation_mut() {
+                clock.track_next_frame();
+            }
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {

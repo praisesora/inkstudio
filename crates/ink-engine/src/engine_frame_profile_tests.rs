@@ -853,6 +853,62 @@ fn engine_frame_profile_window_latency() {
     }
 }
 
+/// The same on a Wayland window: time from the newest pen sample of a frame until the compositor
+/// showed it. Compare the two modes: the played samples are stamped a few ms ahead, so the times
+/// themselves read low.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn engine_frame_profile_window_latency() {
+    use crate::presentation_time::test_window::TestWindow;
+
+    let _gpu_guard = crate::lock_dx12_test();
+    let (w, h) = (view_w().min(1600), view_h().min(900));
+    let Some(mut window) = TestWindow::open(w, h) else {
+        eprintln!("Skipping window latency (no Wayland display)");
+        return;
+    };
+    let surface = SurfaceTarget::RawWindow {
+        handles: window.canvas(),
+        on_resize: std::sync::Arc::new(|_, _| {}),
+    };
+    let Some((handle, mut producers)) = spawn_engine_on(surface) else { return };
+    handle.send_command(EngineCommand::SetViewport(ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: w,
+        height_px: h,
+        dpr: 1.0,
+    }));
+    let pen = NativeBrushConfig { size: 12.0, hardness: 0.95, spacing: 0.1, ..Default::default() };
+    let airbrush = NativeBrushConfig { size: 400.0, hardness: 0.0, flow: 0.08, spacing: 0.06, ..pen.clone() };
+    let huge = NativeBrushConfig { size: 2000.0, flow: 0.35, wet_edge: 0.6, ..airbrush.clone() };
+    for (name, brush) in [("pen 12px", pen), ("airbrush 400px", airbrush), ("wet edge 2000px", huge)] {
+        handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(brush)));
+        for round in 0..2 {
+            for late in [false, true] {
+                window.roundtrip();
+                handle.set_late_frame_start(late);
+                // Takes in the frames of the other mode that were still queued.
+                play_stroke(&handle, &mut producers);
+                handle.reset_perf_stages();
+                assert!(play_stroke(&handle, &mut producers));
+                let s = handle.perf_stages();
+                println!(
+                    "[window-latency] {name} round {round} late start={late:<5} pen to screen={:.2} ms  frames={} measured={} late frames={} missed refreshes={}",
+                    s.ns_input_to_refresh as f64 / 1e6 / s.input_to_refresh_frames.max(1) as f64,
+                    s.frames,
+                    s.input_to_refresh_frames,
+                    s.late_frames,
+                    s.missed_refreshes,
+                );
+            }
+        }
+    }
+    drop(handle);
+    window.roundtrip();
+}
+
 #[cfg(target_os = "windows")]
 fn process_memory_mb() -> (f64, f64) {
     #[repr(C)]

@@ -37,6 +37,8 @@ pub mod mypaint;
 pub mod procreate;
 pub mod memory;
 pub mod natural_paint;
+#[cfg(target_os = "linux")]
+mod presentation_time;
 pub mod ring;
 pub mod selection;
 pub mod shaders;

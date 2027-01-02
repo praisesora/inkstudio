@@ -54,6 +54,8 @@ libc = "0.2"
 # no link-time or pkg-config dependency is added.
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
+# Times at which the compositor showed each frame (`presentation_time`).
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["metal"] }
