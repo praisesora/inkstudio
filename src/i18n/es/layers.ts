@@ -133,6 +133,7 @@ export const ES_LAYERS: TranslationDictionary = {
   'Merge Folder into Single Layer': 'Combinar carpeta en una sola capa',
   'Unlock folder to transform': 'Desbloquea la carpeta para transformar',
   'Transform Folder (Ctrl+T)': 'Transformar carpeta (Ctrl+T)',
+  'Transform Folder': 'Transformar carpeta',
   'Search layers...': 'Buscar capas...',
   'Search layers': 'Buscar capas',
   'Clear search': 'Borrar búsqueda',
@@ -220,7 +221,8 @@ export const ES_LAYERS: TranslationDictionary = {
   'Rasterize Layer': 'Rasterizar la capa',
   'Layer Styles...': 'Estilos de capa...',
   'Merge Folder': 'Combinar carpeta',
-  'Group (Ctrl+G)': 'Agrupar (Ctrl+G)',
+  'Group': 'Agrupar',
+  'Ungroup': 'Desagrupar',
 
   // Layer Organization Color Labels (layerOrganization.ts)
   'Red': 'Rojo',
@@ -763,6 +765,7 @@ export const ES_LAYERS: TranslationDictionary = {
   'Duplicate Layer': 'Duplicar la capa',
   'Delete {count} Layers': 'Eliminar {count} capas',
   'Group Layers': 'Agrupar capas',
+  'Ungroup Layers': 'Desagrupar capas',
   'Rename Layer': 'Cambiar el nombre de la capa',
   'Reorder Layer': 'Reordenar capa',
   'Move Layer to Folder': 'Mover capa a una carpeta',

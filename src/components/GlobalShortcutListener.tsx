@@ -124,6 +124,7 @@ export interface GlobalShortcutListenerProps {
   handleMoveSelectionToNewLayer: () => void;
   handleCopySelectionToNewLayer: () => void;
   handleGroupSelectedLayers: () => void;
+  handleUngroupSelectedLayers?: (folderId?: string) => void;
   handleStartTransform: (initialMode?: TransformMode) => void;
   setTransformSession?: React.Dispatch<React.SetStateAction<TransformSession | null>>;
   handleSelectAll: () => void;
@@ -578,6 +579,12 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         },
         'layer.group': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleGroupSelectedLayers();
+        },
+        'layer.ungroup': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) {
+            p.handleUngroupSelectedLayers?.();
+          }
         },
         'layer.mergeDown': () => {
           const p = propsRef.current;

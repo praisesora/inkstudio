@@ -19,7 +19,7 @@ import {
   computeSoloToggle,
   hasSameVisibility,
 } from '../utils/layerOrganization';
-import { computeLayerSelection } from './layerManager/layerTreeOps';
+import { computeLayerSelection, computeUngroupLayers } from './layerManager/layerTreeOps';
 import { LayerManagerContext, UseLayerManagerProps } from './layerManager/types';
 import { useLayerCanvasRegistry } from './layerManager/useLayerCanvasRegistry';
 import { useLayerCrud } from './layerManager/useLayerCrud';
@@ -51,6 +51,10 @@ export {
   type DeleteLockReason,
   computeBatchDeleteLayers,
   computeGroupLayers,
+  isRegularFolderLayer,
+  isUngroupableFolder,
+  computeUngroupLayers,
+  type ComputeUngroupLayersResult,
   getFolderDescendantIds,
   computeMergeFolderLayers,
   computeBatchReorderLayers,
@@ -390,6 +394,33 @@ export function useLayerManager({
     [activeSessionIdRef, specialLayers]
   );
 
+  const ungroupSelectedLayers = useCallback(
+    (targetFolderId?: string) => {
+      const key = activeSessionIdRef.current || '__default__';
+      const currentSolo = soloStatesBySessionRef.current.get(key) ?? null;
+      if (currentSolo) {
+        const preview = computeUngroupLayers(
+          layersRef.current,
+          selectedLayerIdsRef.current,
+          activeLayerIdRef.current,
+          targetFolderId
+        );
+        if (preview?.ungroupedFolderIds.includes(currentSolo.layerId)) {
+          exitSoloLayer();
+        }
+      }
+      return crud.ungroupSelectedLayers(targetFolderId);
+    },
+    [
+      activeLayerIdRef,
+      activeSessionIdRef,
+      crud,
+      exitSoloLayer,
+      layersRef,
+      selectedLayerIdsRef,
+    ]
+  );
+
   const activeLayer = layers.find((l) => l.id === activeLayerId) || layers[0];
 
   return {
@@ -405,6 +436,7 @@ export function useLayerManager({
     toggleLayerSelection,
     deleteSelectedLayers: crud.deleteSelectedLayers,
     groupSelectedLayers: crud.groupSelectedLayers,
+    ungroupSelectedLayers,
     moveSelectedLayers: crud.moveSelectedLayers,
     activeLayer,
     toggleTone: effects.toggleTone,

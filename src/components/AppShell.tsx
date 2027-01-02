@@ -578,6 +578,7 @@ export interface AppShellProps {
   setActiveLayerId: (id: string) => void;
   toggleLayerSelection: (id: string, isShift: boolean, isCtrl: boolean) => void;
   handleGroupSelectedLayers: () => void;
+  handleUngroupSelectedLayers?: (folderId?: string) => void;
   handleMakeCelFromLayers: () => void;
   handleCopyLayers: () => void;
   handlePasteLayers: () => void;
@@ -688,6 +689,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     setActiveLayerId,
     toggleLayerSelection,
     handleGroupSelectedLayers,
+    handleUngroupSelectedLayers,
     handleMakeCelFromLayers,
     handleCopyLayers,
     handlePasteLayers,
@@ -1024,6 +1026,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onSelectLayer: setActiveLayerId,
         onToggleLayerSelection: toggleLayerSelection,
         onGroupSelectedLayers: handleGroupSelectedLayers,
+        onUngroupLayers: handleUngroupSelectedLayers,
         onMakeCelFromLayers: hasOpenDocument ? handleMakeCelFromLayers : undefined,
         onCopyLayers: hasOpenDocument ? handleCopyLayers : undefined,
         onPasteLayers: hasOpenDocument ? handlePasteLayers : undefined,
@@ -1104,6 +1107,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         setActiveLayerId,
         toggleLayerSelection,
         handleGroupSelectedLayers,
+        handleUngroupSelectedLayers,
         handleMakeCelFromLayers,
         handleCopyLayers,
         handlePasteLayers,

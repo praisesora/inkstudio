@@ -1000,6 +1000,7 @@ export function App() {
     applyRemoteMaskData: layerMgr.applyRemoteMaskData,
     deleteSelectedLayers: layerMgr.deleteSelectedLayers,
     groupSelectedLayers: layerMgr.groupSelectedLayers,
+    ungroupSelectedLayers: layerMgr.ungroupSelectedLayers,
     syncRemoteDocument: layerMgr.syncRemoteDocument,
     resizeCanvas: layerMgr.resizeCanvas,
     renameLayer: layerMgr.renameLayer,
@@ -3521,6 +3522,7 @@ export function App() {
       setActiveLayerId={layerMgr.setActiveLayerId}
       toggleLayerSelection={layerMgr.toggleLayerSelection}
       handleGroupSelectedLayers={collab.handleGroupSelectedLayers}
+      handleUngroupSelectedLayers={collab.handleUngroupSelectedLayers}
       handleMakeCelFromLayers={handleMakeCelFromLayers}
       handleCopyLayers={docLifecycle.handleCopySelectedLayer}
       handlePasteLayers={docLifecycle.handlePasteSelectedLayer}
@@ -3623,6 +3625,7 @@ export function App() {
         handleMoveSelectionToNewLayer={selectionTools.handleMoveSelectionToNewLayer}
         handleCopySelectionToNewLayer={selectionTools.handleCopySelectionToNewLayer}
         handleGroupSelectedLayers={collab.handleGroupSelectedLayers}
+        handleUngroupSelectedLayers={collab.handleUngroupSelectedLayers}
         handleStartTransform={selectionTools.handleStartTransform}
         setTransformSession={selectionTools.setTransformSession}
         handleSelectAll={selectionTools.handleSelectAll}

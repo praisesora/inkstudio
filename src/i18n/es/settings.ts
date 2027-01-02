@@ -409,6 +409,8 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Clone active layer': 'Duplica la capa activa',
   'Group Selected Layers': 'Agrupar las capas seleccionadas',
   'Place selected layers in a folder': 'Coloca las capas seleccionadas en una carpeta',
+  'Move layers out of the selected folder and remove the folder':
+    'Saca las capas de la carpeta seleccionada y elimina la carpeta',
   'Delete the active or selected unlocked layers': 'Elimina las capas activas o seleccionadas que no estén bloqueadas',
   'Undo': 'Deshacer',
   'Undo last canvas action': 'Deshace la última acción en el lienzo',
@@ -1389,6 +1391,8 @@ export const ES_SETTINGS: TranslationDictionary = {
     'Se eliminaron {deleted} capas; se protegieron {protected} capas de otros usuarios',
   'Deleted {count} layers': 'Se eliminaron {count} capas',
   'Grouped layers into folder': 'Capas agrupadas en una carpeta',
+  'Ungrouped folder': 'Carpeta desagrupada',
+  'Ungrouped {count} folders': 'Se desagruparon {count} carpetas',
   'Cannot modify this layer': 'No se puede modificar esta capa',
   'Cannot rename this layer': 'No se puede cambiar el nombre de esta capa',
   'Cannot modify lock on this layer': 'No se puede modificar el bloqueo de esta capa',

@@ -133,6 +133,7 @@ export const JA_LAYERS: TranslationDictionary = {
   'Merge Folder into Single Layer': 'フォルダーを1枚のレイヤーに結合',
   'Unlock folder to transform': '変形するにはフォルダーのロックを解除してください',
   'Transform Folder (Ctrl+T)': 'フォルダーを変形 (Ctrl+T)',
+  'Transform Folder': 'フォルダーを変形',
   'Search layers...': 'レイヤーを検索...',
   'Search layers': 'レイヤーを検索',
   'Clear search': '検索をクリア',
@@ -220,7 +221,8 @@ export const JA_LAYERS: TranslationDictionary = {
   'Rasterize Layer': 'レイヤーをラスタライズ',
   'Layer Styles...': 'レイヤースタイル...',
   'Merge Folder': 'フォルダーを結合',
-  'Group (Ctrl+G)': 'フォルダーにまとめる (Ctrl+G)',
+  'Group': 'フォルダーにまとめる',
+  'Ungroup': 'フォルダーを解除',
 
   // Layer Organization Color Labels (layerOrganization.ts)
   'Red': '赤',
@@ -763,6 +765,7 @@ export const JA_LAYERS: TranslationDictionary = {
   'Duplicate Layer': 'レイヤーを複製',
   'Delete {count} Layers': '{count}枚のレイヤーを削除',
   'Group Layers': 'フォルダーにまとめる',
+  'Ungroup Layers': 'フォルダーを解除',
   'Rename Layer': 'レイヤー名を変更',
   'Reorder Layer': 'レイヤー順を変更',
   'Move Layer to Folder': 'レイヤーをフォルダーへ移動',

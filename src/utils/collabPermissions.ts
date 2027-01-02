@@ -164,6 +164,42 @@ function collectTargetSubtree(
   return collected;
 }
 
+export function canDeleteSingleLayer(
+  layer:
+    | Pick<
+        LayerItem,
+        'id' | 'name' | 'ownerPeerId' | 'ownerPeerName' | 'reservedByPeerId' | 'reservedByPeerName'
+      >
+    | null
+    | undefined,
+  myPeerId: string | number,
+  myRole: CollabRole
+): PermissionResult {
+  if (!canMutateCanvas(myRole)) {
+    return { allowed: false, reason: 'Viewers cannot delete layers' };
+  }
+  if (myRole === 'host' || !layer) {
+    return { allowed: true };
+  }
+  if (isLayerLockedByOther(layer, myPeerId, myRole)) {
+    return {
+      allowed: false,
+      reason: `Cannot delete "${layer.name}" — locked by ${layer.reservedByPeerName || 'another user'}`,
+      blockedLayerId: layer.id,
+      blockedLayerName: layer.name,
+    };
+  }
+  if (isLayerOwnedByOther(layer, myPeerId, myRole)) {
+    return {
+      allowed: false,
+      reason: `Cannot delete "${layer.name}" — owned by ${layer.ownerPeerName || 'another user'}`,
+      blockedLayerId: layer.id,
+      blockedLayerName: layer.name,
+    };
+  }
+  return { allowed: true };
+}
+
 export function canDeleteLayer(
   layerId: string,
   allLayers: ReadonlyArray<
@@ -183,22 +219,8 @@ export function canDeleteLayer(
   }
   const subtree = collectTargetSubtree(layerId, allLayers);
   for (const item of subtree) {
-    if (isLayerLockedByOther(item, myPeerId, myRole)) {
-      return {
-        allowed: false,
-        reason: `Cannot delete "${item.name}" — locked by ${item.reservedByPeerName || 'another user'}`,
-        blockedLayerId: item.id,
-        blockedLayerName: item.name,
-      };
-    }
-    if (isLayerOwnedByOther(item, myPeerId, myRole)) {
-      return {
-        allowed: false,
-        reason: `Cannot delete "${item.name}" — owned by ${item.ownerPeerName || 'another user'}`,
-        blockedLayerId: item.id,
-        blockedLayerName: item.name,
-      };
-    }
+    const res = canDeleteSingleLayer(item, myPeerId, myRole);
+    if (!res.allowed) return res;
   }
   return { allowed: true };
 }
@@ -302,7 +324,7 @@ export function validateIncomingRemoteMutation(
         // Conflict-safe LAYER_TREE_SYNC only deletes layers explicitly listed in removedLayerIds;
         // concurrently-added layers omitted by a peer's reorder are preserved by mergeRemoteLayerTree.
         if (removedIds.has(existing.id)) {
-          const delCheck = canDeleteLayer(existing.id, currentLayers, senderId, senderRole);
+          const delCheck = canDeleteSingleLayer(existing, senderId, senderRole);
           if (!delCheck.allowed) return delCheck;
         }
       } else if (isLayerLockedByOther(existing, senderId, senderRole)) {

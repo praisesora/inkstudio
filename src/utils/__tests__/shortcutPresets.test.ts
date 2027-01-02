@@ -55,6 +55,7 @@ describe('built-in shortcut presets', () => {
     ['krita', 'T', 'tool.move'],
     ['krita', 'Insert', 'layer.newRaster'],
     ['krita', 'Ctrl+PageUp', 'layer.moveUp'],
+    ['krita', 'Ctrl+Alt+G', 'layer.ungroup'],
   ])('%s: %s runs %s', (id, keys, commandId) => {
     const parsed = parseShortcut(keys)!;
     const event = {

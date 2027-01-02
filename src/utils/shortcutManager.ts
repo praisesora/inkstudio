@@ -772,6 +772,13 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     defaultShortcut: 'Ctrl+G',
   },
   {
+    id: 'layer.ungroup',
+    label: 'Ungroup Layers',
+    description: 'Move layers out of the selected folder and remove the folder',
+    category: 'Layer',
+    defaultShortcut: 'Ctrl+Shift+G',
+  },
+  {
     id: 'layer.mergeDown',
     label: 'Merge with Layer Below',
     description: 'Merge the selected layers, or the active layer into the raster layer below it',
@@ -1333,6 +1340,31 @@ export function formatShortcutLabel(
   if (parsed.alt) parts.push('Alt');
   parts.push(parsed.key);
   return parts.join(' + ');
+}
+
+/**
+ * Resolves a command's active shortcut and formats it as a compact menu hint
+ * (e.g. 'Ctrl+Shift+G', 'Cmd+T'). Returns undefined if the command is unbound.
+ */
+export function formatCompactShortcutHint(
+  commandId: string,
+  shortcutOverrides?: Record<string, string>,
+  platform: ShortcutPlatform = detectShortcutPlatform()
+): string | undefined {
+  const cmd = DEFAULT_COMMANDS.find((c) => c.id === commandId);
+  const keys = cmd
+    ? resolveCommandShortcut(cmd, shortcutOverrides)
+    : shortcutOverrides?.[commandId];
+  if (!keys) return undefined;
+  const parsed = parseShortcut(keys);
+  if (!parsed) return undefined;
+  const parts: string[] = [];
+  if (parsed.ctrl) parts.push(platform === 'mac' && !parsed.meta ? 'Cmd' : 'Ctrl');
+  if (parsed.meta) parts.push(getOsModifierDisplayName(platform));
+  if (parsed.shift) parts.push('Shift');
+  if (parsed.alt) parts.push('Alt');
+  parts.push(parsed.ctrl && parsed.key === '=' ? '+' : parsed.key);
+  return parts.join('+');
 }
 
 /**

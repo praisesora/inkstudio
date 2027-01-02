@@ -137,6 +137,7 @@ export const BUILTIN_SHORTCUT_PRESETS: readonly ShortcutPreset[] = [
       'page.previous': '',
       'page.next': '',
       'layer.toggleClipping': 'Ctrl+Shift+G',
+      'layer.ungroup': 'Ctrl+Alt+G',
       'edit.redo': 'Ctrl+Shift+Z',
       'edit.deselect': 'Ctrl+Shift+A',
       'edit.fill': 'Shift+Backspace',

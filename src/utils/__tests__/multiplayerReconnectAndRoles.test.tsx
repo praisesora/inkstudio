@@ -13,6 +13,7 @@ import {
 } from '../../services/multiplayerService';
 import {
   canDeleteLayer,
+  canDeleteSingleLayer,
   canEditLayer,
   canMutateCanvas,
   canToggleLayerOwnerLock,
@@ -282,6 +283,66 @@ describe('Room Roles, Owner Locking & Accidental Deletion Protection', () => {
       role: 'viewer',
     };
     expect(validateIncomingRemoteMutation(spoofRoleMsg, editorPeer, allLayers).allowed).toBe(false);
+  });
+
+  it('validates single-layer deletes and LAYER_TREE_SYNC ungrouping without blocking surviving child layers', () => {
+    const editorPeer: CollabPeer = { id: 'alice', name: 'Alice', color: '#0f0', role: 'editor' };
+    const bobFolder = makeLayer({
+      id: 'f-bob',
+      name: 'Bob Folder',
+      type: 'folder',
+      ownerPeerId: 'bob',
+      ownerPeerName: 'Bob',
+    });
+    const layersWithBobFolder = [...allLayers, bobFolder];
+
+    // canDeleteSingleLayer checks only the target layer itself (ignores surviving children)
+    expect(canDeleteSingleLayer(folder, 'alice', 'editor').allowed).toBe(true);
+    expect(canDeleteSingleLayer(bobLayer, 'alice', 'editor').allowed).toBe(false);
+    expect(canDeleteSingleLayer(bobFolder, 'alice', 'editor').allowed).toBe(false);
+    expect(canDeleteSingleLayer(bobFolder, 'host-1', 'host').allowed).toBe(true);
+
+    // Ungrouping Alice's own folder while Bob's child survives in msg.layers is allowed
+    const ungroupOwnFolderMsg: MultiplayerMessage = {
+      type: 'LAYER_TREE_SYNC',
+      senderId: 'alice',
+      lamport: 1,
+      layers: [
+        aliceLayer,
+        bobLayer,
+        { ...bobChild, parentId: null },
+        bobFolder,
+      ] as never,
+      removedLayerIds: ['f-1'],
+    };
+    expect(
+      validateIncomingRemoteMutation(ungroupOwnFolderMsg, editorPeer, layersWithBobFolder).allowed
+    ).toBe(true);
+
+    // Ungrouping Bob's owned folder by Alice is rejected
+    const ungroupBobFolderMsg: MultiplayerMessage = {
+      type: 'LAYER_TREE_SYNC',
+      senderId: 'alice',
+      lamport: 1,
+      layers: allLayers as never,
+      removedLayerIds: ['f-bob'],
+    };
+    expect(
+      validateIncomingRemoteMutation(ungroupBobFolderMsg, editorPeer, layersWithBobFolder).allowed
+    ).toBe(false);
+
+    // Full delete of Alice's folder when Bob's child is also removed is still rejected
+    const deleteFolderWithBobChildMsg: MultiplayerMessage = {
+      type: 'LAYER_TREE_SYNC',
+      senderId: 'alice',
+      lamport: 1,
+      layers: [aliceLayer, bobLayer, bobFolder] as never,
+      removedLayerIds: ['f-1', 'l-bob-child'],
+    };
+    expect(
+      validateIncomingRemoteMutation(deleteFolderWithBobChildMsg, editorPeer, layersWithBobFolder)
+        .allowed
+    ).toBe(false);
   });
 
   it('sanitizes incoming role/kick/ban/access-denied JSON messages strictly', () => {

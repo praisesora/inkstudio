@@ -408,6 +408,8 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Clone active layer': '現在のレイヤーを複製',
   'Group Selected Layers': '選択レイヤーをフォルダー化',
   'Place selected layers in a folder': '選択中のレイヤーをフォルダーにまとめる',
+  'Move layers out of the selected folder and remove the folder':
+    '選択中のフォルダーからレイヤーを外に出し、フォルダーを削除する',
   'Delete the active or selected unlocked layers': 'ロックされていない選択中のレイヤーを削除',
   'Undo': '元に戻す',
   'Undo last canvas action': '直前の操作を取り消す',
@@ -1386,6 +1388,8 @@ export const JA_SETTINGS: TranslationDictionary = {
     '{deleted}枚のレイヤーを削除しました（他のユーザーのレイヤー{protected}枚は保護されました）',
   'Deleted {count} layers': '{count}枚のレイヤーを削除しました',
   'Grouped layers into folder': 'レイヤーをフォルダーにまとめました',
+  'Ungrouped folder': 'フォルダーを解除しました',
+  'Ungrouped {count} folders': '{count}個のフォルダーを解除しました',
   'Cannot modify this layer': 'このレイヤーは変更できません',
   'Cannot rename this layer': 'このレイヤーの名前は変更できません',
   'Cannot modify lock on this layer': 'このレイヤーのロック状態は変更できません',

@@ -533,6 +533,13 @@ export function buildSearchCommandCatalog(params: BuildSearchCatalogParams): Sea
       requiresDoc: true,
     },
     {
+      id: 'layer.ungroup',
+      category: t('Layer'),
+      englishCategory: 'Layer',
+      keywords: ['folder', 'unnest', 'unpack', 'release'],
+      requiresDoc: true,
+    },
+    {
       id: 'view.toggleLeftPanel',
       category: t('Window'),
       englishCategory: 'Window',

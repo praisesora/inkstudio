@@ -1074,6 +1074,127 @@ export function computeGroupLayers(
   return { nextLayers, newFolder };
 }
 
+export function isRegularFolderLayer(
+  layer: Pick<LayerItem, 'type'> | null | undefined
+): boolean {
+  return layer?.type === 'folder';
+}
+
+export function isUngroupableFolder(
+  layers: ReadonlyArray<LayerItem>,
+  folderId: string | null | undefined
+): boolean {
+  if (!folderId) return false;
+  const folder = layers.find((l) => l.id === folderId);
+  if (!folder || !isRegularFolderLayer(folder)) return false;
+  return !isLayerEffectivelyLocked(layers, folder.id);
+}
+
+export interface ComputeUngroupLayersResult {
+  nextLayers: LayerItem[];
+  ungroupedFolderIds: string[];
+  promotedLayerIds: string[];
+  nextActiveId: string;
+  nextSelectedIds: string[];
+}
+
+/**
+ * Non-recursively ungroups one or more regular folders (`type === 'folder'`):
+ * moves each folder's direct children out to the folder's `parentId` (leaving nested
+ * sub-folders intact and child flags untouched) and deletes the folder itself.
+ */
+export function computeUngroupLayers(
+  layers: LayerItem[],
+  selectedIds: string[],
+  activeId: string,
+  targetFolderId?: string
+): ComputeUngroupLayersResult | null {
+  const rawTargets = targetFolderId
+    ? [targetFolderId]
+    : selectedIds.length > 0
+      ? [...selectedIds]
+      : activeId
+        ? [activeId]
+        : [];
+  if (rawTargets.length === 0) return null;
+
+  const byId = new Map(layers.map((l) => [l.id, l] as const));
+  const seenCandidates = new Set<string>();
+  const candidateFolderIds: string[] = [];
+  for (const id of rawTargets) {
+    if (seenCandidates.has(id)) continue;
+    if (isUngroupableFolder(layers, id)) {
+      seenCandidates.add(id);
+      candidateFolderIds.push(id);
+    }
+  }
+  if (candidateFolderIds.length === 0) return null;
+
+  // Keep strictly non-recursive when both a parent folder and a nested child folder are selected
+  const hasSelectedAncestor = (folderId: string): boolean => {
+    let cur = byId.get(folderId)?.parentId ?? null;
+    let depth = 0;
+    while (cur && depth < 64) {
+      if (seenCandidates.has(cur)) return true;
+      cur = byId.get(cur)?.parentId ?? null;
+      depth++;
+    }
+    return false;
+  };
+
+  const ungroupedFolderIds = candidateFolderIds.filter((id) => !hasSelectedAncestor(id));
+  if (ungroupedFolderIds.length === 0) return null;
+  const ungroupedSet = new Set(ungroupedFolderIds);
+
+  const firstRemovedIdx = layers.findIndex((l) => ungroupedSet.has(l.id));
+  const firstRemovedFolder = firstRemovedIdx >= 0 ? layers[firstRemovedIdx] : undefined;
+
+  const promotedLayerIds: string[] = [];
+  const nextRaw: LayerItem[] = [];
+  for (const layer of layers) {
+    if (ungroupedSet.has(layer.id)) continue;
+    if (layer.parentId && ungroupedSet.has(layer.parentId)) {
+      const removedParent = byId.get(layer.parentId);
+      promotedLayerIds.push(layer.id);
+      nextRaw.push({ ...layer, parentId: removedParent?.parentId ?? null });
+    } else {
+      nextRaw.push(layer);
+    }
+  }
+
+  if (nextRaw.length === 0) return null;
+
+  const nextLayers = normalizeLayerTreeOrder(nextRaw);
+
+  let nextActiveId = '';
+  let nextSelectedIds: string[] = [];
+  if (promotedLayerIds.length > 0) {
+    nextActiveId = promotedLayerIds[0];
+    nextSelectedIds = promotedLayerIds;
+  } else {
+    const parentFallback =
+      firstRemovedFolder?.parentId &&
+      nextLayers.some((l) => l.id === firstRemovedFolder.parentId)
+        ? firstRemovedFolder.parentId
+        : null;
+    if (parentFallback) {
+      nextActiveId = parentFallback;
+    } else if (nextLayers.length > 0) {
+      const clampedIdx = Math.max(0, Math.min(firstRemovedIdx, nextLayers.length - 1));
+      nextActiveId = nextLayers[clampedIdx]?.id ?? nextLayers[0].id;
+    }
+    nextSelectedIds = nextActiveId ? [nextActiveId] : [];
+  }
+
+  return {
+    nextLayers,
+    ungroupedFolderIds,
+    promotedLayerIds,
+    nextActiveId,
+    nextSelectedIds,
+  };
+}
+
 // Pure drag-and-drop / reordering helper
 export function computeBatchReorderLayers(
   layers: LayerItem[],

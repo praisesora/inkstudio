@@ -1036,6 +1036,145 @@ describe('Layer Mask Clear & Delete targeting', () => {
     expect(Boolean(onAddLayerMask.mock.calls[0][1]?.invert)).toBe(false);
   });
 
+  it('RightSidebar context menu renders shortcut hints separately for Transform Folder, Group, and Ungroup, places Ungroup directly under Group for regular folders, and hides it on non-folders/frame-folders', () => {
+    const onUngroupLayers = vi.fn();
+    const folder = makeLayer({ id: 'f1', name: 'Folder 1', type: 'folder' });
+    const lockedFolder = makeLayer({ id: 'f-lock', name: 'Locked Folder', type: 'folder', locked: true });
+    const frameFolder = makeLayer({ id: 'ff1', name: 'Frame 1', type: 'frame-folder' });
+    const raster = makeLayer({ id: 'r1', name: 'Layer 1', type: 'raster' });
+
+    const allLayers = [folder, lockedFolder, frameFolder, raster];
+    root = createRoot(dom.container as unknown as Element);
+
+    const openRowContextMenu = (targetId: string) => {
+      act(() => {
+        root!.render(
+          <RightSidebar
+            dockedMode="layers"
+            hideColorPanel
+            hasOpenDocument
+            layers={allLayers}
+            activeLayerId={targetId}
+            selectedLayerIds={[targetId]}
+            activeEditTarget="layer"
+            historyList={[]}
+            historyIndex={-1}
+            onJumpToHistory={vi.fn()}
+            canUndo={false}
+            canRedo={false}
+            onUndo={vi.fn()}
+            onRedo={vi.fn()}
+            onSelectLayer={vi.fn()}
+            onTransformLayer={vi.fn()}
+            onGroupSelectedLayers={vi.fn()}
+            onUngroupLayers={onUngroupLayers}
+            onAddLayer={vi.fn()}
+            onDuplicateLayer={vi.fn()}
+            onDeleteLayer={vi.fn()}
+            onToggleVisibility={vi.fn()}
+            onToggleLock={vi.fn()}
+            onToggleAlphaLock={vi.fn()}
+            onToggleClipping={vi.fn()}
+            onToggleCollapse={vi.fn()}
+            onSetOpacity={vi.fn()}
+            onSetBlendMode={vi.fn()}
+            onRenameLayer={vi.fn()}
+            onMoveLayerToFolder={vi.fn()}
+          />
+        );
+      });
+
+      const findByAttr = (node: MiniEl, attr: string, val: string): MiniEl | null => {
+        if (node.getAttribute(attr) === val) return node;
+        for (const c of node.childNodes) {
+          if (c instanceof MiniEl) {
+            const hit = findByAttr(c, attr, val);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      };
+
+      const rowEl = findByAttr(dom.container, 'data-layer-id', targetId);
+      expect(rowEl).not.toBeNull();
+      act(() => {
+        const propsKey = Object.keys(rowEl!).find((k) => k.startsWith('__reactProps$'));
+        const onContextMenu = propsKey
+          ? (rowEl as unknown as Record<string, { onContextMenu?: (e: unknown) => void }>)[
+              propsKey
+            ]?.onContextMenu
+          : undefined;
+        onContextMenu!({
+          preventDefault: () => {},
+          stopPropagation: () => {},
+          clientX: 40,
+          clientY: 40,
+        });
+      });
+
+      const menuEl = findByAttr(dom.doc.body, 'role', 'menu');
+      expect(menuEl).not.toBeNull();
+      return findButtons(menuEl!);
+    };
+
+    const getSpans = (btn: MiniEl) =>
+      btn.childNodes.filter((c): c is MiniEl => c instanceof MiniEl && c.tagName === 'SPAN');
+
+    // 1. Unlocked regular folder -> Transform Folder, Group, and Ungroup render clean labels + right-aligned shortcut hints
+    const folderButtons = openRowContextMenu('f1');
+    const transformBtn = folderButtons.find(
+      (b) => b.getAttribute('data-testid') === 'context-menu-transform-folder'
+    );
+    expect(transformBtn).toBeDefined();
+    expect(getSpans(transformBtn!).map((s) => s.textContent)).toEqual(['Transform Folder', 'Ctrl+T']);
+
+    const groupIdx = folderButtons.findIndex(
+      (b) => b.getAttribute('data-testid') === 'context-menu-group'
+    );
+    const ungroupIdx = folderButtons.findIndex(
+      (b) => b.getAttribute('data-testid') === 'context-menu-ungroup'
+    );
+    expect(groupIdx).toBeGreaterThanOrEqual(0);
+    expect(ungroupIdx).toBe(groupIdx + 1);
+    expect(getSpans(folderButtons[groupIdx]).map((s) => s.textContent)).toEqual(['Group', 'Ctrl+G']);
+    expect(getSpans(folderButtons[ungroupIdx]).map((s) => s.textContent)).toEqual([
+      'Ungroup',
+      'Ctrl+Shift+G',
+    ]);
+    expect(folderButtons[ungroupIdx].disabled).toBe(false);
+    act(() => {
+      folderButtons[ungroupIdx].click();
+    });
+    expect(onUngroupLayers).toHaveBeenCalledWith('f1');
+
+    // 2. Locked regular folder -> Ungroup shown as disabled with lock tooltip
+    onUngroupLayers.mockClear();
+    const lockedButtons = openRowContextMenu('f-lock');
+    const lockedUngroup = lockedButtons.find(
+      (b) => b.getAttribute('data-testid') === 'context-menu-ungroup'
+    );
+    expect(lockedUngroup).toBeDefined();
+    expect(lockedUngroup?.disabled).toBe(true);
+    expect(lockedUngroup?.getAttribute('title')).toBe('Group is locked');
+
+    // 3. Raster layer -> Ungroup hidden
+    const rasterButtons = openRowContextMenu('r1');
+    expect(
+      rasterButtons.find((b) => b.getAttribute('data-testid') === 'context-menu-ungroup')
+    ).toBeUndefined();
+
+    // 4. Frame border folder -> Ungroup hidden
+    const frameButtons = openRowContextMenu('ff1');
+    expect(
+      frameButtons.find((b) => b.getAttribute('data-testid') === 'context-menu-ungroup')
+    ).toBeUndefined();
+
+    // 5. Shortcut registration check
+    const cmd = DEFAULT_COMMANDS.find((c) => c.id === 'layer.ungroup');
+    expect(cmd?.category).toBe('Layer');
+    expect(cmd?.defaultShortcut).toBe('Ctrl+Shift+G');
+  });
+
   it('Layer > Layer Mask places Apply Layer Mask above Delete Layer Mask and exposes layer.applyMask shortcut defaulting to None', () => {
     const cmd = DEFAULT_COMMANDS.find((c) => c.id === 'layer.applyMask');
     expect(cmd).toBeDefined();

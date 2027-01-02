@@ -79,12 +79,9 @@ import { updaterService } from '../services/updaterService';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
 import { useI18n } from '../i18n';
 import {
-  DEFAULT_COMMANDS,
   MENU_COMMAND_PREFIX,
   detectShortcutPlatform,
-  getOsModifierDisplayName,
-  parseShortcut,
-  resolveCommandShortcut,
+  formatCompactShortcutHint,
   getDockPanelCommandId,
 } from '../utils/shortcutManager';
 import {
@@ -343,23 +340,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     const cache = new Map<string, string | undefined>();
     return (commandId: string): string | undefined => {
       if (cache.has(commandId)) return cache.get(commandId);
-      const cmd = DEFAULT_COMMANDS.find((c) => c.id === commandId);
-      const keys = cmd
-        ? resolveCommandShortcut(cmd, shortcutOverrides)
-        : shortcutOverrides?.[commandId];
-      let label: string | undefined;
-      if (keys) {
-        const parsed = parseShortcut(keys);
-        if (parsed) {
-          const parts: string[] = [];
-          if (parsed.ctrl) parts.push(platform === 'mac' && !parsed.meta ? 'Cmd' : 'Ctrl');
-          if (parsed.meta) parts.push(getOsModifierDisplayName(platform));
-          if (parsed.shift) parts.push('Shift');
-          if (parsed.alt) parts.push('Alt');
-          parts.push(parsed.ctrl && parsed.key === '=' ? '+' : parsed.key);
-          label = parts.join('+');
-        }
-      }
+      const label = formatCompactShortcutHint(commandId, shortcutOverrides, platform);
       cache.set(commandId, label);
       return label;
     };
